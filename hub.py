@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from tkinter import messagebox, ttk
 
-APP_VERSION = '1.0.4'
+APP_VERSION = '1.0.5'
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ICON_PATH = os.path.join(APP_DIR, 'icon.ico')
 GITHUB_REPO = 'interaxialab/clean-chrome-hub'
@@ -1721,6 +1721,7 @@ class HubApp:
         self._last_focus_reload = 0.0
         self.update_info = None
         self._checking_update = False
+        self._update_interactive_pending = False
         self._chrome_update_dismissed = False
         self.color_filter = 'all'
         self.profiles = load_profiles()
@@ -1749,8 +1750,8 @@ class HubApp:
         self._update_region_ui()
         self.refresh_ip_async()
         self.root.bind('<FocusIn>', self._on_window_focus)
+        self.root.after(200, lambda: self.check_updates_async(silent=True))
         self.root.after(1500, self._poll_kill_event)
-        self.root.after(4000, lambda: self.check_updates_async(silent=True))
         self.root.after(10000, self._background_ip_watch)
 
     def _init_home_tz(self):
@@ -1956,6 +1957,22 @@ class HubApp:
             bg='#140e03', fg='#fde047', relief='flat', padx=8, pady=2, font=('Segoe UI', 8)
         ).pack(side='right')
 
+        self.app_upd_frame = tk.Frame(self.root, bg='#062112', padx=12, pady=7, highlightbackground='#165b33', highlightthickness=1)
+        self.app_upd_lbl = tk.Label(
+            self.app_upd_frame, text='', bg='#062112', fg='#4ade80',
+            font=('Segoe UI', 9, 'bold'), anchor='w', justify='left'
+        )
+        self.app_upd_lbl.pack(side='left', fill='x', expand=True)
+        tk.Button(
+            self.app_upd_frame, text='Позже', command=self._hide_app_upd_banner,
+            bg='#091910', fg='#8e8e93', relief='flat', padx=8, pady=2, font=('Segoe UI', 8)
+        ).pack(side='right')
+        tk.Button(
+            self.app_upd_frame, text='Обновить сейчас', command=lambda: self.update_info and self._show_update_dialog(self.update_info),
+            bg='#1c7c38', fg='#ffffff', activebackground='#249946', activeforeground='#ffffff',
+            relief='flat', padx=10, pady=2, font=('Segoe UI', 8, 'bold'), cursor='hand2'
+        ).pack(side='right', padx=(0, 6))
+
         mid_ctrl = tk.Frame(self.root, bg=bg)
         mid_ctrl.pack(fill='x', padx=14, pady=(0, 6))
 
@@ -2145,6 +2162,15 @@ class HubApp:
         self._chrome_update_dismissed = True
         if self.chrome_upd_frame.winfo_ismapped():
             self.chrome_upd_frame.pack_forget()
+
+    def _show_app_upd_banner(self, latest_ver):
+        self.app_upd_lbl.config(text=f'Доступно обновление Чистый хром v.{latest_ver} (у вас v.{APP_VERSION})')
+        if not self.app_upd_frame.winfo_ismapped():
+            self.app_upd_frame.pack(fill='x', padx=14, pady=(0, 8), after=self.root.winfo_children()[0])
+
+    def _hide_app_upd_banner(self):
+        if self.app_upd_frame.winfo_ismapped():
+            self.app_upd_frame.pack_forget()
 
     def _sync_chrome_upd_banner(self):
         pending = has_pending_chrome_update()
@@ -2797,29 +2823,34 @@ class HubApp:
 
     def check_updates_async(self, silent=False):
         if self._checking_update:
+            if not silent:
+                self._update_interactive_pending = True
             return
         if not silent and self.update_info and self.update_info.get('update_available'):
             self._show_update_dialog(self.update_info)
             return
         self._checking_update = True
-        if not silent and hasattr(self, 'update_btn'):
+        self._update_interactive_pending = not silent
+        if hasattr(self, 'update_btn'):
             self.update_btn.config(text='Проверка...', state='disabled')
 
         def worker():
             info = check_github_update(APP_VERSION)
-            self.root.after(0, lambda: self._on_update_checked(info, silent))
+            self.root.after(0, lambda: self._on_update_checked(info))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_update_checked(self, info, silent):
+    def _on_update_checked(self, info):
         self._checking_update = False
+        interactive = self._update_interactive_pending
+        self._update_interactive_pending = False
         if not info.get('ok'):
             if hasattr(self, 'update_btn'):
                 self.update_btn.config(
                     text='Обновления', state='normal',
                     bg=THEME['btn_alt'], fg='#60a5fa'
                 )
-            if not silent:
+            if interactive:
                 messagebox.showerror(
                     'Проверка обновлений',
                     f"Не удалось проверить обновления на GitHub:\n{info.get('error', 'ошибка сети')}"
@@ -2834,15 +2865,17 @@ class HubApp:
                     text=f'Обновить до v.{latest}', state='normal',
                     bg='#0b2922', fg='#4ade80'
                 )
-            if not silent:
+            self._show_app_upd_banner(latest)
+            if interactive:
                 self._show_update_dialog(info)
         else:
+            self._hide_app_upd_banner()
             if hasattr(self, 'update_btn'):
                 self.update_btn.config(
                     text='Обновления', state='normal',
                     bg=THEME['btn_alt'], fg='#60a5fa'
                 )
-            if not silent:
+            if interactive:
                 messagebox.showinfo(
                     'Обновления',
                     f"У вас установлена актуальная версия: v.{APP_VERSION}\n"
