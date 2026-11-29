@@ -10,16 +10,19 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import webbrowser
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from tkinter import messagebox, ttk
 
-APP_VERSION = '1.0.1'
+APP_VERSION = '1.0.2'
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ICON_PATH = os.path.join(APP_DIR, 'icon.ico')
 GITHUB_REPO = 'interaxialab/clean-chrome-hub'
 GITHUB_LATEST_RELEASE_API = f'https://api.github.com/repos/{GITHUB_REPO}/releases/latest'
+TELEGRAM_CHAT_URL = 'https://t.me/+73KogL_TiNg0NTYy'
+TELEGRAM_TOPIC_URL = 'https://t.me/c/5784026794/2'
 
 CHROME_CANDIDATES = [
     r'C:\Program Files\Google\Chrome\Application\chrome.exe',
@@ -1843,6 +1846,11 @@ class HubApp:
             bg='#09192e', fg='#60a5fa', activebackground='#0f294a', activeforeground='#93c5fd',
             relief='flat', padx=10, pady=4, font=('Segoe UI', 9, 'bold')
         ).pack(side='right', padx=(0, 6))
+        tk.Button(
+            top_row1, text='Чат (Telegram)', command=self.open_telegram_chat,
+            bg='#082330', fg='#38bdf8', activebackground='#0d3447', activeforeground='#7dd3fc',
+            relief='flat', padx=10, pady=4, font=('Segoe UI', 9, 'bold')
+        ).pack(side='right', padx=(0, 6))
 
         self.clean_lbl = tk.Label(
             top, text='Чистота IP: проверяется...',
@@ -2668,6 +2676,10 @@ class HubApp:
                 ('• ', None), ('Красный (ОПАСНО / БЛОК)', 'bad'),
                 (' — страна или IP в блоке; переключите сервер VPN и нажмите «Обновить IP».\n', None),
             ]),
+            ('9. Вопросы, баги и поддержка', [
+                ('• По любым вопросам и предложениям пишите в наш Telegram-чат (тема Clean-chrome): ', None),
+                (TELEGRAM_CHAT_URL, 'b'), ('\n', None),
+            ]),
         ]
 
         for heading, parts in sections:
@@ -2683,10 +2695,20 @@ class HubApp:
         bar = tk.Frame(win, bg=THEME['bg'])
         bar.pack(fill='x', padx=14, pady=(0, 14))
         tk.Button(
+            bar, text='Открыть чат в Telegram', command=self.open_telegram_chat,
+            bg='#082330', fg='#38bdf8', relief='flat', padx=14, pady=6, font=('Segoe UI', 9, 'bold')
+        ).pack(side='left')
+        tk.Button(
             bar, text='Закрыть', command=win.destroy,
             bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=16, pady=6, font=('Segoe UI', 9, 'bold')
         ).pack(side='right')
         win.bind('<Escape>', lambda _e: win.destroy())
+
+    def open_telegram_chat(self):
+        try:
+            webbrowser.open(TELEGRAM_CHAT_URL)
+        except Exception as e:
+            messagebox.showerror('Ошибка', f'Не удалось открыть ссылку:\n{TELEGRAM_CHAT_URL}\n{e}')
 
     def check_updates_async(self, silent=False):
         if self._checking_update:
