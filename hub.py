@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from tkinter import messagebox, ttk
 
-APP_VERSION = '1.0.2'
+APP_VERSION = '1.0.3'
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ICON_PATH = os.path.join(APP_DIR, 'icon.ico')
 GITHUB_REPO = 'interaxialab/clean-chrome-hub'
@@ -1825,12 +1825,6 @@ class HubApp:
         top_row1 = tk.Frame(top, bg=card)
         top_row1.pack(fill='x')
 
-        self.vpn_lbl = tk.Label(
-            top_row1, text='Проверка IP, чистоты и доступности нейронок...',
-            bg=card, fg=THEME['warn'], font=('Segoe UI', 10, 'bold'), anchor='w'
-        )
-        self.vpn_lbl.pack(side='left', fill='x', expand=True)
-
         tk.Button(
             top_row1, text='Обновить IP', command=self.refresh_ip_async,
             bg=btn_bg, fg=fg, activebackground=THEME['btn_hover'], activeforeground='#ffffff',
@@ -1841,16 +1835,12 @@ class HubApp:
             bg=btn_alt, fg=muted, activebackground=THEME['btn_hover'], activeforeground='#ffffff',
             relief='flat', padx=10, pady=4, font=('Segoe UI', 9)
         ).pack(side='right', padx=(0, 6))
-        tk.Button(
-            top_row1, text='Руководство', command=self.show_guide,
-            bg='#09192e', fg='#60a5fa', activebackground='#0f294a', activeforeground='#93c5fd',
-            relief='flat', padx=10, pady=4, font=('Segoe UI', 9, 'bold')
-        ).pack(side='right', padx=(0, 6))
-        tk.Button(
-            top_row1, text='Чат (Telegram)', command=self.open_telegram_chat,
-            bg='#082330', fg='#38bdf8', activebackground='#0d3447', activeforeground='#7dd3fc',
-            relief='flat', padx=10, pady=4, font=('Segoe UI', 9, 'bold')
-        ).pack(side='right', padx=(0, 6))
+
+        self.vpn_lbl = tk.Label(
+            top_row1, text='Проверка IP, чистоты и доступности нейронок...',
+            bg=card, fg=THEME['warn'], font=('Segoe UI', 10, 'bold'), anchor='w'
+        )
+        self.vpn_lbl.pack(side='left', fill='x', expand=True, padx=(0, 10))
 
         self.clean_lbl = tk.Label(
             top, text='Чистота IP: проверяется...',
@@ -1866,6 +1856,17 @@ class HubApp:
 
         badges_row = tk.Frame(top, bg=card)
         badges_row.pack(fill='x')
+        tk.Button(
+            badges_row, text='Руководство', command=self.show_guide,
+            bg='#09192e', fg='#60a5fa', activebackground='#0f294a', activeforeground='#93c5fd',
+            relief='flat', padx=10, pady=3, font=('Segoe UI', 8, 'bold'), cursor='hand2'
+        ).pack(side='right')
+        tk.Button(
+            badges_row, text='Чат TG', command=self.open_telegram_chat,
+            bg='#082330', fg='#38bdf8', activebackground='#0d3447', activeforeground='#7dd3fc',
+            relief='flat', padx=10, pady=3, font=('Segoe UI', 8, 'bold'), cursor='hand2'
+        ).pack(side='right', padx=(0, 6))
+
         for key, title in (
             ('google', 'Google AI'),
             ('chatgpt', 'ChatGPT'),
@@ -2052,13 +2053,11 @@ class HubApp:
             font=('Consolas', 8, 'bold'), padx=6, pady=2
         ).pack(side='left', padx=(0, 6))
         self.update_btn = tk.Button(
-            bot, text='Проверить обновления', command=lambda: self.check_updates_async(silent=False),
+            bot, text='Обновления', command=lambda: self.check_updates_async(silent=False),
             bg=btn_alt, fg='#60a5fa', activebackground=THEME['btn_hover'], activeforeground='#ffffff',
             relief='flat', padx=8, pady=2, font=('Segoe UI', 8, 'bold'), cursor='hand2'
         )
         self.update_btn.pack(side='left', padx=(0, 10))
-        self.tz_lbl = tk.Label(bot, text='', bg=card, fg=muted, font=('Segoe UI', 9), anchor='w')
-        self.tz_lbl.pack(side='left', fill='x', expand=True)
         tk.Button(
             bot, text='Запомнить родной', command=self.remember_home_tz,
             bg=btn_alt, fg=muted, activebackground=THEME['btn_hover'], activeforeground='#ffffff',
@@ -2069,6 +2068,8 @@ class HubApp:
             bg=btn_bg, fg=fg, activebackground=THEME['btn_hover'], activeforeground='#ffffff',
             relief='flat', padx=10, pady=3, font=('Segoe UI', 9)
         ).pack(side='right')
+        self.tz_lbl = tk.Label(bot, text='', bg=card, fg=muted, font=('Segoe UI', 9), anchor='w')
+        self.tz_lbl.pack(side='left', fill='x', expand=True, padx=(0, 8))
 
     def _show_alert_banner(self, text):
         self.alert_lbl.config(text=text)
@@ -2731,7 +2732,7 @@ class HubApp:
         if not info.get('ok'):
             if hasattr(self, 'update_btn'):
                 self.update_btn.config(
-                    text='Проверить обновления', state='normal',
+                    text='Обновления', state='normal',
                     bg=THEME['btn_alt'], fg='#60a5fa'
                 )
             if not silent:
@@ -2754,7 +2755,7 @@ class HubApp:
         else:
             if hasattr(self, 'update_btn'):
                 self.update_btn.config(
-                    text='Проверить обновления', state='normal',
+                    text='Обновления', state='normal',
                     bg=THEME['btn_alt'], fg='#60a5fa'
                 )
             if not silent:
