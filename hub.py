@@ -1,4 +1,5 @@
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -9,13 +10,16 @@ import tempfile
 import threading
 import time
 import tkinter as tk
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from tkinter import messagebox, ttk
 
-APP_VERSION = '1.0.0'
+APP_VERSION = '1.0.1'
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ICON_PATH = os.path.join(APP_DIR, 'icon.ico')
+GITHUB_REPO = 'interaxialab/clean-chrome-hub'
+GITHUB_LATEST_RELEASE_API = f'https://api.github.com/repos/{GITHUB_REPO}/releases/latest'
 
 CHROME_CANDIDATES = [
     r'C:\Program Files\Google\Chrome\Application\chrome.exe',
@@ -1506,6 +1510,147 @@ def consume_kill_event(path=KILL_EVENT_PATH):
         return None
 
 
+def parse_semver(ver_str):
+    s = (ver_str or '').strip().lstrip('vV.')
+    nums = [int(x) for x in re.findall(r'\d+', s)[:4]]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
+
+
+def check_github_update(current_version=APP_VERSION, api_url=GITHUB_LATEST_RELEASE_API):
+    resp = _curl_request(
+        api_url,
+        headers={
+            'Accept': 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+        },
+        timeout=8,
+    )
+    if resp['status'] != 200 or not resp['body'].strip().startswith('{'):
+        err = resp.get('error') or f"HTTP {resp.get('status', 0)}"
+        return {'ok': False, 'error': err, 'current_version': current_version}
+    try:
+        data = json.loads(resp['body'])
+    except Exception as e:
+        return {'ok': False, 'error': str(e), 'current_version': current_version}
+
+    tag = (data.get('tag_name') or '').strip()
+    latest_ver = tag.lstrip('vV')
+    if not latest_ver:
+        return {'ok': False, 'error': 'Не удалось определить версию релиза.', 'current_version': current_version}
+
+    assets = data.get('assets') or []
+    zip_asset = None
+    for a in assets:
+        name = (a.get('name') or '').lower()
+        if name.endswith('.zip') and 'setup' in name:
+            zip_asset = a
+            break
+    if not zip_asset:
+        for a in assets:
+            if (a.get('name') or '').lower().endswith('.zip'):
+                zip_asset = a
+                break
+
+    zip_url = (zip_asset or {}).get('browser_download_url') or ''
+    zip_name = (zip_asset or {}).get('name') or ''
+    digest = ((zip_asset or {}).get('digest') or '').strip()
+    expected_sha256 = digest.split(':', 1)[1].strip().upper() if digest.lower().startswith('sha256:') else ''
+    update_avail = parse_semver(latest_ver) > parse_semver(current_version)
+
+    return {
+        'ok': True,
+        'update_available': update_avail,
+        'current_version': current_version,
+        'latest_version': latest_ver,
+        'tag': tag,
+        'zip_url': zip_url,
+        'zip_name': zip_name,
+        'expected_sha256': expected_sha256,
+        'release_url': data.get('html_url') or f'https://github.com/{GITHUB_REPO}/releases/latest',
+        'notes': (data.get('body') or '').strip(),
+    }
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(65536), b''):
+            h.update(chunk)
+    return h.hexdigest().upper()
+
+
+def apply_update_from_zip(zip_path, target_dir=APP_DIR, expected_sha256=''):
+    if not os.path.exists(zip_path):
+        raise FileNotFoundError(f'Архив обновления не найден: {zip_path}')
+    if expected_sha256:
+        actual = _sha256_file(zip_path)
+        if actual != expected_sha256.upper():
+            raise RuntimeError(f'Ошибка SHA-256: ожидалось {expected_sha256}, получено {actual}')
+
+    stage = tempfile.mkdtemp(prefix='cc_upd_')
+    try:
+        with zipfile.ZipFile(zip_path, 'r') as zf:
+            zf.extractall(stage)
+
+        src_root = None
+        for root_dir, _dirs, files in os.walk(stage):
+            if 'hub.py' in files:
+                src_root = root_dir
+                break
+        if not src_root:
+            raise RuntimeError('В архиве обновления не найден hub.py')
+
+        new_hub = os.path.join(src_root, 'hub.py')
+        with open(new_hub, 'r', encoding='utf-8') as f:
+            compile(f.read(), new_hub, 'exec')
+
+        os.makedirs(target_dir, exist_ok=True)
+        for rel in (
+            'hub.py',
+            'icon.ico',
+            'README.md',
+            'VERSION',
+            'Запустить_Хаб.bat',
+            'Установить.bat',
+            'Удалить.bat',
+            os.path.join('installer', 'install.ps1'),
+            os.path.join('installer', 'uninstall.ps1'),
+        ):
+            sp = os.path.join(src_root, rel)
+            if os.path.exists(sp):
+                dp = os.path.join(target_dir, rel)
+                os.makedirs(os.path.dirname(dp), exist_ok=True)
+                shutil.copy2(sp, dp)
+        return True
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def download_and_apply_update(update_info, target_dir=APP_DIR):
+    zip_url = (update_info or {}).get('zip_url') or ''
+    if not zip_url:
+        raise RuntimeError('В релизе не найден ZIP-архив для обновления.')
+    tmp_dir = tempfile.mkdtemp(prefix='cc_dl_')
+    try:
+        zip_path = os.path.join(tmp_dir, update_info.get('zip_name') or 'update.zip')
+        res = subprocess.run(
+            ['curl.exe', '-f', '-L', '-s', '--max-time', '60', '-o', zip_path, zip_url],
+            stderr=subprocess.PIPE,
+            creationflags=0x08000000,
+        )
+        if res.returncode != 0 or not os.path.exists(zip_path) or os.path.getsize(zip_path) < 1024:
+            raise RuntimeError('Не удалось скачать архив обновления с GitHub.')
+        apply_update_from_zip(
+            zip_path,
+            target_dir=target_dir,
+            expected_sha256=(update_info or {}).get('expected_sha256') or '',
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 class HubApp:
     def __init__(self, root):
         self.root = root
@@ -1522,6 +1667,8 @@ class HubApp:
         self._ip_refreshing = False
         self._launching = False
         self._last_focus_reload = 0.0
+        self.update_info = None
+        self._checking_update = False
         self.color_filter = 'all'
         self.profiles = load_profiles()
         self.filtered = list(self.profiles)
@@ -1550,6 +1697,7 @@ class HubApp:
         self.refresh_ip_async()
         self.root.bind('<FocusIn>', self._on_window_focus)
         self.root.after(1500, self._poll_kill_event)
+        self.root.after(4000, lambda: self.check_updates_async(silent=True))
         self.root.after(10000, self._background_ip_watch)
 
     def _init_home_tz(self):
@@ -1894,7 +2042,13 @@ class HubApp:
         tk.Label(
             bot, text=f'v.{APP_VERSION}', bg=surface, fg=muted,
             font=('Consolas', 8, 'bold'), padx=6, pady=2
-        ).pack(side='left', padx=(0, 10))
+        ).pack(side='left', padx=(0, 6))
+        self.update_btn = tk.Button(
+            bot, text='Проверить обновления', command=lambda: self.check_updates_async(silent=False),
+            bg=btn_alt, fg='#60a5fa', activebackground=THEME['btn_hover'], activeforeground='#ffffff',
+            relief='flat', padx=8, pady=2, font=('Segoe UI', 8, 'bold'), cursor='hand2'
+        )
+        self.update_btn.pack(side='left', padx=(0, 10))
         self.tz_lbl = tk.Label(bot, text='', bg=card, fg=muted, font=('Segoe UI', 9), anchor='w')
         self.tz_lbl.pack(side='left', fill='x', expand=True)
         tk.Button(
@@ -2533,6 +2687,138 @@ class HubApp:
             bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=16, pady=6, font=('Segoe UI', 9, 'bold')
         ).pack(side='right')
         win.bind('<Escape>', lambda _e: win.destroy())
+
+    def check_updates_async(self, silent=False):
+        if self._checking_update:
+            return
+        if not silent and self.update_info and self.update_info.get('update_available'):
+            self._show_update_dialog(self.update_info)
+            return
+        self._checking_update = True
+        if not silent and hasattr(self, 'update_btn'):
+            self.update_btn.config(text='Проверка...', state='disabled')
+
+        def worker():
+            info = check_github_update(APP_VERSION)
+            self.root.after(0, lambda: self._on_update_checked(info, silent))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_checked(self, info, silent):
+        self._checking_update = False
+        if not info.get('ok'):
+            if hasattr(self, 'update_btn'):
+                self.update_btn.config(
+                    text='Проверить обновления', state='normal',
+                    bg=THEME['btn_alt'], fg='#60a5fa'
+                )
+            if not silent:
+                messagebox.showerror(
+                    'Проверка обновлений',
+                    f"Не удалось проверить обновления на GitHub:\n{info.get('error', 'ошибка сети')}"
+                )
+            return
+
+        self.update_info = info
+        if info.get('update_available'):
+            latest = info.get('latest_version', '?')
+            if hasattr(self, 'update_btn'):
+                self.update_btn.config(
+                    text=f'Обновить до v.{latest}', state='normal',
+                    bg='#0b2922', fg='#4ade80'
+                )
+            if not silent:
+                self._show_update_dialog(info)
+        else:
+            if hasattr(self, 'update_btn'):
+                self.update_btn.config(
+                    text='Проверить обновления', state='normal',
+                    bg=THEME['btn_alt'], fg='#60a5fa'
+                )
+            if not silent:
+                messagebox.showinfo(
+                    'Обновления',
+                    f"У вас установлена актуальная версия: v.{APP_VERSION}\n"
+                    f"Последний релиз на GitHub: v.{info.get('latest_version', APP_VERSION)}"
+                )
+
+    def _show_update_dialog(self, info):
+        dlg = tk.Toplevel(self.root)
+        dlg.title(f"Доступно обновление v.{info.get('latest_version', '?')}")
+        dlg.geometry('600x440')
+        dlg.minsize(520, 380)
+        dlg.configure(bg=THEME['bg'])
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_oled_titlebar(dlg)
+
+        tk.Label(
+            dlg,
+            text=f"Новая версия: v.{info.get('latest_version', '?')}  (у вас v.{APP_VERSION})",
+            bg=THEME['bg'], fg=THEME['good'], font=('Segoe UI', 11, 'bold'), anchor='w'
+        ).pack(fill='x', padx=16, pady=(14, 6))
+
+        tk.Label(
+            dlg,
+            text='Настройки, родной часовой пояс и цветовые метки профилей полностью сохранятся.',
+            bg=THEME['bg'], fg=THEME['muted'], font=('Segoe UI', 9), anchor='w'
+        ).pack(fill='x', padx=16, pady=(0, 8))
+
+        txt = tk.Text(
+            dlg, bg=THEME['card'], fg=THEME['fg'], relief='flat', font=('Segoe UI', 9),
+            wrap='word', padx=12, pady=10, highlightbackground=THEME['border'], highlightthickness=1
+        )
+        txt.pack(fill='both', expand=True, padx=16, pady=(0, 10))
+        notes = info.get('notes') or f"Релиз {info.get('tag', '')} готов к установке."
+        txt.insert('1.0', notes)
+        txt.config(state='disabled')
+
+        status_lbl = tk.Label(dlg, text='', bg=THEME['bg'], fg=THEME['warn'], font=('Segoe UI', 9), anchor='w')
+        status_lbl.pack(fill='x', padx=16, pady=(0, 6))
+
+        bar = tk.Frame(dlg, bg=THEME['bg'])
+        bar.pack(fill='x', padx=16, pady=(0, 14))
+
+        def start_update():
+            upd_btn.config(state='disabled')
+            close_btn.config(state='disabled')
+            status_lbl.config(text='Скачивание и проверка обновления...', fg=THEME['warn'])
+
+            def worker():
+                try:
+                    download_and_apply_update(info, target_dir=APP_DIR)
+                    err_msg = ''
+                except Exception as e:
+                    err_msg = str(e)
+                self.root.after(0, lambda: on_done(err_msg))
+
+            def on_done(err_msg):
+                if err_msg:
+                    upd_btn.config(state='normal')
+                    close_btn.config(state='normal')
+                    status_lbl.config(text=f'Ошибка: {err_msg}', fg=THEME['bad'])
+                    messagebox.showerror('Ошибка обновления', err_msg, parent=dlg)
+                    return
+                status_lbl.config(text='Обновление установлено! Перезапуск хаба...', fg=THEME['good'])
+                pyw = sys.executable.replace('python.exe', 'pythonw.exe')
+                if not os.path.exists(pyw):
+                    pyw = sys.executable
+                subprocess.Popen([pyw, os.path.join(APP_DIR, 'hub.py')], cwd=APP_DIR)
+                self.root.after(300, self.root.destroy)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        upd_btn = tk.Button(
+            bar, text='Скачать и установить', command=start_update,
+            bg='#1c7c38', fg='#ffffff', relief='flat', padx=14, pady=7, font=('Segoe UI', 9, 'bold')
+        )
+        upd_btn.pack(side='left')
+        close_btn = tk.Button(
+            bar, text='Позже', command=dlg.destroy,
+            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=14, pady=7, font=('Segoe UI', 9)
+        )
+        close_btn.pack(side='right')
+        dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
     def _confirm_ip_if_bad(self, st=None):
         state = st if st is not None else self.ip_state

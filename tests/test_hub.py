@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import unittest
+import zipfile
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HUB_PATH = os.path.join(PROJECT_DIR, 'hub.py')
@@ -251,7 +252,7 @@ class TestCleanChromeHub(unittest.TestCase):
         self.assertEqual(cfg2['profile_meta']['Profile 6']['note'], 'Gemini Pro')
 
     def test_version_icon_and_bat_crlf(self):
-        self.assertEqual(hub.APP_VERSION, '1.0.0')
+        self.assertEqual(hub.APP_VERSION, '1.0.1')
         with open(os.path.join(PROJECT_DIR, 'VERSION'), 'r', encoding='utf-8') as f:
             self.assertEqual(f.read().strip(), hub.APP_VERSION)
         icon_p = os.path.join(PROJECT_DIR, 'icon.ico')
@@ -266,6 +267,27 @@ class TestCleanChromeHub(unittest.TestCase):
                     if b == 10:
                         self.assertGreater(i, 0, f'Голый LF в начале {fn}')
                         self.assertEqual(raw[i - 1], 13, f'Голый LF без CR в {fn}')
+
+    def test_parse_semver_and_apply_update_from_zip(self):
+        self.assertGreater(hub.parse_semver('v1.0.1'), hub.parse_semver('1.0.0'))
+        self.assertGreater(hub.parse_semver('1.10.0'), hub.parse_semver('1.2.9'))
+        self.assertEqual(hub.parse_semver('v1.0.1'), (1, 0, 1))
+
+        zip_p = os.path.join(self.tmp, 'upd.zip')
+        target = os.path.join(self.tmp, 'app_target')
+        with zipfile.ZipFile(zip_p, 'w') as zf:
+            zf.writestr('CleanChrome_v1.0.1/hub.py', "APP_VERSION = '1.0.1'\n")
+            zf.writestr('CleanChrome_v1.0.1/VERSION', '1.0.1\n')
+            zf.writestr('CleanChrome_v1.0.1/installer/install.ps1', '# ok\n')
+
+        sha = hub._sha256_file(zip_p)
+        with self.assertRaises(RuntimeError):
+            hub.apply_update_from_zip(zip_p, target_dir=target, expected_sha256='0' * 64)
+
+        self.assertTrue(hub.apply_update_from_zip(zip_p, target_dir=target, expected_sha256=sha))
+        with open(os.path.join(target, 'VERSION'), 'r', encoding='utf-8') as f:
+            self.assertEqual(f.read().strip(), '1.0.1')
+        self.assertTrue(os.path.exists(os.path.join(target, 'installer', 'install.ps1')))
 
 
 if __name__ == '__main__':
