@@ -252,7 +252,7 @@ class TestCleanChromeHub(unittest.TestCase):
         self.assertEqual(cfg2['profile_meta']['Profile 6']['note'], 'Gemini Pro')
 
     def test_version_icon_and_bat_crlf(self):
-        self.assertEqual(hub.APP_VERSION, '1.0.3')
+        self.assertEqual(hub.APP_VERSION, '1.0.4')
         with open(os.path.join(PROJECT_DIR, 'VERSION'), 'r', encoding='utf-8') as f:
             self.assertEqual(f.read().strip(), hub.APP_VERSION)
         icon_p = os.path.join(PROJECT_DIR, 'icon.ico')
@@ -288,6 +288,22 @@ class TestCleanChromeHub(unittest.TestCase):
         with open(os.path.join(target, 'VERSION'), 'r', encoding='utf-8') as f:
             self.assertEqual(f.read().strip(), '1.0.1')
         self.assertTrue(os.path.exists(os.path.join(target, 'installer', 'install.ps1')))
+
+    def test_chrome_update_detection_and_dynamic_ua(self):
+        fake_app = os.path.join(self.tmp, 'ChromeApp')
+        os.makedirs(os.path.join(fake_app, '135.0.7049.84'), exist_ok=True)
+        os.makedirs(os.path.join(fake_app, '136.0.7103.93'), exist_ok=True)
+        fake_exe = os.path.join(fake_app, 'chrome.exe')
+        with open(fake_exe, 'w', encoding='utf-8') as f:
+            f.write('exe')
+
+        self.assertEqual(hub.get_chrome_version(fake_exe, {}), '136.0.7103.93')
+        self.assertIn('Chrome/136.0.0.0', hub.get_chrome_user_agent(fake_exe))
+        self.assertFalse(hub.has_pending_chrome_update(fake_exe))
+
+        with open(os.path.join(fake_app, 'new_chrome.exe'), 'w', encoding='utf-8') as f:
+            f.write('new')
+        self.assertTrue(hub.has_pending_chrome_update(fake_exe))
 
 
 if __name__ == '__main__':

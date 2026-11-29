@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from tkinter import messagebox, ttk
 
-APP_VERSION = '1.0.3'
+APP_VERSION = '1.0.4'
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ICON_PATH = os.path.join(APP_DIR, 'icon.ico')
 GITHUB_REPO = 'interaxialab/clean-chrome-hub'
@@ -426,6 +426,22 @@ def kill_all_chrome():
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW
     )
 
+def has_any_chrome_process():
+    try:
+        out = subprocess.check_output(
+            ['tasklist', '/FI', 'IMAGENAME eq chrome.exe', '/NH'],
+            stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW
+        ).decode('utf-8', 'ignore').lower()
+        return 'chrome.exe' in out
+    except Exception:
+        return False
+
+def has_pending_update(chrome_exe_path):
+    try:
+        return bool(chrome_exe_path and os.path.exists(os.path.join(os.path.dirname(chrome_exe_path), 'new_chrome.exe')))
+    except Exception:
+        return False
+
 def write_kill_event(path, payload):
     if not path:
         return
@@ -536,7 +552,7 @@ try:
 
     if seen_window and not stop_event.is_set():
         closed_streak = 0
-        while closed_streak < 2 and not stop_event.is_set():
+        while not stop_event.is_set():
             if stop_event.wait(1.0):
                 break
             if mode == 'pid' and proc.poll() is not None and not get_iso_browser_pids():
@@ -545,6 +561,14 @@ try:
                 closed_streak = 0
             else:
                 closed_streak += 1
+                # При автообновлении Chrome ("Перезапустить для обновления") окна исчезают на 3–6 сек,
+                # пока new_chrome.exe заменяет chrome.exe: держим пояс и Kill-Switch до 10 сек.
+                if mode == 'all' and (has_pending_update(chrome_exe) or has_any_chrome_process()):
+                    max_streak = 10
+                else:
+                    max_streak = 2
+                if closed_streak >= max_streak:
+                    break
 finally:
     stop_event.set()
     if orig_tz and (killed_by_ks[0] or not peer_lock_alive(peer_locks)):
@@ -726,12 +750,37 @@ def find_chrome():
     return None
 
 
-def get_chrome_version(chrome_exe, local_state_data):
-    app_dir = os.path.dirname(chrome_exe)
-    vers = [x for x in os.listdir(app_dir) if re.match(r'^\d+\.\d+\.\d+\.\d+$', x)] if os.path.isdir(app_dir) else []
-    if vers:
-        return sorted(vers, key=lambda s: [int(t) for t in s.split('.')])[-1]
-    return (local_state_data.get('variations_permanent_consistency_country') or ['158.0.8127.37'])[0]
+def get_chrome_version(chrome_exe, local_state_data=None):
+    ls = local_state_data if isinstance(local_state_data, dict) else {}
+    if chrome_exe:
+        app_dir = os.path.dirname(chrome_exe)
+        vers = [x for x in os.listdir(app_dir) if re.match(r'^\d+\.\d+\.\d+\.\d+$', x)] if os.path.isdir(app_dir) else []
+        if vers:
+            return sorted(vers, key=lambda s: [int(t) for t in s.split('.')])[-1]
+    return (ls.get('variations_permanent_consistency_country') or ['136.0.0.0'])[0]
+
+
+def has_pending_chrome_update(chrome_exe=None):
+    exe = chrome_exe or find_chrome()
+    if not exe:
+        return False
+    return os.path.exists(os.path.join(os.path.dirname(exe), 'new_chrome.exe'))
+
+
+_CACHED_CHROME_UA = None
+
+
+def get_chrome_user_agent(chrome_exe=None):
+    global _CACHED_CHROME_UA
+    if chrome_exe is None and _CACHED_CHROME_UA:
+        return _CACHED_CHROME_UA
+    exe = chrome_exe or find_chrome()
+    ver = get_chrome_version(exe, {}) if exe else '136.0.0.0'
+    major = ver.split('.')[0] if ver and ver.split('.')[0].isdigit() else '136'
+    ua = f'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36'
+    if chrome_exe is None:
+        _CACHED_CHROME_UA = ua
+    return ua
 
 
 def pid_alive(pid):
@@ -1066,7 +1115,7 @@ def quick_check_ip(timeout=2):
 
 
 def _curl_request(url, method='GET', headers=None, data=None, follow=True, timeout=6):
-    ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    ua = get_chrome_user_agent()
     cmd = ['curl.exe', '-s', '-i', '--max-time', str(timeout), '-A', ua]
     if follow:
         cmd.append('-L')
@@ -1672,6 +1721,7 @@ class HubApp:
         self._last_focus_reload = 0.0
         self.update_info = None
         self._checking_update = False
+        self._chrome_update_dismissed = False
         self.color_filter = 'all'
         self.profiles = load_profiles()
         self.filtered = list(self.profiles)
@@ -1895,6 +1945,17 @@ class HubApp:
             bg='#1a0508', fg='#ffd6d6', relief='flat', padx=8, pady=2, font=('Segoe UI', 8)
         ).pack(side='right')
 
+        self.chrome_upd_frame = tk.Frame(self.root, bg='#1f1505', padx=12, pady=7, highlightbackground='#5c3d0c', highlightthickness=1)
+        tk.Label(
+            self.chrome_upd_frame,
+            text='Chrome скачал обновление (new_chrome.exe) — чтобы применить его безопасно, закройте Chrome и откройте профиль снова через Хаб.',
+            bg='#1f1505', fg='#fde047', font=('Segoe UI', 8, 'bold'), anchor='w', justify='left'
+        ).pack(side='left', fill='x', expand=True)
+        tk.Button(
+            self.chrome_upd_frame, text='Скрыть', command=self._dismiss_chrome_upd_banner,
+            bg='#140e03', fg='#fde047', relief='flat', padx=8, pady=2, font=('Segoe UI', 8)
+        ).pack(side='right')
+
         mid_ctrl = tk.Frame(self.root, bg=bg)
         mid_ctrl.pack(fill='x', padx=14, pady=(0, 6))
 
@@ -2079,6 +2140,21 @@ class HubApp:
     def _hide_alert_banner(self):
         if self.alert_frame.winfo_ismapped():
             self.alert_frame.pack_forget()
+
+    def _dismiss_chrome_upd_banner(self):
+        self._chrome_update_dismissed = True
+        if self.chrome_upd_frame.winfo_ismapped():
+            self.chrome_upd_frame.pack_forget()
+
+    def _sync_chrome_upd_banner(self):
+        pending = has_pending_chrome_update()
+        if pending and not self._chrome_update_dismissed:
+            if not self.chrome_upd_frame.winfo_ismapped():
+                self.chrome_upd_frame.pack(fill='x', padx=14, pady=(0, 8), after=self.root.winfo_children()[0])
+        elif not pending:
+            self._chrome_update_dismissed = False
+            if self.chrome_upd_frame.winfo_ismapped():
+                self.chrome_upd_frame.pack_forget()
 
     def _on_window_focus(self, event):
         if event.widget is not self.root:
@@ -2416,6 +2492,7 @@ class HubApp:
         home_part = f" | Родной: {home_tz}" if home_tz else ''
         note = (' [' + ', '.join(extra) + ']') if extra else ''
         self.tz_lbl.config(text=f'Пояс ОС: {tz}{home_part}{note}')
+        self._sync_chrome_upd_banner()
         self.root.after(2500, self.refresh_tz_label)
 
     def _poll_kill_event(self):
@@ -2519,9 +2596,13 @@ class HubApp:
         if not st:
             return 'Проверка ещё не завершена.'
         reg, is_fb = self._resolve_target_region(st)
+        chrome_exe = find_chrome()
+        chrome_ver = get_chrome_version(chrome_exe, {}) if chrome_exe else 'не найден'
+        chrome_upd_note = ' [ожидает перезапуск для обновления]' if has_pending_chrome_update(chrome_exe) else ''
         icons = {'good': '[OK]', 'warn': '[ВНИМАНИЕ]', 'bad': '[БЛОК/РИСК]'}
         lines = [
             f'=== ЧИСТЫЙ ХРОМ v.{APP_VERSION} — СВОДКА ПО IP И ЧИСТОТЕ ===',
+            f"Google Chrome: v.{chrome_ver}{chrome_upd_note}",
             f"IP: {st['ip']}",
             f"Страна / Город: {st['ipinfo_country']} — {st['country_name']} ({st['city']})",
             f"Провайдер / ASN: {st['org']}",
@@ -2677,7 +2758,10 @@ class HubApp:
                 ('• ', None), ('Красный (ОПАСНО / БЛОК)', 'bad'),
                 (' — страна или IP в блоке; переключите сервер VPN и нажмите «Обновить IP».\n', None),
             ]),
-            ('9. Вопросы, баги и поддержка', [
+            ('9. Автообновление Chrome и поддержка', [
+                ('• Если Chrome скачал обновление в фоне, хаб покажет жёлтую подсказку: лучше ', None),
+                ('закрыть Chrome и открыть профиль заново через Хаб', 'b'),
+                (', чтобы обновились все флаги и патчи. Даже если вы нажали «Перезапустить» внутри Chrome, watcher удержит часовой пояс и Kill-Switch до 10 сек.\n', None),
                 ('• По любым вопросам и предложениям пишите в наш Telegram-чат (тема Clean-chrome): ', None),
                 (TELEGRAM_CHAT_URL, 'b'), ('\n', None),
             ]),
