@@ -252,7 +252,7 @@ class TestCleanChromeHub(unittest.TestCase):
         self.assertEqual(cfg2['profile_meta']['Profile 6']['note'], 'Gemini Pro')
 
     def test_version_icon_and_bat_crlf(self):
-        self.assertEqual(hub.APP_VERSION, '1.0.5')
+        self.assertEqual(hub.APP_VERSION, '1.0.6')
         with open(os.path.join(PROJECT_DIR, 'VERSION'), 'r', encoding='utf-8') as f:
             self.assertEqual(f.read().strip(), hub.APP_VERSION)
         icon_p = os.path.join(PROJECT_DIR, 'icon.ico')
@@ -304,6 +304,37 @@ class TestCleanChromeHub(unittest.TestCase):
         with open(os.path.join(fake_app, 'new_chrome.exe'), 'w', encoding='utf-8') as f:
             f.write('new')
         self.assertTrue(hub.has_pending_chrome_update(fake_exe))
+
+    def test_google_geo_currency_youtube_captcha_and_eea_parsers(self):
+        self.assertEqual(hub._parse_google_terms_country('<div>Country version: <span>Japan</span></div>'), 'Japan')
+        self.assertEqual(hub._parse_google_terms_country('Country version: Sweden\n'), 'Sweden')
+        self.assertEqual(hub._parse_google_one_country('<body data-x="1" country="JP">'), 'JP')
+
+        # AF_initData валюта должна побеждать статический JSON-LD priceCurrency=USD
+        plans_jp = '{"priceCurrency": "USD"} ... ["JPY", 290000000] <span>¥290/mo</span>'
+        self.assertEqual(hub._parse_google_one_currency(plans_jp), 'JPY')
+        self.assertEqual(hub._parse_google_one_currency('["SGD", 2980000]'), 'SGD')
+        self.assertEqual(hub._parse_google_one_currency('["SEK", 19000000]'), 'SEK')
+        self.assertEqual(hub._parse_google_one_currency('<span>€1.99/mo</span>'), 'EUR')
+        self.assertEqual(hub._parse_google_one_currency('<span>S$2.98/mo</span>'), 'SGD')
+
+        self.assertEqual(hub._parse_youtube_gl('{"INNERTUBE_CONTEXT":{"client":{"GL":"SE"}}}'), 'SE')
+        self.assertEqual(hub._parse_youtube_gl('no gl here'), 'unknown')
+
+        lv_ok, lbl_ok, _ = hub._parse_google_search_captcha({'status': 200, 'locations': [], 'body': '<html>weather</html>', 'ttfb_ms': 180})
+        self.assertEqual((lv_ok, lbl_ok), ('good', 'Без капчи'))
+        lv_cap, lbl_cap, _ = hub._parse_google_search_captcha({'status': 302, 'locations': ['https://www.google.com/sorry/index?continue=...'], 'body': '', 'ttfb_ms': 95})
+        self.assertEqual((lv_cap, lbl_cap), ('warn', 'Капча (/sorry/)'))
+
+        lv_se, warn_se = hub._classify_google_region('Sweden', 'SE')
+        self.assertEqual(lv_se, 'warn')
+        self.assertIn('ЕЭЗ', warn_se)
+        self.assertEqual(hub._classify_google_region('United Kingdom', 'GB')[0], 'warn')
+        self.assertEqual(hub._classify_google_region('Switzerland', 'CH')[0], 'warn')
+        self.assertEqual(hub._classify_google_region('Nigeria', 'NG')[0], 'warn')
+        self.assertEqual(hub._classify_google_region('Russia', 'RU')[0], 'bad')
+        self.assertEqual(hub._classify_google_region('Japan', 'JP'), ('good', ''))
+        self.assertEqual(hub._classify_google_region('Singapore', 'SG'), ('good', ''))
 
 
 if __name__ == '__main__':
