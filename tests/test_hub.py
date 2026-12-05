@@ -2089,10 +2089,10 @@ class TestVisualsAndSeasonalTheme(unittest.TestCase):
         hist = ui_oled.LatencyHistory(maxlen=20)
         for i in range(20):
             hist.add(None if i in (3, 9) else 48, '198.51.100.1' if i < 10 else '198.51.100.2')
-        self.assertEqual(hist.caption(), 'IP 48 мс · 20 проверок · 2 сбоя · 1 смена IP')
+        self.assertEqual(hist.caption(), 'RTT 48 мс · 20 проверок · 2 сбоя · 1 смена IP')
         hist2 = ui_oled.LatencyHistory()
         hist2.add(None)
-        self.assertEqual(hist2.caption(), 'IP нет ответа · 1 проверка · 1 сбой · 0 смен IP')
+        self.assertEqual(hist2.caption(), 'RTT нет ответа · 1 проверка · 1 сбой · 0 смен IP')
 
     # --- ревью PR #5: кадр снега не перекрашивает снежинки (CPU) — без реального окна
     def test_snow_render_skips_unchanged_fill(self):
@@ -2230,6 +2230,62 @@ class TestVisualsAndSeasonalTheme(unittest.TestCase):
         finally:
             root.update()  # отработать отложенный ttk::ThemeChanged до destroy
             root.destroy()
+
+
+    # --- Пульс сети = RTT (запрос → первый байт после TLS), а не время всей проверки (мок curl, без сети)
+    def test_quick_check_ip_timed_rtt(self):
+        from unittest import mock
+        from core import ip_checker
+
+        trace = 'fl=1\nip=203.0.113.24\nloc=JP\nwarp=off\n'
+        mk = ip_checker._TIMING_MARKER
+
+        def out(body, timing):
+            return (body + mk + timing).encode('utf-8')
+
+        # 1) Маркер разобран и отрезан до парсинга trace: rtt = starttransfer − appconnect
+        #    (TCP connect через TUN ≈ 0.7 мс — локальный, в RTT не участвует)
+        with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=out(trace, '0.139000|0.181000|0.181200')) as m:
+            ip, loc, rtt, total = ip_checker.quick_check_ip_timed(timeout=2)
+        self.assertEqual((ip, loc, rtt, total), ('203.0.113.24', 'JP', 42, 181))
+        cmd = m.call_args[0][0]
+        self.assertIn('-w', cmd)
+        self.assertIn('%{time_appconnect}|%{time_starttransfer}', cmd[cmd.index('-w') + 1])
+        self.assertEqual(cmd[-1], 'https://1.1.1.1/cdn-cgi/trace')
+
+        # 2) Десятичная запятая (локали curl)
+        with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=out(trace, '0,150000|0,191000|0,200000')):
+            self.assertEqual(ip_checker.quick_check_ip_timed()[2:], (41, 200))
+
+        # 3) Нет/нулевой тайминг → rtt None, IP при этом определён
+        for timing in ('', '0.000000|0.000000|0.000000', 'x|y|z', '0.03|0.02|0.1'):
+            with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=out(trace, timing)):
+                ip, loc, rtt, _ = ip_checker.quick_check_ip_timed()
+            self.assertEqual((ip, loc, rtt), ('203.0.113.24', 'JP', None), timing)
+        with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=trace.encode()):
+            self.assertEqual(ip_checker.quick_check_ip_timed(), ('203.0.113.24', 'JP', None, None))
+
+        # 4) Запасной URL: 1.1.1.1 падает, cloudflare.com пуст, icanhazip отвечает
+        seq = [OSError('fail'), out('', '0.010|0.020|0.050'), out('198.51.100.7\n', '0.050|0.080|0.090')]
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=seq) as m:
+            self.assertEqual(ip_checker.quick_check_ip_timed(), ('198.51.100.7', '', 30, 90))
+        self.assertEqual(m.call_count, 3)
+        self.assertEqual(m.call_args[0][0][-1], 'https://icanhazip.com')
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=OSError('offline')):
+            self.assertEqual(ip_checker.quick_check_ip_timed(), (None, '', None, None))
+
+        # 5) quick_check_ip не изменилась: без -w, тот же результат (ip, loc)
+        with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=trace.encode()) as m:
+            self.assertEqual(ip_checker.quick_check_ip(timeout=2), ('203.0.113.24', 'JP'))
+        self.assertNotIn('-w', m.call_args[0][0])
+
+        # 6) IP есть, тайминга нет — точка не ставится, но смена IP учитывается
+        from core import ui_oled
+        hist = ui_oled.LatencyHistory()
+        hist.add(42, '203.0.113.24')
+        hist.note_ip('203.0.113.25')
+        self.assertEqual(hist.values, [42])
+        self.assertEqual(hist.caption(), 'RTT 42 мс · 1 проверка · 1 смена IP')
 
 
 if __name__ == '__main__':

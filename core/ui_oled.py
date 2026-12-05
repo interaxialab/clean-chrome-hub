@@ -802,7 +802,7 @@ def ru_plural(n, forms):
 
 
 class LatencyHistory:
-    """Кольцевая история задержки фоновых проверок IP (мс; None — проверка не прошла)."""
+    """Кольцевая история RTT фоновых проверок IP (запрос → первый байт по TLS, мс; None — проверка не прошла)."""
 
     def __init__(self, maxlen=20):
         self.maxlen = max(2, int(maxlen))
@@ -814,6 +814,10 @@ class LatencyHistory:
         self.values.append(None if ms is None else max(0, int(ms)))
         if len(self.values) > self.maxlen:
             del self.values[:len(self.values) - self.maxlen]
+        self.note_ip(ip)
+
+    def note_ip(self, ip):
+        """Учитывает смену IP без точки на графике (IP получен, но curl не отдал тайминг)."""
         if ip:
             if self._last_ip and ip != self._last_ip:
                 self.ip_changes += 1
@@ -836,7 +840,7 @@ class LatencyHistory:
         last = self.last
         last_txt = f'{last} мс' if last is not None else 'нет ответа'
         n = len(self.values)
-        parts = [f'IP {last_txt}', f"{n} {ru_plural(n, ('проверка', 'проверки', 'проверок'))}"]
+        parts = [f'RTT {last_txt}', f"{n} {ru_plural(n, ('проверка', 'проверки', 'проверок'))}"]
         if self.failures:
             parts.append(f"{self.failures} {ru_plural(self.failures, ('сбой', 'сбоя', 'сбоев'))}")
         parts.append(f"{self.ip_changes} {ru_plural(self.ip_changes, ('смена', 'смены', 'смен'))} IP")

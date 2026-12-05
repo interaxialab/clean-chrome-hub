@@ -156,6 +156,7 @@ from core.ip_checker import (
     check_ip_and_ai_services,
     check_proxy_geo,
     quick_check_ip,
+    quick_check_ip_timed,
 )
 from core.privacy_shield import (
     apply_user_shield,
@@ -2045,10 +2046,9 @@ class HubApp:
         def worker():
             if self._ip_refreshing or self._launching:
                 return
-            t0 = time.perf_counter()
-            cur_ip, _ = quick_check_ip(timeout=2)
-            ms = int((time.perf_counter() - t0) * 1000) if cur_ip else None
-            self.root.after(0, lambda m=ms, ip=cur_ip: self._record_pulse(m, ip or ''))
+            # Пульс сети: RTT = запрос→первый байт по открытому TLS через туннель (почти пинг), а не вся проверка
+            cur_ip, _, rtt_ms, _total_ms = quick_check_ip_timed(timeout=2)
+            self.root.after(0, lambda m=rtt_ms, ip=cur_ip: self._record_pulse(m, ip or ''))
             known_ip = (self.ip_state or {}).get('ip')
             if cur_ip and known_ip and known_ip != '?' and cur_ip != known_ip:
                 self.root.after(0, self.refresh_ip_async)
@@ -2056,7 +2056,10 @@ class HubApp:
         self.root.after(10000, self._background_ip_watch)
 
     def _record_pulse(self, ms, ip=''):
-        self.latency_history.add(ms, ip)
+        if ip and ms is None:
+            self.latency_history.note_ip(ip)  # IP есть, тайминга нет — это не сбой, точку не ставим
+        else:
+            self.latency_history.add(ms if ip else None, ip)
         if hasattr(self, 'pulse_spark'):
             self.pulse_spark.set_history(self.latency_history)
 
