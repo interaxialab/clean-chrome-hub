@@ -924,5 +924,332 @@ class TestAuditFixesV141(unittest.TestCase):
         self.assertEqual(src.count('tk.Button('), 1)
 
 
+class TestP2Hardening(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='clean_chrome_p2_')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # --- P2-1: DoH DNS через туннель (fail-closed, без системного getaddrinfo)
+    def test_p2_1_doh_parser_cache_literal_and_fail_closed(self):
+        import socket
+        import struct
+        from unittest import mock
+        from core import win_net
+
+        win_net.clear_doh_cache()
+
+        # 1. Парсер A-записи из заранее собранного DNS wire-format ответа
+        tid = 0x1234
+        qname = b'\x07example\x03com\x00'
+        header = struct.pack('!HHHHHH', tid, 0x8180, 1, 2, 0, 0)
+        question = qname + struct.pack('!HH', 1, 1)
+        # Первый ответ — CNAME (пропускается), второй — A (93.184.216.34, TTL=120)
+        ans_cname = b'\xc0\x0c' + struct.pack('!HHIH', 5, 1, 60, 2) + b'\xc0\x0c'
+        ans_a = b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 120, 4) + socket.inet_aton('93.184.216.34')
+        wire_resp = header + question + ans_cname + ans_a
+
+        ips, ttl = win_net.parse_dns_a_records(wire_resp, expected_tid=tid)
+        self.assertEqual(ips, ['93.184.216.34'])
+        self.assertEqual(ttl, 120)
+        self.assertEqual(win_net.parse_dns_a_records(wire_resp, expected_tid=0x9999), ([], 0))
+
+        # 2. IPv4-литерал возвращается напрямую без DoH-запроса
+        with mock.patch.object(win_net, '_doh_post_via_interface') as m_post:
+            self.assertEqual(win_net.resolve_via_doh('1.2.3.4', if_index=7), ['1.2.3.4'])
+            m_post.assert_not_called()
+
+        # 3. TTL-кэш: повторный вызов не ходит в сеть
+        def fake_post(_doh_ip, wire_q, _if_idx, timeout=4):
+            q_tid = struct.unpack('!H', wire_q[:2])[0]
+            h = struct.pack('!HHHHHH', q_tid, 0x8180, 1, 1, 0, 0)
+            q = b'\x07example\x03com\x00' + struct.pack('!HH', 1, 1)
+            a = b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 180, 4) + socket.inet_aton('93.184.216.34')
+            return h + q + a
+
+        with mock.patch.object(win_net, '_doh_post_via_interface', side_effect=fake_post) as m_post:
+            self.assertEqual(win_net.resolve_via_doh('example.com', if_index=7), ['93.184.216.34'])
+            self.assertEqual(win_net.resolve_via_doh('example.com', if_index=7), ['93.184.216.34'])
+            self.assertEqual(m_post.call_count, 1)
+
+        # 4. При сбое DoH — fail-closed, socket.getaddrinfo НЕ вызывается
+        win_net.clear_doh_cache()
+        gw = win_net.VPNGatewayServer(if_index=7, adapter_name='TestTUN')
+        with mock.patch.object(win_net, 'is_adapter_up', return_value=True), \
+             mock.patch.object(win_net, '_doh_post_via_interface', side_effect=OSError('doh down')), \
+             mock.patch.object(socket, 'getaddrinfo', side_effect=AssertionError('getaddrinfo must not be called!')):
+            with self.assertRaises(ConnectionError):
+                gw._connect_via_vpn('blocked.example', 443)
+
+    # --- P2-2: постоянный порт VPN-шлюза + sanitize gateway_port
+    def test_p2_2_gateway_persistent_port_and_config_sanitization(self):
+        from core import chrome_engine, win_net
+
+        self.assertEqual(chrome_engine.sanitize_app_config({'gateway_port': 49152})['gateway_port'], 49152)
+        self.assertEqual(chrome_engine.sanitize_app_config({'gateway_port': '50123'})['gateway_port'], 50123)
+        self.assertEqual(chrome_engine.sanitize_app_config({'gateway_port': 80})['gateway_port'], 0)
+        self.assertEqual(chrome_engine.sanitize_app_config({'gateway_port': 70000})['gateway_port'], 0)
+        self.assertEqual(chrome_engine.sanitize_app_config({'gateway_port': True})['gateway_port'], 0)
+        self.assertEqual(chrome_engine.sanitize_app_config({'gateway_port': 'abc'})['gateway_port'], 0)
+
+        adapters = win_net.list_active_adapters()
+        if not adapters:
+            self.skipTest('Нет активного адаптера для старта шлюза')
+        if_idx = adapters[0]['if_index']
+        gw1 = win_net.VPNGatewayServer(if_index=if_idx, adapter_name='Persist1')
+        p1 = gw1.start()
+        gw1.stop()
+        if gw1._accept_thread:
+            gw1._accept_thread.join(2)
+
+        gw2 = win_net.VPNGatewayServer(if_index=if_idx, adapter_name='Persist2')
+        try:
+            p2 = gw2.start(preferred_port=p1)
+            self.assertEqual(p2, p1)
+            # Если порт уже занят, новый шлюз обязан откатиться на случайный свободный порт
+            gw3 = win_net.VPNGatewayServer(if_index=if_idx, adapter_name='PersistFallback')
+            try:
+                p3 = gw3.start(preferred_port=p1)
+                self.assertNotEqual(p3, p1)
+                self.assertGreaterEqual(p3, 1024)
+            finally:
+                gw3.stop()
+        finally:
+            gw2.stop()
+
+    # --- P2-3: DPAPI шифрование ZIP-бэкапов профиля
+    def test_p2_3_dpapi_backup_encryption_and_restore(self):
+        import sys
+        if sys.platform != 'win32':
+            self.skipTest('DPAPI доступен только в Windows')
+        from core import backup_manager
+
+        secret_cookie = b'SUPER_SECRET_SESSION_COOKIE_1234567890'
+        secret_login = b'SQLITE_LOGIN_DATA_SECRET_TOKEN_XYZ'
+
+        enc = backup_manager.dpapi_protect(secret_cookie)
+        self.assertNotIn(secret_cookie, enc)
+        self.assertEqual(backup_manager.dpapi_unprotect(enc), secret_cookie)
+        self.assertEqual(backup_manager.dpapi_unprotect(backup_manager.dpapi_protect(b'')), b'')
+        with self.assertRaises(RuntimeError) as ctx:
+            backup_manager.dpapi_unprotect(b'corrupted_dpapi_blob')
+        self.assertIn('другим пользователем Windows', str(ctx.exception))
+
+        # Создаём профиль с чувствительными файлами и делаем зашифрованный бэкап
+        pdir = os.path.join(self.tmp, 'Profile 9')
+        os.makedirs(os.path.join(pdir, 'Network'), exist_ok=True)
+        with open(os.path.join(pdir, 'Cookies'), 'wb') as f:
+            f.write(secret_cookie)
+        with open(os.path.join(pdir, 'Network', 'Cookies'), 'wb') as f:
+            f.write(secret_cookie)
+        with open(os.path.join(pdir, 'Login Data'), 'wb') as f:
+            f.write(secret_login)
+        with open(os.path.join(pdir, 'Bookmarks'), 'wb') as f:
+            f.write(b'{"roots":{}}')
+
+        zip_p = os.path.join(self.tmp, 'enc_backup.zip')
+        res = backup_manager.backup_profile_to_zip(
+            {'dir': 'Profile 9', 'name': 'SecProf', 'email': 'sec@example.com'},
+            {'color': 'blue', 'note': 'DPAPI'},
+            zip_p, chrome_user_data_dir=self.tmp, encrypt=True,
+        )
+        self.assertTrue(res['encrypted'])
+        self.assertEqual(res['files_encrypted'], 3)
+
+        with zipfile.ZipFile(zip_p, 'r') as zf:
+            names = zf.namelist()
+            meta = json.loads(zf.read(backup_manager.BACKUP_META_FILENAME).decode('utf-8'))
+            self.assertTrue(meta['encrypted'])
+            self.assertIn('profile_data/Default/Cookies.dpapi', names)
+            self.assertIn('profile_data/Default/Network/Cookies.dpapi', names)
+            self.assertIn('profile_data/Default/Login Data.dpapi', names)
+            self.assertNotIn('profile_data/Default/Cookies', names)
+            self.assertNotIn(secret_cookie, zf.read('profile_data/Default/Cookies.dpapi'))
+            self.assertNotIn(secret_login, zf.read('profile_data/Default/Login Data.dpapi'))
+
+        # Прозрачное восстановление расшифровывает файлы на исходные имена
+        vaults_root = os.path.join(self.tmp, 'restored_enc')
+        restored = backup_manager.restore_profile_from_zip(zip_p, vaults_root)
+        def_dir = os.path.join(restored['user_data_dir'], 'Default')
+        with open(os.path.join(def_dir, 'Cookies'), 'rb') as f:
+            self.assertEqual(f.read(), secret_cookie)
+        with open(os.path.join(def_dir, 'Network', 'Cookies'), 'rb') as f:
+            self.assertEqual(f.read(), secret_cookie)
+        with open(os.path.join(def_dir, 'Login Data'), 'rb') as f:
+            self.assertEqual(f.read(), secret_login)
+        self.assertFalse(os.path.exists(os.path.join(def_dir, 'Cookies.dpapi')))
+
+    # --- P2-4: сбор состояния пояса/watcher'ов вне GUI-потока
+    def test_p2_4_collect_tz_status_snapshot_pure_function(self):
+        from unittest import mock
+        from core import chrome_engine
+
+        # 1. Спокойное состояние без watcher'ов — родной пояс выводится автоматически
+        with mock.patch.object(chrome_engine, 'get_current_tz', return_value='Russian Standard Time'), \
+             mock.patch.object(chrome_engine, 'read_lock_info', return_value=None), \
+             mock.patch.object(chrome_engine, 'read_active_pid_locks', return_value=[]), \
+             mock.patch.object(chrome_engine, 'lock_alive', return_value=False), \
+             mock.patch.object(chrome_engine, 'has_pending_chrome_update', return_value=False):
+            snap = chrome_engine.collect_tz_status_snapshot(home_tz='')
+        self.assertEqual(snap['tz'], 'Russian Standard Time')
+        self.assertEqual(snap['inferred_home_tz'], 'Russian Standard Time')
+        self.assertFalse(snap['watcher_alive'])
+        self.assertIn('Пояс ОС: Russian Standard Time', snap['label_text'])
+
+        # 2. Активен основной Chrome с Kill-Switch и изолированный Сейф
+        with mock.patch.object(chrome_engine, 'get_current_tz', return_value='Tokyo Standard Time'), \
+             mock.patch.object(chrome_engine, 'read_lock_info', return_value={'kill_switch': True, 'expected_ip': '198.51.100.1'}), \
+             mock.patch.object(chrome_engine, 'read_active_pid_locks', return_value=[{'kill_switch': True, 'expected_ip': '198.51.100.2'}]), \
+             mock.patch.object(chrome_engine, 'lock_alive', return_value=False), \
+             mock.patch.object(chrome_engine, 'has_pending_chrome_update', return_value=True):
+            snap2 = chrome_engine.collect_tz_status_snapshot(home_tz='Vladivostok Standard Time')
+        self.assertTrue(snap2['watcher_alive'])
+        self.assertEqual(snap2['inferred_home_tz'], '')
+        self.assertTrue(snap2['pending_chrome_update'])
+        self.assertIn('Kill-Switch: 198.51.100.1', snap2['label_text'])
+        self.assertIn('Инкогнито KS: 198.51.100.2', snap2['label_text'])
+
+    # --- P2-5: клавиатура (Tab/Focus/Enter/Space) для OledButton
+    def test_p2_5_oled_button_keyboard_focus_and_activation(self):
+        import tkinter as tk
+        from core import ui_oled
+
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('Tk дисплей недоступен в этом окружении')
+        root.withdraw()
+        try:
+            try:
+                root.attributes('-alpha', 0.0)
+            except tk.TclError:
+                pass
+            root.geometry('120x60+-32000+-32000')
+            hits = []
+            btn = ui_oled.OledButton(root, text='OK', command=lambda: hits.append('hit'), variant='primary')
+            btn.pack()
+            self.assertEqual(str(btn.cget('takefocus')), '1')
+
+            root.deiconify()
+            root.update()
+            btn.focus_force()
+            root.update()
+            self.assertTrue(btn._focused)
+
+            btn.event_generate('<Return>')
+            root.update()
+            btn.event_generate('<space>')
+            root.update()
+            self.assertEqual(len(hits), 2)
+
+            btn.config(state='disabled')
+            self.assertEqual(str(btn.cget('takefocus')), '0')
+            self.assertFalse(btn._focused)
+            btn.event_generate('<Return>')
+            btn.event_generate('<space>')
+            root.update()
+            self.assertEqual(len(hits), 2)
+        finally:
+            root.destroy()
+
+    # --- P2-6: quick_check_ip и watcher с прокси профиля
+    def test_p2_6_quick_check_ip_proxy_flags(self):
+        from unittest import mock
+        from core import ip_checker, chrome_engine
+
+        trace_resp = b'fl=1\nip=198.51.100.77\nloc=DE\n'
+
+        # 1) HTTP proxy -> -x
+        with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=trace_resp) as m_co:
+            ip, loc = ip_checker.quick_check_ip(timeout=3, proxy='http://127.0.0.1:7890')
+        self.assertEqual((ip, loc), ('198.51.100.77', 'DE'))
+        cmd = m_co.call_args[0][0]
+        self.assertIn('-x', cmd)
+        self.assertEqual(cmd[cmd.index('-x') + 1], 'http://127.0.0.1:7890')
+        self.assertNotIn('--socks5-hostname', cmd)
+
+        # 2) SOCKS5 proxy -> --socks5-hostname host:port
+        with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=trace_resp) as m_co:
+            ip2, loc2 = ip_checker.quick_check_ip(timeout=3, proxy='socks5://127.0.0.1:10808')
+        self.assertEqual((ip2, loc2), ('198.51.100.77', 'DE'))
+        cmd2 = m_co.call_args[0][0]
+        self.assertIn('--socks5-hostname', cmd2)
+        self.assertEqual(cmd2[cmd2.index('--socks5-hostname') + 1], '127.0.0.1:10808')
+        self.assertNotIn('-x', cmd2)
+
+        # 3) Пустой прокси -> без -x и --socks5-hostname
+        with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=trace_resp) as m_co:
+            ip3, _ = ip_checker.quick_check_ip(timeout=2, proxy='')
+        self.assertEqual(ip3, '198.51.100.77')
+        cmd3 = m_co.call_args[0][0]
+        self.assertNotIn('-x', cmd3)
+        self.assertNotIn('--socks5-hostname', cmd3)
+
+        # 4) WATCHER_SOURCE использует proxy в quick_check_ip
+        compile(chrome_engine.WATCHER_SOURCE, 'watcher.py', 'exec')
+        self.assertIn('quick_check_ip(timeout=2, proxy=proxy)', chrome_engine.WATCHER_SOURCE)
+        self.assertIn('--socks5-hostname', chrome_engine.WATCHER_SOURCE)
+
+    # --- P2-7: предупреждение о локальном DNS для socks4://
+    def test_p2_7_socks4_dns_leak_warning(self):
+        from core import chrome_engine as ce
+
+        self.assertEqual(ce.normalize_proxy_url('socks4://127.0.0.1:1080'), 'socks4://127.0.0.1:1080')
+        warn = ce.proxy_dns_leak_warning('socks4://127.0.0.1:1080')
+        self.assertTrue(bool(warn))
+        self.assertIn('DNS', warn)
+        self.assertTrue(bool(ce.proxy_dns_leak_warning('SOCKS4://127.0.0.1:1080')))
+        for safe_url in ('', None, 'socks5://127.0.0.1:10808', 'http://127.0.0.1:7890', 'https://127.0.0.1:8443'):
+            self.assertEqual(ce.proxy_dns_leak_warning(safe_url), '')
+
+    # --- P2-8: сверка региона и прокси в уже открытом Chrome
+    def test_p2_8_launch_conflict_proxy_and_region(self):
+        from core import chrome_engine as ce
+
+        # Пустой meta -> нет конфликта
+        self.assertEqual(ce.launch_conflict(None, 'socks5://127.0.0.1:1080', 'JP'), '')
+        self.assertEqual(ce.launch_conflict({}, 'socks5://127.0.0.1:1080', 'JP'), '')
+
+        # Совпадение и прокси, и региона -> ''
+        self.assertEqual(
+            ce.launch_conflict({'proxy': 'socks5://127.0.0.1:1080', 'region': 'JP'}, 'SOCKS5://127.0.0.1:1080', 'jp'),
+            '',
+        )
+        self.assertEqual(ce.launch_conflict({'proxy': '', 'region': 'NL'}, '', 'NL'), '')
+
+        # Конфликт прокси (в т.ч. приоритетнее региона и fail-closed без поля proxy)
+        self.assertEqual(
+            ce.launch_conflict({'proxy': '', 'region': 'JP'}, 'socks5://127.0.0.1:1080', 'JP'),
+            'proxy',
+        )
+        self.assertEqual(
+            ce.launch_conflict({'proxy': 'http://127.0.0.1:7890', 'region': 'JP'}, 'socks5://127.0.0.1:1080', 'DE'),
+            'proxy',
+        )
+        self.assertEqual(ce.launch_conflict({'pid': 123, 'region': 'JP'}, '', 'JP'), 'proxy')
+
+        # Конфликт региона (другой регион или lock старой версии без поля region -> fail-closed)
+        self.assertEqual(ce.launch_conflict({'proxy': '', 'region': 'JP'}, '', 'DE'), 'region')
+        self.assertEqual(ce.launch_conflict({'proxy': ''}, '', 'JP'), 'region')
+        self.assertEqual(ce.launch_conflict({'proxy': '', 'region': ''}, '', 'US'), 'region')
+
+        # WATCHER_SOURCE пишет region в lock_meta и компилируется
+        compile(ce.WATCHER_SOURCE, 'watcher.py', 'exec')
+        self.assertIn("'region':", ce.WATCHER_SOURCE)
+
+    def test_p2_review_thread_safety_and_enter_bindings(self):
+        import inspect
+        src = inspect.getsource(hub.HubApp._on_vpn_tunnel_dropped)
+        body_before_handle = src.split('def handle():', 1)[0]
+        # Фоновый поток шлюза не должен читать Tk-переменные
+        self.assertNotIn('kill_switch_var', body_before_handle)
+        self.assertIn('_kill_switch_on', body_before_handle)
+        # Enter не запускает установку обновления, не копирует отчёт и не дёргает сеть в инфо-окнах
+        self.assertNotIn('<Return>', inspect.getsource(hub.HubApp._show_update_dialog))
+        self.assertNotIn('on_copy_anon()', inspect.getsource(hub.HubApp.show_event_log_dialog).split("'<Return>'", 1)[1])
+        self.assertNotIn('refresh_ip_async', inspect.getsource(hub.HubApp.show_ip_details).split("'<Return>'", 1)[1])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

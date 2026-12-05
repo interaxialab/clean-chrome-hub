@@ -74,17 +74,43 @@ def normalize_proxy_url(raw):
     return f"{scheme}://{m.group('host')}:{port}"
 
 
-def proxy_conflict(active_meta, effective_proxy):
-    """True, если уже запущенный Хабом Chrome работает с другим прокси.
+def proxy_dns_leak_warning(url):
+    """Возвращает предупреждение о локальной утечке DNS для socks4:// или ''."""
+    s = (url or '').strip().lower()
+    if s.startswith('socks4://'):
+        return (
+            'Протокол SOCKS4 резолвит доменные имена (DNS) локально, мимо прокси — '
+            'возможна утечка DNS-запросов вашему провайдеру.\n'
+            'Рекомендуется использовать socks5:// или http://.'
+        )
+    return ''
 
-    --proxy-server действует на весь процесс Chrome (все профили одного User Data), поэтому
-    второй профиль, открытый в уже работающем браузере, молча использует прокси первого."""
+
+def launch_conflict(active_meta, effective_proxy, region=''):
+    """Возвращает причину конфликта ('proxy' | 'region' | '') при запуске в уже открытом Chrome.
+
+    Флаги --proxy-server и --lang/--accept-lang действуют на весь процесс Chrome (один User Data),
+    поэтому открытие профиля с другим прокси или регионом без перезапуска молча унаследует параметры
+    первого запуска. Отсутствие поля в lock-файле старой версии трактуется fail-closed."""
     if not active_meta:
-        return False
+        return ''
     if 'proxy' not in active_meta:
-        # Lock от старой версии Хаба: прокси неизвестен — считаем конфликтом (fail-closed)
-        return True
-    return (active_meta.get('proxy') or '').strip().lower() != (effective_proxy or '').strip().lower()
+        return 'proxy'
+    if (active_meta.get('proxy') or '').strip().lower() != (effective_proxy or '').strip().lower():
+        return 'proxy'
+    want_reg = (region or '').strip().upper()
+    if want_reg:
+        if 'region' not in active_meta:
+            return 'region'
+        cur_reg = (active_meta.get('region') or '').strip().upper()
+        if cur_reg != want_reg:
+            return 'region'
+    return ''
+
+
+def proxy_conflict(active_meta, effective_proxy):
+    """True, если уже запущенный Хабом Chrome работает с другим прокси."""
+    return launch_conflict(active_meta, effective_proxy, region='') == 'proxy'
 
 
 WATCHER_SOURCE = r'''import ctypes, glob, json, os, re, shutil, subprocess, sys, threading, time
@@ -160,7 +186,19 @@ def _valid_ip(val):
     s = (val or '').strip()
     return bool(s and ('.' in s or ':' in s) and IP_RE.match(s))
 
-def quick_check_ip(timeout=2):
+def _build_proxy_args(proxy=''):
+    px = (proxy or '').strip().rstrip('/')
+    if not px:
+        return []
+    low = px.lower()
+    if low.startswith('socks5h://'):
+        return ['--socks5-hostname', px[len('socks5h://'):]]
+    if low.startswith('socks5://'):
+        return ['--socks5-hostname', px[len('socks5://'):]]
+    return ['-x', px]
+
+def quick_check_ip(timeout=2, proxy=''):
+    proxy_args = _build_proxy_args(proxy)
     for url, is_trace in (
         ('https://1.1.1.1/cdn-cgi/trace', True),
         ('https://www.cloudflare.com/cdn-cgi/trace', True),
@@ -168,8 +206,9 @@ def quick_check_ip(timeout=2):
         ('https://api.ipify.org', False),
     ):
         try:
+            cmd = ['curl.exe', '-s', '--max-time', str(timeout)] + proxy_args + [url]
             out = subprocess.check_output(
-                ['curl.exe', '-s', '--max-time', str(timeout), url],
+                cmd,
                 stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW
             ).decode('utf-8', 'ignore').strip()
         except Exception:
@@ -268,6 +307,7 @@ chrome_exe = job['chrome_exe']
 clean_dir = job.get('clean_dir', '')
 watch_dir_token = job.get('watch_dir_token') or 'AI_Isolated_Session'
 chrome_args = job.get('chrome_args', [])
+proxy = (job.get('proxy') or '').strip()
 kill_switch = bool(job.get('kill_switch', True))
 expected_ip = (job.get('expected_ip') or '').strip()
 expected_country = (job.get('expected_country') or '').strip().upper()
@@ -306,6 +346,7 @@ lock_meta = {
     'expected_country': expected_country,
     'kill_switch': kill_switch,
     'proxy': job.get('proxy', ''),
+    'region': (job.get('region') or '').strip().upper(),
     'token': watch_dir_token,
 }
 with open(my_lock, 'w', encoding='utf-8') as f:
@@ -319,7 +360,7 @@ def kill_switch_loop():
         return
     wait_sec = poll_interval
     while not stop_event.wait(wait_sec):
-        cur_ip, cur_loc = quick_check_ip(timeout=2)
+        cur_ip, cur_loc = quick_check_ip(timeout=2, proxy=proxy)
         if not cur_ip:
             # Сеть временно пропала / VPN переподключается — проверяем чаще
             wait_sec = 0.5
@@ -566,6 +607,15 @@ def sanitize_app_config(cfg, defaults=None):
         except (TypeError, ValueError):
             geo = None
     out['home_geoid'] = geo if isinstance(geo, int) and 0 < geo < 1_000_000 else None
+    gw_port = out.get('gateway_port', 0)
+    if isinstance(gw_port, bool):
+        gw_port = 0
+    elif not isinstance(gw_port, int):
+        try:
+            gw_port = int(str(gw_port).strip())
+        except (TypeError, ValueError):
+            gw_port = 0
+    out['gateway_port'] = gw_port if 1024 <= gw_port <= 65535 else 0
     rm = out.get('region_mode')
     if not isinstance(rm, str) or not (rm == 'AUTO' or (len(rm) == 2 and rm.isalpha())):
         out['region_mode'] = 'AUTO'
@@ -586,6 +636,7 @@ def load_app_config(config_path=CONFIG_PATH):
         'sync_win_geoid': True,
         'kill_switch': True,
         'vpn_guard': True,
+        'gateway_port': 0,
         'ai_guard_enabled': False,
         'ai_guard_apps': dict(DEFAULT_AI_GUARD_APPS),
         'region_mode': 'AUTO',
@@ -734,6 +785,46 @@ def any_watcher_alive():
     if any(lock_alive(p) for p in (LOCK_ALL, LEGACY_LOCK_ALL)):
         return True
     return bool(read_active_pid_locks())
+
+
+def collect_tz_status_snapshot(home_tz=''):
+    """Чистая функция сбора статуса пояса ОС и активных watcher'ов (вызывается в фоновом потоке)."""
+    tz = get_current_tz()
+    meta_all = read_lock_info(LOCK_ALL)
+    pid_metas = read_active_pid_locks()
+    meta_pid = pid_metas[0] if pid_metas else None
+    leg_all = lock_alive(LEGACY_LOCK_ALL)
+    watcher_alive = bool(meta_all or leg_all or pid_metas)
+
+    eff_home = (home_tz or '').strip()
+    inferred_home = ''
+    if not eff_home and tz and not watcher_alive:
+        eff_home = tz
+        inferred_home = tz
+
+    extra = []
+    if meta_all or leg_all:
+        if meta_all and meta_all.get('kill_switch') and meta_all.get('expected_ip'):
+            extra.append(f"Kill-Switch: {meta_all['expected_ip']}")
+        else:
+            extra.append('основной Chrome')
+    if meta_pid:
+        if meta_pid.get('kill_switch') and meta_pid.get('expected_ip'):
+            extra.append(f"Инкогнито KS: {meta_pid['expected_ip']}")
+        else:
+            extra.append('изолированная сессия')
+
+    home_part = f" | Родной: {eff_home}" if eff_home else ''
+    note = (' [' + ', '.join(extra) + ']') if extra else ''
+    return {
+        'tz': tz,
+        'home_tz': eff_home,
+        'inferred_home_tz': inferred_home,
+        'watcher_alive': watcher_alive,
+        'extra': extra,
+        'label_text': f'Пояс ОС: {tz}{home_part}{note}',
+        'pending_chrome_update': has_pending_chrome_update(),
+    }
 
 
 def get_current_tz():

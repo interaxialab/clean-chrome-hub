@@ -5,7 +5,6 @@
 import ctypes
 import json
 import os
-import random
 import re
 import socket
 import ssl
@@ -15,6 +14,8 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
+
+from core.win_net import build_dns_query, skip_dns_name
 
 if sys.platform == 'win32':
     import winreg
@@ -276,22 +277,11 @@ def probe_external_ipv6(timeout=3.0):
 
 
 def _build_dns_txt_query(qname):
-    tid = random.randint(1, 65535)
-    header = struct.pack('!HHHHHH', tid, 0x0100, 1, 0, 0, 0)
-    qbody = b''.join(bytes([len(lbl)]) + lbl.encode('ascii') for lbl in qname.strip('.').split('.')) + b'\x00'
-    return tid, header + qbody + struct.pack('!HH', 16, 1)
+    return build_dns_query(qname, qtype=16)
 
 
 def _skip_dns_name(data, offset):
-    n = len(data)
-    while offset < n:
-        b = data[offset]
-        if b == 0:
-            return offset + 1
-        if (b & 0xC0) == 0xC0:
-            return offset + 2
-        offset += 1 + b
-    return offset
+    return skip_dns_name(data, offset)
 
 
 def _parse_dns_txt_ips(data, expected_tid):

@@ -22,7 +22,21 @@ def _valid_ip_str(val):
     return bool(s and ('.' in s or ':' in s) and re.match(r'^[\da-fA-F\.:]+$', s))
 
 
-def quick_check_ip(timeout=2):
+def build_curl_proxy_args(proxy=''):
+    """Формирует аргументы прокси для curl.exe (--socks5-hostname для socks5://, -x для остальных)."""
+    px = (proxy or '').strip().rstrip('/')
+    if not px:
+        return []
+    low = px.lower()
+    if low.startswith('socks5h://'):
+        return ['--socks5-hostname', px[len('socks5h://'):]]
+    if low.startswith('socks5://'):
+        return ['--socks5-hostname', px[len('socks5://'):]]
+    return ['-x', px]
+
+
+def quick_check_ip(timeout=2, proxy=''):
+    proxy_args = build_curl_proxy_args(proxy)
     for url, is_trace in (
         ('https://1.1.1.1/cdn-cgi/trace', True),
         ('https://www.cloudflare.com/cdn-cgi/trace', True),
@@ -30,8 +44,9 @@ def quick_check_ip(timeout=2):
         ('https://api.ipify.org', False),
     ):
         try:
+            cmd = ['curl.exe', '-s', '--max-time', str(timeout)] + proxy_args + [url]
             out = subprocess.check_output(
-                ['curl.exe', '-s', '--max-time', str(timeout), url],
+                cmd,
                 stderr=subprocess.DEVNULL, creationflags=0x08000000
             ).decode('utf-8', 'ignore').strip()
         except Exception:

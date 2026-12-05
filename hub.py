@@ -52,6 +52,7 @@ from core.chrome_engine import (
     build_chrome_hardening_args,
     build_region_config,
     clean_profile_dir,
+    collect_tz_status_snapshot,
     consume_kill_event,
     country_code_to_chrome_id,
     create_new_profile_dir,
@@ -65,6 +66,7 @@ from core.chrome_engine import (
     has_pending_chrome_update,
     kill_all_chrome_processes,
     kill_pids,
+    launch_conflict,
     list_profile_dirs,
     list_windows_timezones,
     load_app_config,
@@ -77,6 +79,7 @@ from core.chrome_engine import (
     pid_alive,
     pid_lock_glob,
     proxy_conflict,
+    proxy_dns_leak_warning,
     read_active_pid_locks,
     read_lock_info,
     sanitize_app_config,
@@ -262,6 +265,8 @@ class HubApp:
 
         self.ip_state = None
         self._ip_refreshing = False
+        self._tz_refreshing = False
+        self._tz_poll_active = False
         self._launching = False
         self._last_focus_reload = 0.0
         self.update_info = None
@@ -277,6 +282,11 @@ class HubApp:
 
         self.glic_var = tk.BooleanVar(value=bool(self.cfg.get('glic_enabled', True)))
         self.kill_switch_var = tk.BooleanVar(value=bool(self.cfg.get('kill_switch', True)))
+        # Копия флага для фоновых потоков (шлюз VPN Guard): Tk-переменные читаем только из GUI-потока
+        self._kill_switch_on = bool(self.kill_switch_var.get())
+        self.kill_switch_var.trace_add(
+            'write', lambda *_: setattr(self, '_kill_switch_on', bool(self.kill_switch_var.get()))
+        )
         self.vpn_guard_var = tk.BooleanVar(value=bool(self.cfg.get('vpn_guard', True)))
         self.geo_sync_var = tk.BooleanVar(value=bool(self.cfg.get('sync_win_geoid', True)))
         self.ai_guard_var = tk.BooleanVar(value=bool(self.cfg.get('ai_guard_enabled', False)))
@@ -899,8 +909,8 @@ class HubApp:
         if self.app_upd_frame.winfo_ismapped():
             self.app_upd_frame.pack_forget()
 
-    def _sync_chrome_upd_banner(self):
-        pending = has_pending_chrome_update()
+    def _sync_chrome_upd_banner(self, pending_override=None):
+        pending = has_pending_chrome_update() if pending_override is None else bool(pending_override)
         if pending and not self._chrome_update_dismissed:
             if not self.chrome_upd_frame.winfo_ismapped():
                 self.chrome_upd_frame.pack(fill='x', padx=18, pady=(0, 8), after=self.status_card)
@@ -1250,6 +1260,14 @@ class HubApp:
             except ValueError as e:
                 messagebox.showerror('Некорректный прокси', str(e), parent=dlg)
                 return
+            warn = proxy_dns_leak_warning(clean_px)
+            if warn:
+                if not messagebox.askyesno(
+                    'Предупреждение об утечке DNS (SOCKS4)',
+                    f"{warn}\n\nВсё равно сохранить прокси {clean_px}?",
+                    parent=dlg,
+                ):
+                    return
             self._set_profile_meta(
                 target['dir'],
                 color=picked_color[0],
@@ -1423,10 +1441,13 @@ class HubApp:
             self.tray.update_tooltip(f"Чистый хром v.{APP_VERSION} | {tun_txt} | AI Guard: {'ВКЛ' if self.ai_guard.enabled else 'выкл'}")
 
     def _on_vpn_tunnel_dropped(self, _if_index, adapter_name):
+        # Вызывается из фонового потока шлюза — kill Chrome и откат пояса делаем вне GUI-потока
+        if self._kill_switch_on:
+            kill_all_chrome_processes()
+
         def handle():
             self.event_log.record('vpn_guard', f'Обрыв туннеля {adapter_name} — трафик перекрыт (0 мс)', level='bad')
             if self.kill_switch_var.get():
-                kill_all_chrome_processes()
                 self.restore_home_tz()
             self._show_alert_banner(
                 f'VPN GUARD: туннель {adapter_name} оборвался! Сокетный шлюз мгновенно перекрыл трафик (0 мс) и закрыл Chrome.'
@@ -1454,7 +1475,10 @@ class HubApp:
             on_tunnel_drop=self._on_vpn_tunnel_dropped,
         )
         try:
-            gw.start()
+            gw.start(preferred_port=self.cfg.get('gateway_port', 0))
+            if gw.port and gw.port != self.cfg.get('gateway_port'):
+                self.cfg['gateway_port'] = gw.port
+                save_app_config(self.cfg)
             self.vpn_gateway = gw
             self._refresh_protection_layers()
             return gw
@@ -1538,6 +1562,7 @@ class HubApp:
         OledButton(
             bar, text='Закрыть', command=dlg.destroy, variant='secondary', height=32, padx=12,
         ).pack(side='right')
+        dlg.bind('<Return>', lambda _e: fill_status())
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
     def show_ai_guard_dialog(self):
@@ -1643,6 +1668,7 @@ class HubApp:
         OledButton(
             bar, text='Закрыть', command=dlg.destroy, variant='secondary', height=32, padx=12,
         ).pack(side='right')
+        dlg.bind('<Return>', lambda _e: on_add_exe() if add_var.get().strip() else dlg.destroy())
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
     def delete_selected_to_trash(self, row=None):
@@ -1677,18 +1703,23 @@ class HubApp:
         if not ok:
             return
 
-        pids = get_running_chrome_pids(match_token=target['vault_id']) if is_vault else get_running_chrome_pids(exclude_iso=True)
-        if pids:
-            kill_pids(pids)
-        try:
-            move_profile_to_trash(
-                TRASH_DIR, src_path, kind=kind, original_key=orig_key,
-                display_name=target['name'], email=target['email'], vaults_root=VAULTS_DIR
-            )
-            self.reload_profiles()
-            messagebox.showinfo('Перемещено в Корзину', f"Профиль «{target['name']}» перемещён в Корзину (хранится 30 дней).")
-        except Exception as e:
-            messagebox.showerror('Ошибка удаления', str(e))
+        def _kill_and_move():
+            pids = get_running_chrome_pids(match_token=target['vault_id']) if is_vault else get_running_chrome_pids(exclude_iso=True)
+            if pids:
+                kill_pids(pids)
+
+        def _after_kill():
+            try:
+                move_profile_to_trash(
+                    TRASH_DIR, src_path, kind=kind, original_key=orig_key,
+                    display_name=target['name'], email=target['email'], vaults_root=VAULTS_DIR
+                )
+                self.reload_profiles()
+                messagebox.showinfo('Перемещено в Корзину', f"Профиль «{target['name']}» перемещён в Корзину (хранится 30 дней).")
+            except Exception as e:
+                messagebox.showerror('Ошибка удаления', str(e))
+
+        self._run_kill_async(_kill_and_move, _after_kill)
 
     def show_trash_dialog(self):
         purge_expired_trash(TRASH_DIR)
@@ -1764,6 +1795,7 @@ class HubApp:
         OledButton(
             bar, text='Закрыть', command=dlg.destroy, variant='secondary', height=32, padx=12,
         ).pack(side='right')
+        dlg.bind('<Return>', lambda _e: on_restore())
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
     def open_external_link_dialog(self, prefill_url='', target_row=None):
@@ -1829,7 +1861,8 @@ class HubApp:
                 return
             row = all_profs[idx]
             dlg.destroy()
-            self._prepare_fresh_ip_then(lambda st, cur_ip: self._do_launch_selected(row, st, cur_ip, start_url=u))
+            px = self._resolve_profile_proxy_for_check(row)
+            self._prepare_fresh_ip_then(lambda st, cur_ip: self._do_launch_selected(row, st, cur_ip, start_url=u), proxy=px)
 
         OledButton(
             bar, text='Открыть в выбранном профиле', command=on_go, variant='primary', height=32, padx=12,
@@ -1840,37 +1873,44 @@ class HubApp:
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
         dlg.bind('<Return>', lambda _e: on_go())
 
-    def refresh_tz_label(self):
-        tz = get_current_tz()
-        home_tz = self.cfg.get('home_tz') or ''
-        if not home_tz and tz and not any_watcher_alive():
-            self.cfg['home_tz'] = tz
-            save_app_config(self.cfg)
-            home_tz = tz
+    def refresh_tz_label(self, _from_poll=False):
+        if _from_poll:
+            self._tz_poll_active = False
+        if not self._tz_refreshing:
+            self._tz_refreshing = True
+            saved_home = self.cfg.get('home_tz') or ''
 
-        meta_all = read_lock_info(LOCK_ALL)
-        pid_metas = read_active_pid_locks()
-        meta_pid = pid_metas[0] if pid_metas else None
-        leg_all = lock_alive(LEGACY_LOCK_ALL)
-        leg_pid = False
+            def worker():
+                try:
+                    snap = collect_tz_status_snapshot(home_tz=saved_home)
+                except Exception:
+                    snap = None
 
-        extra = []
-        if meta_all or leg_all:
-            if meta_all and meta_all.get('kill_switch') and meta_all.get('expected_ip'):
-                extra.append(f"Kill-Switch: {meta_all['expected_ip']}")
-            else:
-                extra.append('основной Chrome')
-        if meta_pid or leg_pid:
-            if meta_pid and meta_pid.get('kill_switch') and meta_pid.get('expected_ip'):
-                extra.append(f"Инкогнито KS: {meta_pid['expected_ip']}")
-            else:
-                extra.append('изолированная сессия')
+                def apply_snap():
+                    self._tz_refreshing = False
+                    if not snap:
+                        return
+                    try:
+                        if not self.root.winfo_exists():
+                            return
+                    except Exception:
+                        return
+                    if snap.get('inferred_home_tz') and not self.cfg.get('home_tz'):
+                        self.cfg['home_tz'] = snap['inferred_home_tz']
+                        save_app_config(self.cfg)
+                    self.tz_lbl.config(text=snap['label_text'])
+                    self._sync_chrome_upd_banner(pending_override=snap.get('pending_chrome_update'))
 
-        home_part = f" | Родной: {home_tz}" if home_tz else ''
-        note = (' [' + ', '.join(extra) + ']') if extra else ''
-        self.tz_lbl.config(text=f'Пояс ОС: {tz}{home_part}{note}')
-        self._sync_chrome_upd_banner()
-        self.root.after(2500, self.refresh_tz_label)
+                try:
+                    self.root.after(0, apply_snap)
+                except Exception:
+                    self._tz_refreshing = False
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        if not self._tz_poll_active:
+            self._tz_poll_active = True
+            self.root.after(2500, lambda: self.refresh_tz_label(_from_poll=True))
 
     def _poll_kill_event(self):
         ev = consume_kill_event()
@@ -2142,6 +2182,7 @@ class HubApp:
             variant='ghost', height=32, padx=10, bg_parent=THEME['bg']
         ).pack(side='left', padx=(6, 0))
         OledButton(bar, text='Закрыть', command=win.destroy, variant='ghost', height=32, padx=12, bg_parent=THEME['bg']).pack(side='right')
+        win.bind('<Return>', lambda _e: win.destroy())
         win.bind('<Escape>', lambda _e: win.destroy())
 
     def show_event_log_dialog(self):
@@ -2199,6 +2240,7 @@ class HubApp:
         copy_btn.pack(side='left')
         OledButton(bar, text='Очистить', command=on_clear, variant='danger', height=32, padx=10, bg_parent=THEME['bg']).pack(side='left', padx=(8, 0))
         OledButton(bar, text='Закрыть', command=dlg.destroy, variant='ghost', height=32, padx=12, bg_parent=THEME['bg']).pack(side='right')
+        dlg.bind('<Return>', lambda _e: dlg.destroy())
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
     def show_leak_audit_dialog(self):
@@ -2323,6 +2365,7 @@ class HubApp:
         OledButton(bar, text='↩ Откатить щит', command=on_restore_shield, variant='ghost', height=32, padx=10, bg_parent=THEME['bg']).pack(side='left', padx=(8, 0))
         OledButton(bar, text='↻ Повторить', command=run_check, variant='secondary', height=32, padx=10, bg_parent=THEME['bg']).pack(side='left', padx=(8, 0))
         OledButton(bar, text='Закрыть', command=dlg.destroy, variant='ghost', height=32, padx=12, bg_parent=THEME['bg']).pack(side='right')
+        dlg.bind('<Return>', lambda _e: run_check())
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
         run_check()
 
@@ -2371,27 +2414,74 @@ class HubApp:
         if not target:
             messagebox.showinfo('Нет профиля', 'Выберите профиль или Сейф в списке.')
             return
-        safe_name = re.sub(r'[^A-Za-z0-9_-]+', '_', target.get('vault_id') or target['dir']).strip('_') or 'profile'
-        dest = filedialog.asksaveasfilename(
-            parent=self.root,
-            title=f"Бэкап профиля {target['dir']}",
-            defaultextension='.zip',
-            initialfile=f'backup_{safe_name}_{time.strftime("%Y%m%d")}.zip',
-            filetypes=[('ZIP архивы', '*.zip')],
-        )
-        if not dest:
-            return
-        meta = self._get_profile_meta(target['dir'])
-        try:
-            res = backup_profile_to_zip(target, meta, dest, chrome_user_data_dir=USER_DATA_DIR, app_version=APP_VERSION)
-            messagebox.showinfo(
-                'Бэкап создан',
-                f"Профиль «{target['name']}» сохранён в архив:\n{dest}\n\n"
-                f"Файлов: {res['files_added']} (пропущено кэшей/lock: {res['files_skipped']})\n"
-                f"Размер: {res['size_mb']:.2f} МБ",
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title(f"Бэкап профиля — {target['dir']}")
+        dlg.geometry('520x235')
+        dlg.minsize(460, 215)
+        dlg.configure(bg=THEME['bg'])
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_oled_titlebar(dlg)
+
+        tk.Label(
+            dlg, text=f"Архивировать профиль «{target['name']}» ({target['email']})",
+            bg=THEME['bg'], fg=THEME['accent'], font=(self.fonts['ui'], 10, 'bold'), anchor='w'
+        ).pack(fill='x', padx=16, pady=(14, 6))
+        tk.Label(
+            dlg,
+            text='Тяжёлые кэши (Cache, Code Cache, GPUCache) пропускаются автоматически.\n'
+                 'Закладки, куки, пароли, настройки и метки сохраняются.',
+            bg=THEME['bg'], fg=THEME['muted'], font=(self.fonts['ui'], 8), anchor='w', justify='left'
+        ).pack(fill='x', padx=16, pady=(0, 10))
+
+        encrypt_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            dlg,
+            text='Зашифровать (только для этого пользователя Windows)',
+            variable=encrypt_var, bg=THEME['bg'], fg=THEME['good'], selectcolor=THEME['card'],
+            activebackground=THEME['bg'], activeforeground='#ffffff',
+            font=(self.fonts['ui'], 9, 'bold'), anchor='w',
+        ).pack(fill='x', padx=16, pady=(0, 14))
+
+        bar = tk.Frame(dlg, bg=THEME['bg'])
+        bar.pack(fill='x', padx=16, pady=(0, 14))
+
+        def on_backup():
+            do_enc = bool(encrypt_var.get())
+            dlg.destroy()
+            safe_name = re.sub(r'[^A-Za-z0-9_-]+', '_', target.get('vault_id') or target['dir']).strip('_') or 'profile'
+            dest = filedialog.asksaveasfilename(
+                parent=self.root,
+                title=f"Бэкап профиля {target['dir']}",
+                defaultextension='.zip',
+                initialfile=f'backup_{safe_name}_{time.strftime("%Y%m%d")}.zip',
+                filetypes=[('ZIP архивы', '*.zip')],
             )
-        except Exception as e:
-            messagebox.showerror('Ошибка бэкапа', str(e))
+            if not dest:
+                return
+            meta = self._get_profile_meta(target['dir'])
+            try:
+                res = backup_profile_to_zip(
+                    target, meta, dest,
+                    chrome_user_data_dir=USER_DATA_DIR,
+                    app_version=APP_VERSION,
+                    encrypt=do_enc,
+                )
+                enc_note = f"\nЗашифровано (DPAPI): {res.get('files_encrypted', 0)} чувств. файлов" if res.get('encrypted') else '\nШифрование: выключено'
+                messagebox.showinfo(
+                    'Бэкап создан',
+                    f"Профиль «{target['name']}» сохранён в архив:\n{dest}\n\n"
+                    f"Файлов: {res['files_added']} (пропущено кэшей/lock: {res['files_skipped']})"
+                    f"{enc_note}\nРазмер: {res['size_mb']:.2f} МБ",
+                )
+            except Exception as e:
+                messagebox.showerror('Ошибка бэкапа', str(e))
+
+        OledButton(bar, text='Сохранить ZIP-бэкап...', command=on_backup, variant='primary', height=32, padx=14, bg_parent=THEME['bg']).pack(side='left')
+        OledButton(bar, text='Отмена', command=dlg.destroy, variant='ghost', height=32, padx=14, bg_parent=THEME['bg']).pack(side='right')
+        dlg.bind('<Escape>', lambda _e: dlg.destroy())
+        dlg.bind('<Return>', lambda _e: on_backup())
 
     def restore_profile_zip_dialog(self):
         src = filedialog.askopenfilename(
@@ -2549,6 +2639,7 @@ class HubApp:
         OledButton(
             bar, text='Закрыть', command=win.destroy, variant='secondary', height=32, padx=12,
         ).pack(side='right')
+        win.bind('<Return>', lambda _e: win.destroy())
         win.bind('<Escape>', lambda _e: win.destroy())
 
     def open_telegram_chat(self):
@@ -2761,22 +2852,36 @@ class HubApp:
         self.launch_btn.config(state=st)
         self.iso_btn.config(state=st)
 
-    def _prepare_fresh_ip_then(self, callback):
+    def _resolve_profile_proxy_for_check(self, row):
+        if row:
+            prof_meta = self._get_profile_meta(row['dir'])
+            try:
+                custom = normalize_proxy_url(prof_meta.get('proxy_url'))
+            except ValueError:
+                custom = ''
+            if custom:
+                return custom
+        if self.vpn_guard_var.get() and self.vpn_gateway and self.vpn_gateway.is_running:
+            return self.vpn_gateway.proxy_url
+        return ''
+
+    def _prepare_fresh_ip_then(self, callback, proxy=''):
         if self._launching:
             return
         self._launching = True
         self._set_launch_buttons_state(False)
+        px = (proxy or '').strip()
 
         def worker():
-            cur_ip, _ = quick_check_ip(timeout=2)
+            cur_ip, _ = quick_check_ip(timeout=2, proxy=px)
             need_full = (
                 self.ip_state is None
                 or not self.ip_state.get('ip')
                 or self.ip_state.get('ip') == '?'
-                or (cur_ip and cur_ip != self.ip_state.get('ip'))
+                or (not px and cur_ip and cur_ip != self.ip_state.get('ip'))
             )
             fresh_st = check_ip_and_ai_services() if need_full else self.ip_state
-            effective_ip = cur_ip or (fresh_st.get('ip') if fresh_st else '')
+            effective_ip = cur_ip if px else (cur_ip or (fresh_st.get('ip') if fresh_st else ''))
 
             def finish():
                 self._launching = False
@@ -2817,6 +2922,7 @@ class HubApp:
             'watch_dir_token': token,
             'chrome_args': chrome_args,
             'proxy': proxy or '',
+            'region': (reg.get('country') or '').strip().upper(),
             'kill_switch': bool(self.kill_switch_var.get()),
             'expected_ip': expected_ip if _valid_ip_str(expected_ip) else '',
             'expected_country': (self.ip_state or {}).get('ipinfo_country', reg['country']),
@@ -2836,7 +2942,8 @@ class HubApp:
         row = self._selected_profile()
         if not row:
             return
-        self._prepare_fresh_ip_then(lambda st, cur_ip: self._do_launch_selected(row, st, cur_ip))
+        px = self._resolve_profile_proxy_for_check(row)
+        self._prepare_fresh_ip_then(lambda st, cur_ip: self._do_launch_selected(row, st, cur_ip), proxy=px)
 
     def _apply_region_os_state(self, reg):
         orig_tz = self._get_home_tz()
@@ -2920,50 +3027,45 @@ class HubApp:
         if is_vault:
             vault_token = row.get('vault_id') or row['dir']
             same_vault = [m for m in read_active_pid_locks() if m.get('token') == vault_token]
-            if same_vault and proxy_conflict(same_vault[0], effective_proxy):
-                if not self._confirm_proxy_restart(row, same_vault[0], effective_proxy):
+            conflict_reason = launch_conflict(same_vault[0], effective_proxy, reg['country']) if same_vault else ''
+            if conflict_reason:
+                if not self._confirm_proxy_restart(row, same_vault[0], effective_proxy, reg['country'], reason=conflict_reason):
                     return
-                kill_pids(get_running_chrome_pids(exclude_iso=False, match_token=vault_token))
-            orig_tz, orig_geo, target_geo = self._apply_region_os_state(reg)
-            harden_user_data(
-                chrome_exe, row['user_data_dir'], target_profile='Default',
-                region=reg, doh_enabled=bool(self.doh_var.get()),
-            )
-            self._spawn_watcher(
-                'pid', orig_tz, reg, chrome_exe, '', args, cur_ip,
-                orig_geoid=orig_geo, target_geoid=target_geo, watch_dir_token=vault_token,
-                proxy=effective_proxy,
-            )
-            self.root.after(1000, self.refresh_tz_label)
-            self._refresh_protection_layers()
+                self._run_kill_async(
+                    lambda: kill_pids(get_running_chrome_pids(exclude_iso=False, match_token=vault_token)),
+                    lambda: self._finish_launch_vault(row, reg, chrome_exe, args, cur_ip, vault_token, effective_proxy),
+                )
+                return
+            self._finish_launch_vault(row, reg, chrome_exe, args, cur_ip, vault_token, effective_proxy)
             return
 
         active_meta = read_lock_info(LOCK_ALL)
         if active_meta:
             active_ip = active_meta.get('expected_ip') or ''
             if self.kill_switch_var.get() and active_ip and cur_ip and cur_ip != active_ip:
-                kill_all_chrome_processes()
-                self.restore_home_tz()
-                messagebox.showwarning(
-                    'IP изменился',
-                    f'IP сменился ({active_ip} → {cur_ip}).\n'
-                    f'Предыдущий Chrome закрыт для защиты. Нажмите «Открыть профиль» ещё раз для запуска под новым регионом.'
-                )
+                def on_ks_killed():
+                    self.restore_home_tz()
+                    messagebox.showwarning(
+                        'IP изменился',
+                        f'IP сменился ({active_ip} → {cur_ip}).\n'
+                        f'Предыдущий Chrome закрыт для защиты. Нажмите «Открыть профиль» ещё раз для запуска под новым регионом.'
+                    )
+                self._run_kill_async(kill_all_chrome_processes, on_ks_killed)
                 return
-            if not proxy_conflict(active_meta, effective_proxy):
+            conflict_reason = launch_conflict(active_meta, effective_proxy, reg['country'])
+            if not conflict_reason:
                 subprocess.Popen([chrome_exe] + args)
                 return
-            # Chrome уже открыт Хабом с ДРУГИМ прокси: новый --proxy-server будет проигнорирован,
-            # и профиль молча пойдёт через чужой прокси (или напрямую). Только полный перезапуск.
-            if not self._confirm_proxy_restart(row, active_meta, effective_proxy):
+            # Chrome уже открыт Хабом с ДРУГИМ прокси или регионом: новые флаги будут проигнорированы,
+            # и профиль молча унаследует чужой прокси/язык/гео. Только полный перезапуск.
+            if not self._confirm_proxy_restart(row, active_meta, effective_proxy, reg['country'], reason=conflict_reason):
                 return
-            kill_pids(get_running_chrome_pids(exclude_iso=True))
-            # Ждём завершения старого watcher: иначе он удалит НОВЫЙ LOCK_ALL и вернёт родной
-            # часовой пояс уже после запуска нового Chrome под VPN.
-            self._set_launch_buttons_state(False)
-            self._relaunch_when_lock_free(
-                LOCK_ALL, lambda: self._do_launch_selected(row, st, cur_ip, start_url=start_url)
-            )
+            def after_conflict_kill():
+                self._set_launch_buttons_state(False)
+                self._relaunch_when_lock_free(
+                    LOCK_ALL, lambda: self._do_launch_selected(row, st, cur_ip, start_url=start_url)
+                )
+            self._run_kill_async(lambda: kill_pids(get_running_chrome_pids(exclude_iso=True)), after_conflict_kill)
             return
 
         running = get_running_chrome_pids(exclude_iso=True)
@@ -2974,8 +3076,48 @@ class HubApp:
                 f"Закрыть его и открыть выбранный профиль в чистом режиме?"
             ):
                 return
-            kill_pids(running)
+            self._run_kill_async(
+                lambda: kill_pids(running),
+                lambda: self._finish_launch_regular(reg, chrome_exe, args, cur_ip, effective_proxy),
+            )
+            return
 
+        self._finish_launch_regular(reg, chrome_exe, args, cur_ip, effective_proxy)
+
+    def _run_kill_async(self, kill_fn, on_done):
+        """Выполняет kill_pids/kill_all_chrome_processes в фоновом потоке без зависания GUI."""
+        self._set_launch_buttons_state(False)
+
+        def worker():
+            try:
+                kill_fn()
+            finally:
+                def finish():
+                    self._set_launch_buttons_state(True)
+                    if on_done:
+                        on_done()
+                try:
+                    self.root.after(0, finish)
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_launch_vault(self, row, reg, chrome_exe, args, cur_ip, vault_token, effective_proxy):
+        orig_tz, orig_geo, target_geo = self._apply_region_os_state(reg)
+        harden_user_data(
+            chrome_exe, row['user_data_dir'], target_profile='Default',
+            region=reg, doh_enabled=bool(self.doh_var.get()),
+        )
+        self._spawn_watcher(
+            'pid', orig_tz, reg, chrome_exe, '', args, cur_ip,
+            orig_geoid=orig_geo, target_geoid=target_geo, watch_dir_token=vault_token,
+            proxy=effective_proxy,
+        )
+        self.root.after(1000, self.refresh_tz_label)
+        self._refresh_protection_layers()
+
+    def _finish_launch_regular(self, reg, chrome_exe, args, cur_ip, effective_proxy):
         orig_tz, orig_geo, target_geo = self._apply_region_os_state(reg)
         harden_user_data(chrome_exe, USER_DATA_DIR, region=reg, doh_enabled=bool(self.doh_var.get()))
         self._spawn_watcher(
@@ -3003,7 +3145,21 @@ class HubApp:
 
         self.root.after(300, poll)
 
-    def _confirm_proxy_restart(self, row, active_meta, new_proxy):
+    def _confirm_proxy_restart(self, row, active_meta, new_proxy, new_region='', reason='proxy'):
+        if reason == 'region':
+            old_reg = active_meta.get('region') if 'region' in active_meta else ''
+            old_txt = f"{old_reg} ({get_country_display_name(old_reg)})" if old_reg else 'неизвестно (запущен старой версией Хаба)'
+            new_cc = (new_region or '').strip().upper()
+            new_txt = f"{new_cc} ({get_country_display_name(new_cc)})" if new_cc else 'неизвестно'
+            return messagebox.askyesno(
+                'Chrome уже открыт с другим регионом',
+                f"Chrome уже запущен Хабом под регионом: {old_txt}.\n"
+                f"Для профиля «{row['name']}» сейчас выбран регион: {new_txt}.\n\n"
+                f"Флаги языка и локали Chrome действуют на ВЕСЬ процесс браузера: если открыть профиль сейчас, "
+                f"он унаследует старый регион и часовой пояс.\n\n"
+                f"Закрыть открытые окна этого Chrome и перезапустить под регионом {new_txt}?"
+            )
+
         def _fmt(px):
             return px or 'напрямую (без прокси)'
         old_px = active_meta.get('proxy') if 'proxy' in active_meta else 'неизвестно (запущен старой версией Хаба)'
@@ -3017,7 +3173,8 @@ class HubApp:
         )
 
     def launch_isolated(self):
-        self._prepare_fresh_ip_then(lambda st, cur_ip: self._do_launch_isolated(st, cur_ip))
+        px = self._resolve_profile_proxy_for_check(None)
+        self._prepare_fresh_ip_then(lambda st, cur_ip: self._do_launch_isolated(st, cur_ip), proxy=px)
 
     def _do_launch_isolated(self, st, cur_ip):
         if not self._confirm_ip_if_bad(st):
@@ -3123,6 +3280,7 @@ class HubApp:
             bar, text='Отмена', command=on_cancel, variant='secondary', height=32, padx=12,
         ).pack(side='right')
 
+        dlg.bind('<Return>', lambda _e: on_confirm())
         dlg.bind('<Escape>', lambda _e: on_cancel())
         dlg.protocol('WM_DELETE_WINDOW', on_cancel)
         self.root.wait_window(dlg)
