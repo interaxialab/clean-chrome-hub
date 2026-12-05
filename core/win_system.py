@@ -1,6 +1,7 @@
 import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -255,6 +256,117 @@ def _tray_apis():
     shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
     shell32.Shell_NotifyIconW.restype = wintypes.BOOL
     return user32, kernel32, shell32
+
+
+# V15-5: ключ профиля из командной строки / IPC — строгий белый список
+_PROFILE_KEY_RE = re.compile(r'^(?:Default|Profile [0-9]{1,4}|vault:vault_[0-9a-f]{4,32})$')
+_LNK_BAD_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+_SHORTCUT_PS = (
+    "$ErrorActionPreference = 'Stop'; "
+    "$lnk = Join-Path $env:CC_LNK_DIR $env:CC_LNK_NAME; "
+    "$w = New-Object -ComObject WScript.Shell; "
+    "$s = $w.CreateShortcut($lnk); "
+    "$s.TargetPath = $env:CC_TARGET; "
+    "$s.Arguments = $env:CC_ARGS; "
+    "$s.WorkingDirectory = $env:CC_WORKDIR; "
+    "$s.Description = $env:CC_DESC; "
+    "if ($env:CC_ICON) { $s.IconLocation = $env:CC_ICON + ',0' }; "
+    "$s.Save()"
+)
+_LAST_SHORTCUT_ERROR = ['']
+
+
+def get_desktop_dir():
+    """Папка «Рабочий стол» текущего пользователя (с учётом переноса в OneDrive) или ''."""
+    if sys.platform != 'win32':
+        return ''
+    try:
+        shell32 = ctypes.WinDLL('shell32', use_last_error=True)
+        fn = shell32.SHGetFolderPathW
+        fn.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR]
+        fn.restype = ctypes.c_long
+        buf = ctypes.create_unicode_buffer(520)
+        if fn(None, 0x0010, None, 0, buf) == 0 and buf.value and os.path.isdir(buf.value):  # CSIDL_DESKTOPDIRECTORY
+            return buf.value
+    except Exception:
+        pass
+    return ''
+
+
+def is_valid_profile_key(key):
+    """True для 'Default', 'Profile N' и 'vault:vault_<hex>' (ключи списка профилей Хаба)."""
+    return isinstance(key, str) and len(key) <= 80 and bool(_PROFILE_KEY_RE.match(key))
+
+
+def sanitize_shortcut_name(title, max_len=80):
+    """Имя .lnk без запрещённых символов Windows, управляющих символов и хвостовых точек/пробелов."""
+    t = _LNK_BAD_CHARS_RE.sub(' ', str(title or ''))
+    t = ' '.join(t.split()).strip(' .')
+    if len(t) > max_len:
+        t = t[:max_len].rstrip(' .')
+    return t or 'Профиль'
+
+
+def build_profile_shortcut_spec(profile_key, title, hub_py_path, pythonw_path, icon_path='', desktop_dir=''):
+    """Параметры ярлыка «Чистый хром — <профиль>.lnk», запускающего Хаб с --profile <ключ>."""
+    if not is_valid_profile_key(profile_key):
+        raise ValueError(f'Недопустимый ключ профиля: {profile_key!r}')
+    hub_py = os.path.abspath(hub_py_path)
+    return {
+        'CC_LNK_DIR': desktop_dir or '',
+        'CC_LNK_NAME': sanitize_shortcut_name(f'Чистый хром — {title or profile_key}') + '.lnk',
+        'CC_TARGET': pythonw_path,
+        'CC_ARGS': f'"{hub_py}" --profile "{profile_key}"',
+        'CC_WORKDIR': os.path.dirname(hub_py),
+        'CC_DESC': f'Чистый хром: открыть профиль {profile_key}',
+        'CC_ICON': icon_path if (icon_path and os.path.exists(icon_path)) else '',
+    }
+
+
+def create_profile_desktop_shortcut(spec, timeout=20):
+    """Создаёт .lnk через WScript.Shell. Все пути и аргументы идут через переменные окружения
+    процесса PowerShell, а не конкатенацией в команду (нет риска инъекции). Возвращает путь или ''.
+
+    Папка ярлыка — spec['CC_LNK_DIR'] или Рабочий стол (get_desktop_dir); итог проверяется по файлу,
+    а не по выводу PowerShell (в службах/CI без консоли stdout ненадёжен)."""
+    _LAST_SHORTCUT_ERROR[0] = ''
+    if sys.platform != 'win32':
+        return ''
+    spec = dict(spec or {})
+    lnk_dir = spec.get('CC_LNK_DIR') or get_desktop_dir()
+    if not lnk_dir or not os.path.isdir(lnk_dir):
+        _LAST_SHORTCUT_ERROR[0] = 'Папка Рабочего стола не найдена'
+        return ''
+    spec['CC_LNK_DIR'] = lnk_dir
+    lnk_path = os.path.join(lnk_dir, spec.get('CC_LNK_NAME') or '')
+    # WshShortcut.Save() не умеет имена вне ANSI-кодировки системы (кириллица на английской Windows):
+    # сохраняем под ASCII-именем и переименовываем средствами Python (Unicode API)
+    tmp_path = os.path.join(lnk_dir, f'cc_shortcut_{os.getpid()}_{int(time.time() * 1000)}.lnk')
+    spec['CC_LNK_NAME'] = os.path.basename(tmp_path)
+    env = dict(os.environ)
+    env.update({k: str(v or '') for k, v in spec.items()})
+    try:
+        r = subprocess.run(
+            ['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', _SHORTCUT_PS],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, creationflags=0x08000000,
+        )
+    except Exception as e:
+        _LAST_SHORTCUT_ERROR[0] = str(e)
+        return ''
+    if r.returncode != 0 or not os.path.exists(tmp_path):
+        _LAST_SHORTCUT_ERROR[0] = f'rc={r.returncode} ' + (r.stderr or b'').decode('utf-8', 'ignore')[-500:]
+        return ''
+    try:
+        os.replace(tmp_path, lnk_path)
+    except OSError as e:
+        _LAST_SHORTCUT_ERROR[0] = str(e)
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        return ''
+    return lnk_path
 
 
 def clip_tray_text(text, limit):

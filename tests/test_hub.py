@@ -557,7 +557,7 @@ class TestCleanChromeHub(unittest.TestCase):
         got = win_proc.consume_ipc_signal(sig_p)
         self.assertEqual(got['url'], 'https://claude.ai')
         self.assertFalse(os.path.exists(sig_p))
-        self.assertEqual(hub._parse_cli_flags(['--startup', '--open-url', 'https://chatgpt.com']), {'open_url': 'https://chatgpt.com', 'startup': True})
+        self.assertEqual(hub._parse_cli_flags(['--startup', '--open-url', 'https://chatgpt.com']), {'open_url': 'https://chatgpt.com', 'profile': '', 'startup': True})
 
     def test_core_backup_manager_settings_and_zip_roundtrip(self):
         from core import backup_manager, vault_trash
@@ -2091,6 +2091,73 @@ class TestV15ProxyPack(unittest.TestCase):
         # Все запуски Chrome с прокси идут через единый построитель флагов
         self.assertNotIn("f'--proxy-server=", src)
         self.assertEqual(src.count('build_proxy_launch_args('), 2)
+
+
+class TestV15ProfileShortcuts(unittest.TestCase):
+    """v1.5: V15-5 — ярлыки профилей на Рабочем столе и ключ --profile (CLI + IPC)."""
+
+    def test_v15_5_ipc_profile_signal_and_shortcut_sanitization(self):
+        import sys
+        import tempfile
+        import shutil
+        from unittest import mock
+        from core import win_system
+        from core.win_proc import consume_ipc_signal, write_ipc_signal
+        import hub
+
+        ok = win_system.is_valid_profile_key
+        for k in ('Default', 'Profile 1', 'Profile 123', 'vault:vault_1a2b3c4d'):
+            self.assertTrue(ok(k), k)
+        for k in ('', None, 'Profile', 'Profile 1; calc', '..\\x', 'vault:../x', 'vault:vault_XYZ', 'System Profile',
+                  'Default"', 'Profile 1 --x', 'a' * 100):
+            self.assertFalse(ok(k), k)
+
+        self.assertEqual(hub._parse_cli_flags(['--profile', 'Profile 2'])['profile'], 'Profile 2')
+        self.assertEqual(hub._parse_cli_flags(['--profile=vault:vault_abcd1234'])['profile'], 'vault:vault_abcd1234')
+        self.assertEqual(hub._parse_cli_flags(['--profile', '"; rm -rf'])['profile'], '')
+        self.assertEqual(hub._parse_cli_flags([])['profile'], '')
+
+        name = win_system.sanitize_shortcut_name('Чистый хром — a<b>:c"d/e\\f|g?h*i.  ')
+        for ch in '<>:"/\\|?*':
+            self.assertNotIn(ch, name)
+        self.assertFalse(name.endswith('.'))
+        self.assertEqual(win_system.sanitize_shortcut_name('...'), 'Профиль')
+        self.assertLessEqual(len(win_system.sanitize_shortcut_name('x' * 300)), 80)
+
+        tmp = tempfile.mkdtemp()
+        try:
+            sig = os.path.join(tmp, 'sig.json')
+            self.assertTrue(write_ipc_signal(sig, {'action': 'show', 'url': '', 'profile': 'Profile 3'}))
+            self.assertEqual(consume_ipc_signal(sig)['profile'], 'Profile 3')
+            self.assertFalse(os.path.exists(sig))
+
+            hub_py = os.path.join(tmp, 'hub.py')
+            spec = win_system.build_profile_shortcut_spec('Profile 3', 'user@example.com', hub_py, 'C:\\Py\\pythonw.exe', desktop_dir=tmp)
+            self.assertEqual(spec['CC_ARGS'], f'"{os.path.abspath(hub_py)}" --profile "Profile 3"')
+            self.assertTrue(spec['CC_LNK_NAME'].endswith('.lnk'))
+            self.assertEqual(spec['CC_LNK_DIR'], tmp)
+            with self.assertRaises(ValueError):
+                win_system.build_profile_shortcut_spec('Profile 3" & calc', 't', hub_py, 'p')
+
+            # Пути — только через env, в тексте команды PowerShell их нет
+            fake = mock.Mock(returncode=0, stdout=b'', stderr=b'')
+            with mock.patch.object(win_system.subprocess, 'run', return_value=fake) as run, \
+                    mock.patch.object(win_system.sys, 'platform', 'win32'):
+                win_system.create_profile_desktop_shortcut(spec)
+            cmd = run.call_args[0][0]
+            env = run.call_args[1]['env']
+            self.assertNotIn('Profile 3', ' '.join(cmd))
+            self.assertNotIn(tmp, ' '.join(cmd))
+            self.assertEqual(env['CC_ARGS'], spec['CC_ARGS'])
+
+            # Реальное создание .lnk только во временной папке (не Рабочий стол)
+            if sys.platform == 'win32':
+                path = win_system.create_profile_desktop_shortcut(spec)
+                self.assertTrue(path, win_system._LAST_SHORTCUT_ERROR[0])
+                self.assertTrue(os.path.exists(path))
+                self.assertEqual(os.path.dirname(os.path.abspath(path)).lower(), os.path.abspath(tmp).lower())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 class TestV15UxPack(unittest.TestCase):
