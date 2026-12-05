@@ -231,6 +231,9 @@ from core.win_proc import (
 )
 from core.win_system import (
     Win32TrayIcon,
+    build_profile_shortcut_spec,
+    create_profile_desktop_shortcut,
+    is_valid_profile_key,
     clear_recovery_state,
     country_to_win_geoid,
     geoid_to_country,
@@ -267,7 +270,7 @@ def apply_oled_titlebar(win):
 
 
 class HubApp:
-    def __init__(self, root, pending_url=None, start_hidden=False, single_instance=None):
+    def __init__(self, root, pending_url=None, start_hidden=False, single_instance=None, pending_profile=None):
         self.root = root
         self._single_instance = single_instance
         self.root.title(f'Чистый хром v.{APP_VERSION}')
@@ -303,6 +306,7 @@ class HubApp:
         self.profiles = self._load_all_profiles()
         self.filtered = list(self.profiles)
         self._pending_open_url = (pending_url or '').strip()
+        self._pending_profile = pending_profile if is_valid_profile_key(pending_profile) else ''
 
         self.glic_var = tk.BooleanVar(value=bool(self.cfg.get('glic_enabled', True)))
         self.kill_switch_var = tk.BooleanVar(value=bool(self.cfg.get('kill_switch', True)))
@@ -388,6 +392,10 @@ class HubApp:
             url_mem = self._pending_open_url
             self._pending_open_url = ''
             self.root.after(400, lambda u=url_mem: self.open_external_link_dialog(prefill_url=u))
+        elif self._pending_profile:
+            key_mem = self._pending_profile
+            self._pending_profile = ''
+            self.root.after(600, lambda k=key_mem: self._launch_profile_by_key(k))
 
     def _load_all_profiles(self):
         return load_profiles(USER_DATA_DIR) + list_vault_profiles(VAULTS_DIR)
@@ -467,8 +475,11 @@ class HubApp:
         if sig:
             self.restore_from_tray()
             url = (sig.get('url') or '').strip()
+            prof = sig.get('profile')
             if url:
                 self.root.after(150, lambda u=url: self.open_external_link_dialog(prefill_url=u))
+            elif is_valid_profile_key(prof):
+                self.root.after(150, lambda k=prof: self._launch_profile_by_key(k))
         self.root.after(600, self._poll_ipc_signal)
 
     def _update_region_ui(self):
@@ -1145,6 +1156,7 @@ class HubApp:
         )
         menu.add_command(label='Открыть профиль', command=self.launch_selected)
         menu.add_command(label='Открыть ссылку в этом профиле...', command=lambda r=target: self.open_external_link_dialog(target_row=r))
+        menu.add_command(label='Ярлык профиля на Рабочем столе', command=lambda r=target: self.create_profile_shortcut(r))
         menu.add_command(label='Сделать ZIP-бэкап профиля...', command=lambda r=target: self.backup_selected_profile_dialog(r))
         menu.add_separator()
         menu.add_command(label='Удалить в Корзину (30 дней)...', foreground=THEME['bad'], command=lambda r=target: self.delete_selected_to_trash(r))
@@ -1480,12 +1492,53 @@ class HubApp:
         return out
 
     def _quick_launch_from_tray(self, pdir):
-        row = next((r for r in (self.profiles or []) if r['dir'] == pdir), None)
+        self._launch_profile_by_key(pdir)
+
+    def _launch_profile_by_key(self, key):
+        """Запуск профиля по ключу (трей, ярлык на Рабочем столе, --profile) через обычный защищённый пайплайн."""
         self.restore_from_tray()
-        if not row:
+        if not is_valid_profile_key(key):
             return
-        self.refresh_list(select_dir=pdir)
+        row = next((r for r in (self.profiles or []) if r['dir'] == key), None)
+        if not row:
+            self.reload_profiles(quiet=True)
+            row = next((r for r in (self.profiles or []) if r['dir'] == key), None)
+        if not row:
+            messagebox.showwarning('Профиль не найден', f'Профиль «{key}» не найден. Возможно, он удалён или перемещён в Корзину.')
+            return
+        self.refresh_list(select_dir=key)
         self.launch_selected(row)
+
+    def create_profile_shortcut(self, row):
+        """V15-5: ярлык на Рабочем столе, открывающий профиль через Хаб (со всеми проверками IP/региона)."""
+        if not row or not is_valid_profile_key(row.get('dir')):
+            messagebox.showerror('Ярлык профиля', 'Для этого профиля ярлык создать нельзя.')
+            return
+        email = row.get('email') or ''
+        title = email if (email and not email.startswith('(')) else (row.get('name') or row['dir'])
+        pyw = sys.executable.replace('python.exe', 'pythonw.exe')
+        if not os.path.exists(pyw):
+            pyw = sys.executable
+        try:
+            spec = build_profile_shortcut_spec(row['dir'], title, os.path.abspath(__file__), pyw, ICON_PATH)
+        except ValueError as e:
+            messagebox.showerror('Ярлык профиля', str(e))
+            return
+
+        def worker():
+            path = create_profile_desktop_shortcut(spec)
+
+            def done():
+                if path:
+                    self.event_log.record('shortcut', f"Создан ярлык профиля {row['dir']} на Рабочем столе", level='good')
+                    messagebox.showinfo('Ярлык профиля', f"Ярлык создан:\n{path}\n\nОн откроет профиль через Хаб со всеми проверками IP и региона.")
+                else:
+                    messagebox.showerror('Ярлык профиля', 'Не удалось создать ярлык (PowerShell / WScript.Shell недоступны).')
+            try:
+                self.root.after(0, done)
+            except Exception:
+                pass
+        threading.Thread(target=worker, daemon=True).start()
 
     def _tray_notify(self, title, message, level='info'):
         """Уведомление Windows от значка трея; IP в тексте уже должен пройти через _disp_ip."""
@@ -3874,10 +3927,25 @@ def _parse_cli_open_url(argv=None):
     return ''
 
 
+def _parse_cli_profile(argv=None):
+    """--profile <ключ> (ярлык профиля на Рабочем столе); невалидный ключ игнорируется."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    val = ''
+    for i, a in enumerate(args):
+        if a == '--profile' and i + 1 < len(args):
+            val = args[i + 1].strip()
+            break
+        if a.startswith('--profile='):
+            val = a.split('=', 1)[1].strip()
+            break
+    return val if is_valid_profile_key(val) else ''
+
+
 def _parse_cli_flags(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     return {
         'open_url': _parse_cli_open_url(args),
+        'profile': _parse_cli_profile(args),
         'startup': ('--startup' in args),
     }
 
@@ -3886,13 +3954,16 @@ if __name__ == '__main__':
     cli = _parse_cli_flags()
     guard = SingleInstanceGuard()
     if not guard.acquire():
-        write_ipc_signal(IPC_SIGNAL_PATH, {'action': 'show', 'url': cli['open_url']})
+        write_ipc_signal(IPC_SIGNAL_PATH, {'action': 'show', 'url': cli['open_url'], 'profile': cli['profile']})
         activate_existing_window('Чистый хром')
         sys.exit(0)
     try:
         enable_hidpi()
         root = tk.Tk()
-        HubApp(root, pending_url=cli['open_url'], start_hidden=cli['startup'], single_instance=guard)
+        HubApp(
+            root, pending_url=cli['open_url'], start_hidden=cli['startup'], single_instance=guard,
+            pending_profile=cli['profile'],
+        )
         root.mainloop()
     finally:
         guard.release()

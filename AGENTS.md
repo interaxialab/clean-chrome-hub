@@ -26,7 +26,7 @@
 │   ├── event_log.py        # Кольцевой JSONL журнал событий + anonymize_text + анонимный отчёт для чата/Issues
 │   ├── ui_oled.py          # Obsidian True OLED дизайн-система: токены, HiDPI, OledButton (Tab/Enter/Space), OledDotPill, ProfileListView, ShieldRing (кольцо 5 слоёв защиты), LatencySparkline (пульс сети)
 │   ├── ui_seasonal.py      # Новогодняя тема: SnowOverlay (снег поверх окна, сугробы, смахивание мышью, ≤24 FPS), гаснет сама с SEASONAL_THEME_END_DATE
-│   ├── win_system.py       # Windows GeoID, timezone_recovery.json, нативный Win32TrayIcon (Shell_NotifyIconW, notify() — уведомления NIF_INFO; в меню быстрый запуск до 5 закреплённых профилей: profile_meta[...]['pinned'])
+│   ├── win_system.py       # Windows GeoID, timezone_recovery.json, нативный Win32TrayIcon (Shell_NotifyIconW, notify() — уведомления NIF_INFO; ярлыки профилей create_profile_desktop_shortcut — пути только через env PowerShell, ключ профиля по белому списку is_valid_profile_key, CLI --profile <ключ> и IPC 'profile'; в меню быстрый запуск до 5 закреплённых профилей: profile_meta[...]['pinned'])
 │   ├── win_net.py          # Win32 TUN/VPN адаптеры, поиск VPN-клиентов, сокетный VPNGatewayServer (IP_UNICAST_IF, только публичные адреса is_public_unicast_ip, пул DoHSession (2 на сервер) / resolve_via_doh / close_doh_sessions, постоянный gateway_port, read_windows_system_proxy — только чтение HKCU: без TUN системный прокси закрепляется в --proxy-server)
 │   ├── win_proc.py         # Нативный Win32 поиск chrome.exe (< 10 мс без PowerShell), SingleInstanceGuard + IPC
 │   ├── ai_guard.py         # Win32 CreateToolhelp32Snapshot сторож настольных AI-программ
