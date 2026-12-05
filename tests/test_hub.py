@@ -1250,6 +1250,634 @@ class TestP2Hardening(unittest.TestCase):
         self.assertNotIn('on_copy_anon()', inspect.getsource(hub.HubApp.show_event_log_dialog).split("'<Return>'", 1)[1])
         self.assertNotIn('refresh_ip_async', inspect.getsource(hub.HubApp.show_ip_details).split("'<Return>'", 1)[1])
 
+    # --- R1: гео и выбор региона для профиля со своим прокси
+    def test_r1_proxy_geo_and_launch_region_resolution(self):
+        from unittest import mock
+        from core import chrome_engine as ce, constants, ip_checker
+
+        # 1. check_proxy_geo с socks5:// разбирает trace + ipinfo.io и передаёт --socks5-hostname
+        trace_jp = b'fl=1\nip=203.0.113.55\nloc=JP\n'
+        ipinfo_jp = b'{"ip":"203.0.113.55","country":"JP","city":"Tokyo","timezone":"Asia/Tokyo"}'
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=[trace_jp, ipinfo_jp]) as m_co:
+            geo = ip_checker.check_proxy_geo('socks5://127.0.0.1:10808', timeout=4)
+        self.assertIsNotNone(geo)
+        self.assertEqual(geo['ip'], '203.0.113.55')
+        self.assertEqual(geo['country'], 'JP')
+        self.assertEqual(geo['iana_tz'], 'Asia/Tokyo')
+        self.assertEqual(geo['city'], 'Tokyo')
+        self.assertIsNone(geo['utc_offset'])
+        cmd_trace = m_co.call_args_list[0][0][0]
+        cmd_info = m_co.call_args_list[1][0][0]
+        self.assertIn('--socks5-hostname', cmd_trace)
+        self.assertEqual(cmd_trace[cmd_trace.index('--socks5-hostname') + 1], '127.0.0.1:10808')
+        self.assertIn('--socks5-hostname', cmd_info)
+
+        # 2. check_proxy_geo с http:// передаёт -x и работает даже если ipinfo упал
+        trace_de = b'ip=198.51.100.88\nloc=DE\n'
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=[trace_de, OSError('timeout')]) as m_co:
+            geo2 = ip_checker.check_proxy_geo('http://127.0.0.1:7890', timeout=3)
+        self.assertIsNotNone(geo2)
+        self.assertEqual(geo2['ip'], '198.51.100.88')
+        self.assertEqual(geo2['country'], 'DE')
+        cmd_http = m_co.call_args_list[0][0][0]
+        self.assertIn('-x', cmd_http)
+        self.assertEqual(cmd_http[cmd_http.index('-x') + 1], 'http://127.0.0.1:7890')
+
+        # 3. Мусорный ответ, исключение или пустой прокси -> None
+        with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=b'not a trace'):
+            self.assertIsNone(ip_checker.check_proxy_geo('socks5://127.0.0.1:10808'))
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=OSError('refused')):
+            self.assertIsNone(ip_checker.check_proxy_geo('socks5://127.0.0.1:10808'))
+        self.assertIsNone(ip_checker.check_proxy_geo(''))
+
+        # 4. Чистая функция resolve_launch_region
+        sys_nl = {'ipinfo_country': 'NL', 'iana_tz': 'Europe/Amsterdam', 'utc_offset': 3600, 'city': 'Amsterdam'}
+        px_jp = {'ip': '203.0.113.55', 'country': 'JP', 'iana_tz': 'Asia/Tokyo', 'utc_offset': 32400, 'city': 'Tokyo'}
+        px_ru = {'ip': '198.51.100.1', 'country': 'RU', 'iana_tz': 'Europe/Moscow', 'utc_offset': 10800, 'city': 'Moscow'}
+
+        reg_jp, fb_jp = ce.resolve_launch_region('AUTO', ip_state=sys_nl, proxy_geo=px_jp)
+        self.assertEqual(reg_jp['country'], 'JP')
+        self.assertEqual(reg_jp['city'], 'Tokyo')
+        self.assertFalse(fb_jp)
+
+        reg_us, fb_us = ce.resolve_launch_region('US', ip_state=sys_nl, proxy_geo=px_jp)
+        self.assertEqual(reg_us['country'], 'US')
+        self.assertFalse(fb_us)
+
+        reg_ru, fb_ru = ce.resolve_launch_region('AUTO', ip_state=sys_nl, proxy_geo=px_ru)
+        self.assertEqual(reg_ru['country'], constants.DEFAULT_SAFE_COUNTRY)
+        self.assertTrue(fb_ru)
+
+        reg_nl, fb_nl = ce.resolve_launch_region('AUTO', ip_state=sys_nl, proxy_geo=None)
+        self.assertEqual(reg_nl['country'], 'NL')
+        self.assertFalse(fb_nl)
+
+    # --- R2: постоянное TLS keep-alive соединение к DoH (DoHSession и пул)
+    def test_r2_doh_keepalive_session_and_pool(self):
+        import socket
+        import struct
+        import time
+        from unittest import mock
+        from core import win_net
+
+        def _make_dns_reply(tid, ip_str):
+            h = struct.pack('!HHHHHH', tid, 0x8180, 1, 1, 0, 0)
+            q = b'\x04test\x07example\x00' + struct.pack('!HH', 1, 1)
+            a = b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 120, 4) + socket.inet_aton(ip_str)
+            return h + q + a
+
+        class FakeRawSock:
+            def __init__(self):
+                self.connected_to = None
+                self.closed = False
+                self.sockopts = []
+                self.timeout = None
+
+            def settimeout(self, t):
+                self.timeout = t
+
+            def setsockopt(self, lvl, opt, val):
+                self.sockopts.append((lvl, opt, val))
+
+            def connect(self, addr):
+                self.connected_to = addr
+
+            def close(self):
+                self.closed = True
+
+        class FakeTLSSock:
+            def __init__(self, raw, script):
+                self.raw = raw
+                self.script = list(script)
+                self.sent = []
+                self.closed = False
+                self.timeout = None
+
+            def settimeout(self, t):
+                self.timeout = t
+
+            def sendall(self, data):
+                self.sent.append(data)
+
+            def recv(self, _n):
+                if not self.script:
+                    raise AssertionError('DoHSession waited for EOF instead of using Content-Length/chunked!')
+                item = self.script.pop(0)
+                if callable(item):
+                    item = item(self.sent[-1])
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+            def close(self):
+                self.closed = True
+                self.raw.close()
+
+        win_net.clear_doh_cache()
+        win_net.close_doh_sessions()
+        try:
+            # 1. Два запроса подряд через resolve_via_doh используют одно соединение (connect = 1)
+            #    и читают Content-Length без ожидания EOF
+            created_raw = []
+            created_tls = []
+            ip_plan = ['93.184.216.34', '198.51.100.42']
+
+            def _reply_for_last(raw_http):
+                wire_q = raw_http.split(b'\r\n\r\n', 1)[1]
+                tid = struct.unpack('!H', wire_q[:2])[0]
+                body = _make_dns_reply(tid, ip_plan.pop(0))
+                return (
+                    f'HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n'
+                    f'Content-Length: {len(body)}\r\nConnection: keep-alive\r\n\r\n'
+                ).encode('ascii') + body
+
+            def _make_raw(*_a, **_kw):
+                s = FakeRawSock()
+                created_raw.append(s)
+                return s
+
+            def _wrap_reuse(raw, server_hostname=None):
+                self.assertEqual(server_hostname, 'cloudflare-dns.com')
+                t = FakeTLSSock(raw, [_reply_for_last, _reply_for_last])
+                created_tls.append(t)
+                return t
+
+            with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                 mock.patch.object(win_net.socket, 'socket', side_effect=_make_raw), \
+                 mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', side_effect=_wrap_reuse):
+                r1 = win_net.resolve_via_doh('one.example', if_index=7)
+                r2 = win_net.resolve_via_doh('two.example', if_index=7)
+            self.assertEqual(r1, ['93.184.216.34'])
+            self.assertEqual(r2, ['198.51.100.42'])
+            self.assertEqual(len(created_raw), 1)
+            self.assertEqual(created_raw[0].connected_to, ('1.1.1.1', 443))
+            self.assertFalse(created_tls[0].closed)
+
+            # close_doh_sessions() закрывает все сокеты пула
+            win_net.close_doh_sessions()
+            self.assertTrue(created_tls[0].closed)
+            self.assertTrue(created_raw[0].closed)
+            self.assertEqual(len(win_net._DOH_SESSIONS), 0)
+
+            # 2. Chunked-ответ разбирается без ожидания EOF
+            chunk_body = b'DNS_CHUNKED_PAYLOAD_OK'
+            p1, p2 = chunk_body[:10], chunk_body[10:]
+            chunked_http = (
+                b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'
+                + f'{len(p1):x}\r\n'.encode('ascii') + p1 + b'\r\n'
+                + f'{len(p2):x}\r\n'.encode('ascii') + p2 + b'\r\n'
+                + b'0\r\n\r\n'
+            )
+            sess_ch = win_net.DoHSession(if_index=7, server_ip='1.1.1.1')
+            raw_ch = FakeRawSock()
+            tls_ch = FakeTLSSock(raw_ch, [chunked_http[:28], chunked_http[28:]])
+            try:
+                with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                     mock.patch.object(win_net.socket, 'socket', return_value=raw_ch), \
+                     mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', return_value=tls_ch):
+                    got = sess_ch.post(b'\x00\x01query')
+                self.assertEqual(got, chunk_body)
+            finally:
+                sess_ch.close()
+            self.assertTrue(tls_ch.closed)
+
+            # 3. Тело > 64 КиБ -> ошибка (и Content-Length, и chunked) + сокет закрывается
+            raw_big1 = FakeRawSock()
+            tls_big1 = FakeTLSSock(raw_big1, [b'HTTP/1.1 200 OK\r\nContent-Length: 70000\r\n\r\n'])
+            sess_big = win_net.DoHSession(if_index=7, server_ip='1.1.1.1')
+            with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                 mock.patch.object(win_net.socket, 'socket', return_value=raw_big1), \
+                 mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', return_value=tls_big1):
+                with self.assertRaises(ValueError):
+                    sess_big.post(b'\x00\x01q')
+            self.assertTrue(tls_big1.closed)
+
+            raw_big2 = FakeRawSock()
+            tls_big2 = FakeTLSSock(raw_big2, [b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10001\r\n'])
+            with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                 mock.patch.object(win_net.socket, 'socket', return_value=raw_big2), \
+                 mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', return_value=tls_big2):
+                with self.assertRaises(ValueError):
+                    sess_big.post(b'\x00\x01q')
+            self.assertTrue(tls_big2.closed)
+
+            # 4. Обрыв после первого запроса -> 1 переподключ, второй запрос успешен
+            reconn_raws = []
+            reconn_tls = []
+            scripts = [
+                [b'HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nONE', b''],  # 2-й запрос получает EOF
+                [b'HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nTWO'],       # переподключ успешен
+            ]
+
+            def _make_raw2(*_a, **_kw):
+                s = FakeRawSock()
+                reconn_raws.append(s)
+                return s
+
+            def _wrap2(raw, server_hostname=None):
+                t = FakeTLSSock(raw, scripts.pop(0))
+                reconn_tls.append(t)
+                return t
+
+            sess_rc = win_net.DoHSession(if_index=7, server_ip='1.1.1.1')
+            try:
+                with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                     mock.patch.object(win_net.socket, 'socket', side_effect=_make_raw2), \
+                     mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', side_effect=_wrap2):
+                    self.assertEqual(sess_rc.post(b'q1'), b'ONE')
+                    self.assertEqual(sess_rc.post(b'q2'), b'TWO')
+                self.assertEqual(len(reconn_raws), 2)
+                self.assertTrue(reconn_tls[0].closed)
+                self.assertFalse(reconn_tls[1].closed)
+
+                # 5. Простой > 30 с (lazy-проверка) -> закрытие и переподключение
+                raw_idle = FakeRawSock()
+                tls_idle = FakeTLSSock(raw_idle, [b'HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nFRESH'])
+                sess_rc._last_used = time.monotonic() - 35.0
+                with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                     mock.patch.object(win_net.socket, 'socket', return_value=raw_idle), \
+                     mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', return_value=tls_idle):
+                    self.assertEqual(sess_rc.post(b'q3'), b'FRESH')
+                self.assertTrue(reconn_tls[1].closed)
+            finally:
+                sess_rc.close()
+            self.assertTrue(tls_idle.closed)
+        finally:
+            win_net.clear_doh_cache()
+            win_net.close_doh_sessions()
+
+    # --- D1: пул DoH-сессий (2 на сервер) и повтор только на старом соединении
+    def test_d1_doh_pool_no_head_of_line_blocking(self):
+        import socket
+        import time
+        from unittest import mock
+        from core import win_net
+
+        class FakeRaw:
+            def __init__(self, counter):
+                self.counter = counter
+                self.closed = False
+
+            def settimeout(self, _t):
+                pass
+
+            def setsockopt(self, *_a):
+                pass
+
+            def connect(self, _addr):
+                self.counter['connect'] += 1
+
+            def close(self):
+                self.closed = True
+
+        class FakeTLS:
+            def __init__(self, raw, script, counter):
+                self.raw = raw
+                self.script = list(script)
+                self.counter = counter
+                self.closed = False
+
+            def settimeout(self, _t):
+                pass
+
+            def sendall(self, _data):
+                self.counter['sendall'] += 1
+
+            def recv(self, _n):
+                item = self.script.pop(0)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+            def close(self):
+                self.closed = True
+                self.raw.close()
+
+        win_net.clear_doh_cache()
+        win_net.close_doh_sessions()
+        try:
+            # 1. Свежее соединение получает socket.timeout -> ровно 1 попытка (без повтора)
+            cnt1 = {'connect': 0, 'sendall': 0}
+            raw1 = FakeRaw(cnt1)
+            tls1 = FakeTLS(raw1, [socket.timeout('timed out')], cnt1)
+            sess1 = win_net.DoHSession(if_index=7, server_ip='1.1.1.1')
+            with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                 mock.patch.object(win_net.socket, 'socket', return_value=raw1), \
+                 mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', return_value=tls1):
+                with self.assertRaises(socket.timeout):
+                    sess1.post(b'\x00\x01q', timeout=0.5)
+            self.assertEqual(cnt1['connect'], 1)
+            self.assertEqual(cnt1['sendall'], 1)
+            self.assertTrue(tls1.closed)
+
+            # 2. Протухшее keep-alive соединение -> вторая попытка срабатывает и возвращает ответ
+            cnt2 = {'connect': 0, 'sendall': 0}
+            scripts2 = [
+                [b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK', ConnectionResetError('peer closed')],
+                [b'HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nOK2'],
+            ]
+            tls_list2 = []
+
+            def _mk_raw2(*_a, **_kw):
+                return FakeRaw(cnt2)
+
+            def _mk_tls2(raw, server_hostname=None):
+                t = FakeTLS(raw, scripts2.pop(0), cnt2)
+                tls_list2.append(t)
+                return t
+
+            sess2 = win_net.DoHSession(if_index=7, server_ip='1.1.1.1')
+            try:
+                with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                     mock.patch.object(win_net.socket, 'socket', side_effect=_mk_raw2), \
+                     mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', side_effect=_mk_tls2):
+                    self.assertEqual(sess2.post(b'q1'), b'OK')
+                    self.assertEqual(sess2.post(b'q2'), b'OK2')
+                self.assertEqual(cnt2['connect'], 2)
+                self.assertEqual(cnt2['sendall'], 3)
+                self.assertTrue(tls_list2[0].closed)
+            finally:
+                sess2.close()
+            self.assertTrue(tls_list2[1].closed)
+
+            # 3. Первая сессия занята -> запрос лениво создаёт вторую и не ждёт;
+            #    обе заняты -> ConnectionError('DoH session busy') за <= timeout
+            cnt3 = {'connect': 0, 'sendall': 0}
+            created_tls3 = []
+
+            def _mk_raw3(*_a, **_kw):
+                return FakeRaw(cnt3)
+
+            def _mk_tls3(raw, server_hostname=None):
+                t = FakeTLS(raw, [b'HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nRES'], cnt3)
+                created_tls3.append(t)
+                return t
+
+            with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                 mock.patch.object(win_net.socket, 'socket', side_effect=_mk_raw3), \
+                 mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', side_effect=_mk_tls3):
+                # Прогреваем 1-ю сессию на if_index=7
+                self.assertEqual(win_net._doh_post_via_interface('1.1.1.1', b'q1', 7, timeout=0.5), b'RES')
+                pool7 = win_net._DOH_SESSIONS[(7, '1.1.1.1')]
+                self.assertEqual(len(pool7), 1)
+
+                # Занимаем 1-ю сессию -> запрос идёт во 2-ю без ожидания
+                pool7[0]._lock.acquire()
+                try:
+                    t0 = time.monotonic()
+                    self.assertEqual(win_net._doh_post_via_interface('1.1.1.1', b'q2', 7, timeout=0.5), b'RES')
+                    self.assertLess(time.monotonic() - t0, 0.25)
+                    self.assertEqual(len(pool7), 2)
+
+                    # Занимаем и 2-ю сессию -> ConnectionError не позже timeout
+                    pool7[1]._lock.acquire()
+                    try:
+                        t1 = time.monotonic()
+                        with self.assertRaises(ConnectionError) as ctx:
+                            win_net._doh_post_via_interface('1.1.1.1', b'q3', 7, timeout=0.15)
+                        elapsed = time.monotonic() - t1
+                        self.assertIn('busy', str(ctx.exception).lower())
+                        self.assertLess(elapsed, 0.8)
+                    finally:
+                        win_net._release_doh_session(pool7[1])
+                finally:
+                    win_net._release_doh_session(pool7[0])
+
+            # 4. close_doh_sessions(if_index=7) закрывает обе сессии if_index=7, не трогая if_index=9
+            with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=9), \
+                 mock.patch.object(win_net.socket, 'socket', side_effect=_mk_raw3), \
+                 mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', side_effect=_mk_tls3):
+                self.assertEqual(win_net._doh_post_via_interface('1.1.1.1', b'q9', 9, timeout=0.5), b'RES')
+
+            self.assertEqual(len(created_tls3), 3)
+            win_net.close_doh_sessions(if_index=7)
+            self.assertTrue(created_tls3[0].closed)
+            self.assertTrue(created_tls3[1].closed)
+            self.assertFalse(created_tls3[2].closed)
+            self.assertNotIn((7, '1.1.1.1'), win_net._DOH_SESSIONS)
+            self.assertIn((9, '1.1.1.1'), win_net._DOH_SESSIONS)
+
+            win_net.close_doh_sessions()
+            self.assertTrue(created_tls3[2].closed)
+            self.assertEqual(len(win_net._DOH_SESSIONS), 0)
+        finally:
+            win_net.clear_doh_cache()
+            win_net.close_doh_sessions()
+
+    # --- D2: fallback utc_offset в check_proxy_geo через ip-api (только при неизвестной зоне и стране)
+    def test_d1_closed_doh_session_never_reconnects(self):
+        from unittest import mock
+        from core import win_net
+
+        with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7),                 mock.patch.object(win_net.socket, 'socket') as sock_ctor:
+            # Закрыта, пока свободна
+            idle = win_net.DoHSession(if_index=7, server_ip='1.1.1.1')
+            idle.close()
+            with self.assertRaises(ConnectionError):
+                idle.post(b'q', timeout=0.2)
+
+            # Закрыта, пока другой поток держит её (ветка close() без блокировки)
+            busy = win_net.DoHSession(if_index=7, server_ip='1.0.0.1')
+            busy._lock.acquire()
+            try:
+                busy.close()
+            finally:
+                busy._lock.release()
+            with self.assertRaises(ConnectionError):
+                busy.post(b'q', timeout=0.2)
+
+            sock_ctor.assert_not_called()
+
+    def test_d2_proxy_geo_offset_fallback(self):
+        from unittest import mock
+        from core import chrome_engine as ce, ip_checker
+
+        # 1. Зона и страна известны -> ровно 2 вызова (trace + ipinfo), ip-api НЕ вызывается
+        trace_jp = b'ip=203.0.113.10\nloc=JP\n'
+        ipinfo_jp = b'{"ip":"203.0.113.10","country":"JP","city":"Tokyo","timezone":"Asia/Tokyo"}'
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=[trace_jp, ipinfo_jp]) as m_co:
+            geo_jp = ip_checker.check_proxy_geo('socks5://127.0.0.1:10808', timeout=3)
+        self.assertIsNotNone(geo_jp)
+        self.assertEqual(m_co.call_count, 2)
+        for call in m_co.call_args_list:
+            cmd = call[0][0]
+            self.assertIn('--socks5-hostname', cmd)
+            self.assertNotIn('ip-api.com', ' '.join(cmd))
+
+        # 2. Неизвестная зона и страна -> 3-й вызов к ip-api через тот же прокси;
+        #    resolve_launch_region подбирает Windows-зону по utc_offset
+        trace_uy = b'ip=203.0.113.77\nloc=UY\n'
+        ipinfo_uy = b'{"ip":"203.0.113.77","country":"UY","city":"Montevideo","timezone":""}'
+        ipapi_uy = b'{"status":"success","countryCode":"UY","timezone":"America/Montevideo","offset":-10800}'
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=[trace_uy, ipinfo_uy, ipapi_uy]) as m_co:
+            geo_uy = ip_checker.check_proxy_geo('http://127.0.0.1:7890', timeout=3)
+        self.assertIsNotNone(geo_uy)
+        self.assertEqual(m_co.call_count, 3)
+        self.assertEqual(geo_uy['country'], 'UY')
+        self.assertEqual(geo_uy['utc_offset'], -10800)
+        self.assertEqual(geo_uy['iana_tz'], 'America/Montevideo')
+        for call in m_co.call_args_list:
+            cmd = call[0][0]
+            self.assertIn('-x', cmd)
+            self.assertEqual(cmd[cmd.index('-x') + 1], 'http://127.0.0.1:7890')
+        self.assertIn('ip-api.com', m_co.call_args_list[2][0][0][-1])
+
+        fake_tzs = ({'Montevideo Standard Time', 'UTC'}, {-180: 'Montevideo Standard Time', 0: 'UTC'})
+        with mock.patch.object(ce, 'list_windows_timezones', return_value=fake_tzs):
+            reg_uy, fb_uy = ce.resolve_launch_region('AUTO', ip_state=None, proxy_geo=geo_uy)
+        self.assertFalse(fb_uy)
+        self.assertEqual(reg_uy['country'], 'UY')
+        self.assertEqual(reg_uy['win_tz'], 'Montevideo Standard Time')
+
+        # 3. ip-api вернул мусор или упал -> результат не None, utc_offset is None
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=[trace_uy, ipinfo_uy, b'<html>err</html>']) as m_co:
+            geo_bad = ip_checker.check_proxy_geo('socks5://127.0.0.1:10808', timeout=3)
+        self.assertIsNotNone(geo_bad)
+        self.assertIsNone(geo_bad['utc_offset'])
+        self.assertEqual(m_co.call_count, 3)
+        for call in m_co.call_args_list:
+            self.assertIn('--socks5-hostname', call[0][0])
+
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=[trace_uy, ipinfo_uy, OSError('timeout')]) as m_co:
+            geo_err = ip_checker.check_proxy_geo('socks5://127.0.0.1:10808', timeout=3)
+        self.assertIsNotNone(geo_err)
+        self.assertIsNone(geo_err['utc_offset'])
+        self.assertEqual(m_co.call_count, 3)
+
+    # --- E1: пул DoH ждёт освобождения ЛЮБОЙ сессии через Condition
+    def test_e1_release_wakes_waiter_of_the_right_server(self):
+        import threading
+        import time
+        from core import win_net
+
+        key_a = (7, '1.1.1.1')
+        key_b = (7, '1.0.0.1')
+        win_net.close_doh_sessions()
+        try:
+            held_a = [win_net._acquire_doh_session(*key_a, timeout=0.2) for _ in range(2)]
+            held_b = [win_net._acquire_doh_session(*key_b, timeout=0.2) for _ in range(2)]
+            got = {}
+
+            def wait_for(key, name):
+                t0 = time.monotonic()
+                try:
+                    sess = win_net._acquire_doh_session(*key, timeout=2.0)
+                    got[name] = time.monotonic() - t0
+                    win_net._release_doh_session(sess)
+                except ConnectionError:
+                    got[name] = None
+
+            # Первым ждёт сервер B, чтобы notify() достался именно ему
+            tb = threading.Thread(target=wait_for, args=(key_b, 'b'), daemon=True)
+            tb.start()
+            time.sleep(0.1)
+            ta = threading.Thread(target=wait_for, args=(key_a, 'a'), daemon=True)
+            ta.start()
+            time.sleep(0.1)
+
+            win_net._release_doh_session(held_a[1])
+            ta.join(timeout=3)
+            self.assertIsNotNone(got.get('a'))
+            self.assertLess(got['a'], 0.8)
+
+            for sess in held_b:
+                win_net._release_doh_session(sess)
+            tb.join(timeout=3)
+            win_net._release_doh_session(held_a[0])
+        finally:
+            win_net.close_doh_sessions()
+
+    def test_e1_doh_pool_waits_for_any_free_session(self):
+        import threading
+        import time
+        from unittest import mock
+        from core import win_net
+
+        win_net.clear_doh_cache()
+        win_net.close_doh_sessions()
+        try:
+            with mock.patch.object(win_net.DoHSession, '_post_locked', return_value=b'OK'):
+                # 1. Обе сессии заняты; освобождается ВТОРАЯ -> ожидающий поток получает именно вторую < 0.5 с
+                s1 = win_net._acquire_doh_session(7, '1.1.1.1', timeout=1.0)
+                s2 = win_net._acquire_doh_session(7, '1.1.1.1', timeout=1.0)
+                self.assertIsNot(s1, s2)
+                res1 = {'sess': None, 'err': None, 'dt': None}
+
+                def waiter1():
+                    t0 = time.monotonic()
+                    try:
+                        res1['sess'] = win_net._acquire_doh_session(7, '1.1.1.1', timeout=2.0)
+                    except Exception as e:
+                        res1['err'] = e
+                    finally:
+                        res1['dt'] = time.monotonic() - t0
+
+                th1 = threading.Thread(target=waiter1, daemon=True)
+                th1.start()
+                time.sleep(0.05)
+                win_net._release_doh_session(s2)
+                th1.join(timeout=1.5)
+                self.assertFalse(th1.is_alive())
+                self.assertIsNone(res1['err'])
+                self.assertIs(res1['sess'], s2)
+                self.assertLess(res1['dt'], 0.5)
+                self.assertTrue(s1._lock.locked())
+                win_net._release_doh_session(res1['sess'])
+                win_net._release_doh_session(s1)
+
+                # 2. Обе заняты и никто не отпускает -> ConnectionError('DoH session busy') за ~timeout
+                s1 = win_net._acquire_doh_session(7, '1.1.1.1', timeout=1.0)
+                s2 = win_net._acquire_doh_session(7, '1.1.1.1', timeout=1.0)
+                try:
+                    t0 = time.monotonic()
+                    with self.assertRaises(ConnectionError) as ctx:
+                        win_net._acquire_doh_session(7, '1.1.1.1', timeout=0.2)
+                    dt = time.monotonic() - t0
+                    self.assertIn('busy', str(ctx.exception).lower())
+                    self.assertLess(dt, 1.0)
+                    self.assertGreaterEqual(dt, 0.15)
+                finally:
+                    win_net._release_doh_session(s2)
+                    win_net._release_doh_session(s1)
+
+                # 3. Обе заняты, поток ждёт; close_doh_sessions() будит его раньше timeout без закрытой сессии
+                s1 = win_net._acquire_doh_session(7, '1.1.1.1', timeout=1.0)
+                s2 = win_net._acquire_doh_session(7, '1.1.1.1', timeout=1.0)
+                res3 = {'sess': None, 'err': None, 'dt': None}
+
+                def waiter3():
+                    t0 = time.monotonic()
+                    try:
+                        res3['sess'] = win_net._acquire_doh_session(7, '1.1.1.1', timeout=2.0)
+                    except Exception as e:
+                        res3['err'] = e
+                    finally:
+                        res3['dt'] = time.monotonic() - t0
+
+                th3 = threading.Thread(target=waiter3, daemon=True)
+                th3.start()
+                time.sleep(0.05)
+                win_net.close_doh_sessions()
+                th3.join(timeout=1.5)
+                try:
+                    self.assertFalse(th3.is_alive())
+                    self.assertLess(res3['dt'], 0.8)
+                    if res3['sess'] is not None:
+                        self.assertFalse(res3['sess']._closed)
+                        self.assertIsNot(res3['sess'], s1)
+                        self.assertIsNot(res3['sess'], s2)
+                        win_net._release_doh_session(res3['sess'])
+                    else:
+                        self.assertIsInstance(res3['err'], ConnectionError)
+                    self.assertTrue(s1._closed)
+                    self.assertTrue(s2._closed)
+                finally:
+                    win_net._release_doh_session(s2)
+                    win_net._release_doh_session(s1)
+        finally:
+            win_net.clear_doh_cache()
+            win_net.close_doh_sessions()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
