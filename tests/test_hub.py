@@ -1878,6 +1878,111 @@ class TestP2Hardening(unittest.TestCase):
             win_net.clear_doh_cache()
             win_net.close_doh_sessions()
 
+    def test_ip_diagnostics_heuristic_consensus_warp_and_mask(self):
+        from unittest import mock
+        from core import chrome_engine as ce, ip_checker
+
+        # 1. Эвристика по названию провайдера/ASN (на случай HTTP 429 у API чистоты)
+        self.assertEqual(
+            ip_checker.detect_provider_heuristic('AS24940 Hetzner Online GmbH'),
+            {'hosting_hint': True, 'vpn_hint': False},
+        )
+        self.assertEqual(
+            ip_checker.detect_provider_heuristic('AS14061 DigitalOcean, LLC'),
+            {'hosting_hint': True, 'vpn_hint': False},
+        )
+        self.assertEqual(
+            ip_checker.detect_provider_heuristic('Mullvad VPN AB'),
+            {'hosting_hint': False, 'vpn_hint': True},
+        )
+        self.assertEqual(
+            ip_checker.detect_provider_heuristic('AS4713 NTT Communications'),
+            {'hosting_hint': False, 'vpn_hint': False},
+        )
+        self.assertEqual(
+            ip_checker.detect_provider_heuristic('?'),
+            {'hosting_hint': False, 'vpn_hint': False},
+        )
+
+        # 2. Консенсус по стране (majority vote >=2) и детектор расхождения гео-баз
+        cons = ip_checker.analyze_geo_consensus({
+            'ipinfo': {'country': 'DE', 'tz': 'Europe/Berlin'},
+            'ipquery': {'country': 'NL', 'tz': 'Europe/Amsterdam'},
+            'ip-api': {'country': 'NL', 'tz': 'Europe/Amsterdam'},
+            'cloudflare': {'country': 'NL', 'tz': ''},
+        })
+        self.assertEqual(cons['country'], 'NL')
+        self.assertTrue(cons['country_mismatch'])
+        self.assertTrue(cons['tz_mismatch'])
+        self.assertTrue(cons['mismatch'])
+        self.assertIn('ipinfo=DE', cons['mismatch_summary'])
+        self.assertIn('ip-api=NL', cons['mismatch_summary'])
+
+        unanimous = ip_checker.analyze_geo_consensus({
+            'ipinfo': {'country': 'JP', 'tz': 'Asia/Tokyo'},
+            'ip-api': {'country': 'JP', 'tz': 'Asia/Tokyo'},
+            'cloudflare': {'country': 'JP', 'tz': ''},
+        })
+        self.assertEqual(unanimous['country'], 'JP')
+        self.assertFalse(unanimous['mismatch'])
+        self.assertEqual(unanimous['mismatch_summary'], '')
+
+        empty = ip_checker.analyze_geo_consensus({})
+        self.assertEqual(empty['country'], '?')
+        self.assertFalse(empty['mismatch'])
+
+        # 3. Статус Cloudflare WARP из /cdn-cgi/trace
+        self.assertEqual(ip_checker.parse_cf_warp({'warp': 'on'}), (True, 'on'))
+        self.assertEqual(ip_checker.parse_cf_warp({'warp': 'plus'}), (True, 'plus'))
+        self.assertEqual(ip_checker.parse_cf_warp({'warp': 'off'}), (False, 'off'))
+        self.assertEqual(ip_checker.parse_cf_warp({}), (False, ''))
+
+        # 4. Маскировка IP для скриншотов и санитизация mask_ip_ui в конфиге
+        self.assertEqual(ip_checker.mask_ip_address('203.0.113.45'), '203.0.*.*')
+        self.assertEqual(ip_checker.mask_ip_address('2001:db8:85a3::8a2e'), '2001:db8:*:*')
+        self.assertEqual(ip_checker.mask_ip_address('?'), '?')
+        self.assertEqual(ip_checker.mask_ip_address(''), '')
+        self.assertIs(ce.sanitize_app_config({'mask_ip_ui': 'true'})['mask_ip_ui'], True)
+        self.assertIs(ce.sanitize_app_config({'mask_ip_ui': 'false'})['mask_ip_ui'], False)
+
+        # 5. Интеграция в check_ip_and_ai_services (моки _curl_request, 0 сетевых вызовов):
+        #    proxycheck и ipquery в 429 -> эвристика Hetzner срабатывает (VPS*, clean_level='warn'),
+        #    консенсус выбирает NL, geo_mismatch=True, cf_warp=True
+        def _fake_curl(url, *_a, **_kw):
+            base = {'status': 200, 'headers': {}, 'locations': [], 'body': '', 'ttfb_ms': 40, 'error': ''}
+            if 'ipinfo.io' in url:
+                return dict(base, body='{"ip":"203.0.113.45","country":"DE","city":"Frankfurt","org":"AS24940 Hetzner Online GmbH","timezone":"Europe/Berlin"}')
+            if 'ipquery.io' in url:
+                return dict(base, status=429, body='rate limited')
+            if 'ip-api.com' in url:
+                return dict(base, body='{"status":"success","countryCode":"NL","city":"Amsterdam","timezone":"Europe/Amsterdam","offset":3600,"hosting":false,"proxy":false,"mobile":false}')
+            if '1.1.1.1/cdn-cgi/trace' in url:
+                return dict(base, body='ip=203.0.113.45\nloc=NL\nwarp=on\n')
+            if 'proxycheck.io' in url:
+                return dict(base, status=429, body='rate limited')
+            if 'policies.google.com' in url:
+                return dict(base, body='Country version: Netherlands')
+            if 'one.google.com' in url:
+                return dict(base, body='country="NL" ["EUR", 1999]')
+            if 'youtube.com' in url:
+                return dict(base, body='"GL":"NL"')
+            if '/cdn-cgi/trace' in url:
+                return dict(base, body='ip=203.0.113.45\nloc=NL\ncolo=AMS\n')
+            return base
+
+        with mock.patch.object(ip_checker, '_curl_request', side_effect=_fake_curl):
+            st = ip_checker.check_ip_and_ai_services()
+        self.assertEqual(st['ipinfo_country'], 'NL')
+        self.assertTrue(st['geo_mismatch'])
+        self.assertIn('ipinfo=DE', st['geo_mismatch_summary'])
+        self.assertTrue(st['cf_warp'])
+        self.assertEqual(st['cf_warp_raw'], 'on')
+        self.assertTrue(st['hosting_hint'])
+        self.assertEqual(st['ip_short_type'], 'VPS*')
+        self.assertEqual(st['clean_level'], 'warn')
+        self.assertIn('Hosting*', st['flags'])
+        self.assertIn('WARP', st['flags'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

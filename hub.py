@@ -151,8 +151,12 @@ from core.ip_checker import (
     _parse_youtube_gl,
     _short_terms_code,
     _valid_ip_str,
+    analyze_geo_consensus,
     check_ip_and_ai_services,
     check_proxy_geo,
+    detect_provider_heuristic,
+    mask_ip_address,
+    parse_cf_warp,
     quick_check_ip,
 )
 from core.privacy_shield import (
@@ -295,6 +299,7 @@ class HubApp:
         self.ai_guard_var = tk.BooleanVar(value=bool(self.cfg.get('ai_guard_enabled', False)))
         self.doh_var = tk.BooleanVar(value=bool(self.cfg.get('chrome_doh', True)))
         self.speech_block_var = tk.BooleanVar(value=bool(self.cfg.get('block_speech_api', True)))
+        self.mask_ip_var = tk.BooleanVar(value=bool(self.cfg.get('mask_ip_ui', False)))
         self.autostart_var = tk.BooleanVar(value=bool(get_autostart_status().get('enabled', False)))
         self.search_var = tk.StringVar()
         self.search_var.trace_add('write', lambda *_: self.refresh_list())
@@ -414,10 +419,13 @@ class HubApp:
         self.cfg['glic_enabled'] = bool(self.glic_var.get())
         self.cfg['chrome_doh'] = bool(self.doh_var.get())
         self.cfg['block_speech_api'] = bool(self.speech_block_var.get())
+        self.cfg['mask_ip_ui'] = bool(self.mask_ip_var.get())
         self.cfg['region_mode'] = self._selected_region_mode()
         save_app_config(self.cfg)
         self._update_region_ui()
         self._refresh_protection_layers()
+        if self.ip_state:
+            self._apply_ip_state(self.ip_state)
 
     def _on_autostart_toggled(self):
         want = bool(self.autostart_var.get())
@@ -855,6 +863,12 @@ class HubApp:
         menu.add_checkbutton(
             label='Синхронизация региона Windows (GeoID)',
             variable=self.geo_sync_var,
+            command=self._on_prefs_changed,
+            selectcolor=THEME['accent'],
+        )
+        menu.add_checkbutton(
+            label='Скрывать IP в интерфейсе (для скриншотов)',
+            variable=self.mask_ip_var,
             command=self._on_prefs_changed,
             selectcolor=THEME['accent'],
         )
@@ -1983,7 +1997,8 @@ class HubApp:
             'bad': ('#fca5a5', '#1c0a0d', OLED_TOKENS['bad_border']),
         }
 
-        head = f"{st['ipinfo_country']} — {st['country_name']} ({st['city']})  ·  {st['ip']}  ·  {st['org']}"
+        disp_ip = mask_ip_address(st['ip']) if self.mask_ip_var.get() else st['ip']
+        head = f"{st['ipinfo_country']} — {st['country_name']} ({st['city']})  ·  {disp_ip}  ·  {st['org']}"
         if st['ok'] and st['clean_level'] == 'good':
             self.ip_dot.itemconfig(self._ip_dot_id, fill=THEME['good'])
             self.vpn_lbl.config(text=head, fg=THEME['fg'])
@@ -2000,16 +2015,23 @@ class HubApp:
         one_cur = st.get('g_one_currency', 'unknown')
         one_txt = f"{st['g_one']} ({one_cur})" if one_cur and one_cur != 'unknown' else st['g_one']
         gt_code = st.get('g_terms_code') or _short_terms_code(st.get('g_terms'))
-        split_prefix = 'Сплит · ' if st.get('split_routing') else ''
+        prefixes = []
+        if st.get('split_routing'):
+            prefixes.append('Сплит')
+        if st.get('cf_warp'):
+            prefixes.append('WARP')
+        if st.get('geo_mismatch'):
+            prefixes.append('Расхождение гео')
+        prefix_str = (' · '.join(prefixes) + ' · ') if prefixes else ''
         summary_line = (
-            f"{split_prefix}База: {st['ipinfo_country']} ({st.get('ip_short_type', '?')})  ·  "
+            f"{prefix_str}База: {st['ipinfo_country']} ({st.get('ip_short_type', '?')})  ·  "
             f"Terms: {gt_code}  ·  One: {one_txt}  ·  YT: {st.get('yt_gl', '?')}  ·  "
             f"Search: {st.get('g_search_label', '?')}"
         )
         clean_fg = THEME['fg_sec']
         if st.get('g_region_level') == 'bad':
             clean_fg = THEME['bad']
-        elif st.get('g_region_level') == 'warn' or st.get('g_search_level') == 'warn':
+        elif st.get('g_region_level') == 'warn' or st.get('g_search_level') == 'warn' or st.get('geo_mismatch'):
             clean_fg = THEME['warn']
         self.clean_lbl.config(text=summary_line, fg=clean_fg)
 
@@ -2019,6 +2041,12 @@ class HubApp:
             self.geo_tz_lbl.config(
                 text=f"⚠ {g_warn}",
                 fg=THEME['bad'] if st.get('g_region_level') == 'bad' else THEME['warn'],
+                font=(f_ui, 8, 'bold'),
+            )
+        elif st.get('geo_mismatch') and st.get('geo_mismatch_summary'):
+            self.geo_tz_lbl.config(
+                text=f"⚠ Расхождение гео-баз ({st['geo_mismatch_summary']})  ·  Пояс VPN: {iana_txt} → {st.get('win_tz') or '?'}",
+                fg=THEME['warn'],
                 font=(f_ui, 8, 'bold'),
             )
         else:
@@ -2073,15 +2101,18 @@ class HubApp:
         gem_val = f"HTTP {st.get('g_gemini_status', 0)}"
         ais_val = f"HTTP {st.get('g_aistudio_status', 0)}"
 
+        disp_ip = mask_ip_address(st['ip']) if self.mask_ip_var.get() else st['ip']
+        warp_note = f"ВКЛ ({st.get('cf_warp_raw')})" if st.get('cf_warp') else 'выкл'
         lines = [
             f'=== ЧИСТЫЙ ХРОМ v.{APP_VERSION} — СВОДКА ПО IP, GOOGLE И AI ===',
             f"Google Chrome:       v.{chrome_ver}{chrome_upd_note}",
-            f"Внешний IPv4:        {st['ip']}",
-            f"База (ipinfo):       {base_cc} — {st['country_name']} ({st['city']})",
+            f"Внешний IPv4:        {disp_ip}",
+            f"База (консенсус):    {base_cc} — {st['country_name']} ({st['city']})",
             f"ASN / Организация:   {st.get('asn', '?')} | {st.get('org_name', st.get('org', '?'))}",
             f"Тип IP и чистота:    {icons.get(st['clean_level'], '')} {st['clean_label']}",
             f"  proxycheck.io:     риск={st['pc_risk']}/100, proxy={st['pc_proxy']}, тип={st['pc_type']}",
             f"  ipquery.io:        риск={st['iq_risk']}/100, флаги={', '.join(st['flags'])}",
+            f"Cloudflare WARP:     {warp_note}",
             f"Часовой пояс VPN:    {st.get('iana_tz') or '?'} → Windows: {st.get('win_tz') or '?'}",
             f"Целевой регион:      {reg['country']} ({reg['name']}), языки: {reg['accept_lang']}" + (' [fallback]' if is_fb else ''),
             f"Сплит-роутинг:       {split_note} | Kill-Switch: {'ВКЛ' if self.kill_switch_var.get() else 'выкл'}",
@@ -2102,6 +2133,15 @@ class HubApp:
         warnings = []
         if st.get('g_region_warning'):
             warnings.append(f"• {st['g_region_warning']}")
+        if st.get('geo_mismatch') and st.get('geo_mismatch_summary'):
+            warnings.append(
+                f"• Расхождение гео-баз ({st['geo_mismatch_summary']}): у подсети устаревшая/спорная геолокация — "
+                f"сервисы могут видеть разные страны."
+            )
+        if st.get('cf_warp'):
+            warnings.append('• Активен Cloudflare WARP (warp=on/plus): возможны сплит-роутинг и частые капчи.')
+        if st.get('hosting_hint') or st.get('vpn_hint'):
+            warnings.append('• Тип сети определён эвристикой по названию провайдера (*), т.к. API чистоты не вернули явных флагов (возможен лимит HTTP 429).')
         if st.get('split_routing'):
             warnings.append(
                 f"• Обнаружен сплит-роутинг: базовый IP = {base_cc} ({st.get('ip_short_type', '?')}), "

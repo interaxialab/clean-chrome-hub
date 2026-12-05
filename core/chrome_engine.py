@@ -601,7 +601,7 @@ def resolve_launch_region(mode, ip_state=None, proxy_geo=None):
 
 _BOOL_CONFIG_KEYS = (
     'sync_win_geoid', 'kill_switch', 'vpn_guard', 'ai_guard_enabled',
-    'glic_enabled', 'chrome_doh', 'block_speech_api',
+    'glic_enabled', 'chrome_doh', 'block_speech_api', 'mask_ip_ui',
 )
 _TZ_ID_RE = re.compile(r'^[A-Za-z0-9 ()+.,_-]{1,64}$')
 
@@ -676,6 +676,7 @@ def load_app_config(config_path=CONFIG_PATH):
         'glic_enabled': True,
         'chrome_doh': True,
         'block_speech_api': True,
+        'mask_ip_ui': False,
         'profile_meta': {},
     }
     if not os.path.exists(config_path):
