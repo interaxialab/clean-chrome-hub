@@ -1547,6 +1547,7 @@ class HubApp:
         OledButton(
             bar, text='Закрыть', command=dlg.destroy, variant='secondary', height=32, padx=12,
         ).pack(side='right')
+        dlg.bind('<Return>', lambda _e: fill_status())
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
     def show_ai_guard_dialog(self):
@@ -1652,6 +1653,7 @@ class HubApp:
         OledButton(
             bar, text='Закрыть', command=dlg.destroy, variant='secondary', height=32, padx=12,
         ).pack(side='right')
+        dlg.bind('<Return>', lambda _e: on_add_exe() if add_var.get().strip() else dlg.destroy())
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
     def delete_selected_to_trash(self, row=None):
@@ -1778,6 +1780,7 @@ class HubApp:
         OledButton(
             bar, text='Закрыть', command=dlg.destroy, variant='secondary', height=32, padx=12,
         ).pack(side='right')
+        dlg.bind('<Return>', lambda _e: on_restore())
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
     def open_external_link_dialog(self, prefill_url='', target_row=None):
@@ -2163,6 +2166,7 @@ class HubApp:
             variant='ghost', height=32, padx=10, bg_parent=THEME['bg']
         ).pack(side='left', padx=(6, 0))
         OledButton(bar, text='Закрыть', command=win.destroy, variant='ghost', height=32, padx=12, bg_parent=THEME['bg']).pack(side='right')
+        win.bind('<Return>', lambda _e: (win.destroy(), self.refresh_ip_async()))
         win.bind('<Escape>', lambda _e: win.destroy())
 
     def show_event_log_dialog(self):
@@ -2220,6 +2224,7 @@ class HubApp:
         copy_btn.pack(side='left')
         OledButton(bar, text='Очистить', command=on_clear, variant='danger', height=32, padx=10, bg_parent=THEME['bg']).pack(side='left', padx=(8, 0))
         OledButton(bar, text='Закрыть', command=dlg.destroy, variant='ghost', height=32, padx=12, bg_parent=THEME['bg']).pack(side='right')
+        dlg.bind('<Return>', lambda _e: on_copy_anon())
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
     def show_leak_audit_dialog(self):
@@ -2344,6 +2349,7 @@ class HubApp:
         OledButton(bar, text='↩ Откатить щит', command=on_restore_shield, variant='ghost', height=32, padx=10, bg_parent=THEME['bg']).pack(side='left', padx=(8, 0))
         OledButton(bar, text='↻ Повторить', command=run_check, variant='secondary', height=32, padx=10, bg_parent=THEME['bg']).pack(side='left', padx=(8, 0))
         OledButton(bar, text='Закрыть', command=dlg.destroy, variant='ghost', height=32, padx=12, bg_parent=THEME['bg']).pack(side='right')
+        dlg.bind('<Return>', lambda _e: run_check())
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
         run_check()
 
@@ -2617,6 +2623,7 @@ class HubApp:
         OledButton(
             bar, text='Закрыть', command=win.destroy, variant='secondary', height=32, padx=12,
         ).pack(side='right')
+        win.bind('<Return>', lambda _e: win.destroy())
         win.bind('<Escape>', lambda _e: win.destroy())
 
     def open_telegram_chat(self):
@@ -2757,6 +2764,7 @@ class HubApp:
             bar, text='Позже', command=dlg.destroy, variant='secondary', height=32, padx=12,
         )
         close_btn.pack(side='right')
+        dlg.bind('<Return>', lambda _e: start_update() if upd_btn._state != 'disabled' else None)
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
     def _confirm_ip_if_bad(self, st=None):
@@ -3224,6 +3232,7 @@ class HubApp:
             bar, text='Отмена', command=on_cancel, variant='secondary', height=32, padx=12,
         ).pack(side='right')
 
+        dlg.bind('<Return>', lambda _e: on_confirm())
         dlg.bind('<Escape>', lambda _e: on_cancel())
         dlg.protocol('WM_DELETE_WINDOW', on_cancel)
         self.root.wait_window(dlg)

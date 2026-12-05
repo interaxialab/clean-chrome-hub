@@ -226,16 +226,21 @@ class OledButton(tk.Canvas):
         self._min_width = int(min_width)
         self._hovered = False
         self._pressed = False
+        self._focused = False
         self._state = 'normal'
         w = self._measure_width()
         super().__init__(
             parent, width=w, height=self._height, bg=pbg,
-            highlightthickness=0, bd=0, cursor='hand2',
+            highlightthickness=0, bd=0, cursor='hand2', takefocus=1,
         )
         self.bind('<Enter>', self._on_enter)
         self.bind('<Leave>', self._on_leave)
         self.bind('<ButtonPress-1>', self._on_press)
         self.bind('<ButtonRelease-1>', self._on_release)
+        self.bind('<FocusIn>', self._on_focus_in)
+        self.bind('<FocusOut>', self._on_focus_out)
+        self.bind('<Return>', self._on_key_activate)
+        self.bind('<space>', self._on_key_activate)
         self.bind('<Configure>', lambda _e: self._redraw())
         self._redraw()
 
@@ -264,6 +269,9 @@ class OledButton(tk.Canvas):
         if 'state' in kwargs:
             self._state = kwargs.pop('state')
             kwargs['cursor'] = 'arrow' if self._state == 'disabled' else 'hand2'
+            kwargs['takefocus'] = 0 if self._state == 'disabled' else 1
+            if self._state == 'disabled':
+                self._focused = False
             redraw = True
         if 'variant' in kwargs:
             self._variant = kwargs.pop('variant')
@@ -302,11 +310,29 @@ class OledButton(tk.Canvas):
             if self._command:
                 self._command()
 
+    def _on_focus_in(self, _e):
+        if self._state == 'disabled':
+            return
+        self._focused = True
+        self._redraw()
+
+    def _on_focus_out(self, _e):
+        self._focused = False
+        self._redraw()
+
+    def _on_key_activate(self, _e=None):
+        if self._state == 'disabled':
+            return 'break'
+        if self._command:
+            self._command()
+        return 'break'
+
     def _redraw(self):
         self.delete('all')
         w = max(self.winfo_width(), int(self['width']))
         h = max(self.winfo_height(), self._height)
         pal = self.VARIANTS.get(self._variant, self.VARIANTS['secondary'])
+        bd_w = 1
         if self._state == 'disabled':
             fill = '#0d1017'
             bd = '#171b24'
@@ -323,7 +349,10 @@ class OledButton(tk.Canvas):
             fill = pal['bg']
             bd = pal['bd']
             fg = pal['fg']
-        draw_rounded_rect(self, 1, 1, w - 2, h - 2, radius=self._radius, fill=fill, outline=bd, width=1)
+        if self._focused and self._state != 'disabled':
+            bd = '#ffffff' if self._variant == 'primary' else OLED_TOKENS['accent']
+            bd_w = 2
+        draw_rounded_rect(self, 1, 1, w - 2, h - 2, radius=self._radius, fill=fill, outline=bd, width=bd_w)
         self.create_text((w - 1) / 2, (h - 1) / 2, text=self._text, fill=fg, font=self._font_spec)
 
 

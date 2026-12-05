@@ -1110,6 +1110,49 @@ class TestP2Hardening(unittest.TestCase):
         self.assertIn('Kill-Switch: 198.51.100.1', snap2['label_text'])
         self.assertIn('Инкогнито KS: 198.51.100.2', snap2['label_text'])
 
+    # --- P2-5: клавиатура (Tab/Focus/Enter/Space) для OledButton
+    def test_p2_5_oled_button_keyboard_focus_and_activation(self):
+        import tkinter as tk
+        from core import ui_oled
+
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('Tk дисплей недоступен в этом окружении')
+        root.withdraw()
+        try:
+            try:
+                root.attributes('-alpha', 0.0)
+            except tk.TclError:
+                pass
+            root.geometry('120x60+-32000+-32000')
+            hits = []
+            btn = ui_oled.OledButton(root, text='OK', command=lambda: hits.append('hit'), variant='primary')
+            btn.pack()
+            self.assertEqual(str(btn.cget('takefocus')), '1')
+
+            root.deiconify()
+            root.update()
+            btn.focus_force()
+            root.update()
+            self.assertTrue(btn._focused)
+
+            btn.event_generate('<Return>')
+            root.update()
+            btn.event_generate('<space>')
+            root.update()
+            self.assertEqual(len(hits), 2)
+
+            btn.config(state='disabled')
+            self.assertEqual(str(btn.cget('takefocus')), '0')
+            self.assertFalse(btn._focused)
+            btn.event_generate('<Return>')
+            btn.event_generate('<space>')
+            root.update()
+            self.assertEqual(len(hits), 2)
+        finally:
+            root.destroy()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
