@@ -2140,7 +2140,7 @@ class TestV15ProfileShortcuts(unittest.TestCase):
                 win_system.build_profile_shortcut_spec('Profile 3" & calc', 't', hub_py, 'p')
 
             # Пути — только через env, в тексте команды PowerShell их нет
-            fake = mock.Mock(returncode=0, stdout=b'')
+            fake = mock.Mock(returncode=0, stdout=b'', stderr=b'')
             with mock.patch.object(win_system.subprocess, 'run', return_value=fake) as run, \
                     mock.patch.object(win_system.sys, 'platform', 'win32'):
                 win_system.create_profile_desktop_shortcut(spec)
@@ -2153,7 +2153,7 @@ class TestV15ProfileShortcuts(unittest.TestCase):
             # Реальное создание .lnk только во временной папке (не Рабочий стол)
             if sys.platform == 'win32':
                 path = win_system.create_profile_desktop_shortcut(spec)
-                self.assertTrue(path)
+                self.assertTrue(path, win_system._LAST_SHORTCUT_ERROR[0])
                 self.assertTrue(os.path.exists(path))
                 self.assertEqual(os.path.dirname(os.path.abspath(path)).lower(), os.path.abspath(tmp).lower())
         finally:

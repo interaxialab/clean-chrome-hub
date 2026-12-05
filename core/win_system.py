@@ -264,9 +264,7 @@ _LNK_BAD_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 
 _SHORTCUT_PS = (
     "$ErrorActionPreference = 'Stop'; "
-    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-    "$dir = if ($env:CC_LNK_DIR) { $env:CC_LNK_DIR } else { [Environment]::GetFolderPath('Desktop') }; "
-    "$lnk = Join-Path $dir $env:CC_LNK_NAME; "
+    "$lnk = Join-Path $env:CC_LNK_DIR $env:CC_LNK_NAME; "
     "$w = New-Object -ComObject WScript.Shell; "
     "$s = $w.CreateShortcut($lnk); "
     "$s.TargetPath = $env:CC_TARGET; "
@@ -274,9 +272,26 @@ _SHORTCUT_PS = (
     "$s.WorkingDirectory = $env:CC_WORKDIR; "
     "$s.Description = $env:CC_DESC; "
     "if ($env:CC_ICON) { $s.IconLocation = $env:CC_ICON + ',0' }; "
-    "$s.Save(); "
-    "Write-Output $lnk"
+    "$s.Save()"
 )
+_LAST_SHORTCUT_ERROR = ['']
+
+
+def get_desktop_dir():
+    """Папка «Рабочий стол» текущего пользователя (с учётом переноса в OneDrive) или ''."""
+    if sys.platform != 'win32':
+        return ''
+    try:
+        shell32 = ctypes.WinDLL('shell32', use_last_error=True)
+        fn = shell32.SHGetFolderPathW
+        fn.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR]
+        fn.restype = ctypes.c_long
+        buf = ctypes.create_unicode_buffer(520)
+        if fn(None, 0x0010, None, 0, buf) == 0 and buf.value and os.path.isdir(buf.value):  # CSIDL_DESKTOPDIRECTORY
+            return buf.value
+    except Exception:
+        pass
+    return ''
 
 
 def is_valid_profile_key(key):
@@ -311,23 +326,47 @@ def build_profile_shortcut_spec(profile_key, title, hub_py_path, pythonw_path, i
 
 def create_profile_desktop_shortcut(spec, timeout=20):
     """Создаёт .lnk через WScript.Shell. Все пути и аргументы идут через переменные окружения
-    процесса PowerShell, а не конкатенацией в команду (нет риска инъекции). Возвращает путь или ''."""
+    процесса PowerShell, а не конкатенацией в команду (нет риска инъекции). Возвращает путь или ''.
+
+    Папка ярлыка — spec['CC_LNK_DIR'] или Рабочий стол (get_desktop_dir); итог проверяется по файлу,
+    а не по выводу PowerShell (в службах/CI без консоли stdout ненадёжен)."""
+    _LAST_SHORTCUT_ERROR[0] = ''
     if sys.platform != 'win32':
         return ''
+    spec = dict(spec or {})
+    lnk_dir = spec.get('CC_LNK_DIR') or get_desktop_dir()
+    if not lnk_dir or not os.path.isdir(lnk_dir):
+        _LAST_SHORTCUT_ERROR[0] = 'Папка Рабочего стола не найдена'
+        return ''
+    spec['CC_LNK_DIR'] = lnk_dir
+    lnk_path = os.path.join(lnk_dir, spec.get('CC_LNK_NAME') or '')
+    # WshShortcut.Save() не умеет имена вне ANSI-кодировки системы (кириллица на английской Windows):
+    # сохраняем под ASCII-именем и переименовываем средствами Python (Unicode API)
+    tmp_path = os.path.join(lnk_dir, f'cc_shortcut_{os.getpid()}_{int(time.time() * 1000)}.lnk')
+    spec['CC_LNK_NAME'] = os.path.basename(tmp_path)
     env = dict(os.environ)
     env.update({k: str(v or '') for k, v in spec.items()})
     try:
         r = subprocess.run(
             ['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', _SHORTCUT_PS],
-            env=env, capture_output=True, timeout=timeout, creationflags=0x08000000,
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, creationflags=0x08000000,
         )
-    except Exception:
+    except Exception as e:
+        _LAST_SHORTCUT_ERROR[0] = str(e)
         return ''
-    if r.returncode != 0:
+    if r.returncode != 0 or not os.path.exists(tmp_path):
+        _LAST_SHORTCUT_ERROR[0] = f'rc={r.returncode} ' + (r.stderr or b'').decode('utf-8', 'ignore')[-500:]
         return ''
-    out = (r.stdout or b'').decode('utf-8', 'ignore').strip().splitlines()
-    path = out[-1].strip() if out else ''
-    return path if (path and os.path.exists(path)) else ''
+    try:
+        os.replace(tmp_path, lnk_path)
+    except OSError as e:
+        _LAST_SHORTCUT_ERROR[0] = str(e)
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        return ''
+    return lnk_path
 
 
 def clip_tray_text(text, limit):
