@@ -100,7 +100,7 @@ def get_service_state(service_name):
     if isinstance(st_reg, int):
         res['start_type'] = st_reg
     try:
-        adv = ctypes.windll.advapi32
+        adv = ctypes.WinDLL('advapi32')  # приватный экземпляр: не мутируем ctypes.windll
         adv.OpenSCManagerW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
         adv.OpenSCManagerW.restype = wintypes.HANDLE
         adv.OpenServiceW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.DWORD]

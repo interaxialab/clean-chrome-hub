@@ -2,12 +2,14 @@
 профили, очистка гео-следов, нормализация per-profile прокси и встроенный Kill-Switch watcher."""
 
 import ctypes
+import glob
 import json
 import os
 import re
 import shutil
 import subprocess
 import time
+import uuid
 from ctypes import wintypes
 
 from core.ai_guard import DEFAULT_AI_GUARD_APPS, normalize_guard_apps
@@ -31,14 +33,26 @@ from core.constants import (
     PROFILE_SOFT_FILES,
     PROFILE_TRACE_DIRS,
     PROFILE_TRACE_FILES,
+    TEMP_DIR,
     USER_DATA_DIR,
     WATCH_PY,
 )
 from core.win_proc import get_chrome_pids
 
 
+_PROXY_RE = re.compile(
+    r'^(?P<scheme>socks5h?|socks4|http|https)://'
+    r'(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)'
+    r':(?P<port>\d{1,5})/?$',
+    re.IGNORECASE,
+)
+
+
 def normalize_proxy_url(raw):
-    """Нормализует прокси профиля (socks5://, http://, https:// или host:port) или возвращает ''."""
+    """Нормализует прокси профиля (socks5://, http://, https:// или host:port) или возвращает ''.
+
+    Строгий формат scheme://host:port: Chrome игнорирует логин/пароль в --proxy-server, а символы
+    вроде ';' или ',' меняют синтаксис правил прокси (вплоть до тихого отката на DIRECT)."""
     s = (raw or '').strip()
     if not s:
         return ''
@@ -46,12 +60,34 @@ def normalize_proxy_url(raw):
         raise ValueError('Адрес прокси не должен содержать пробелы.')
     if '://' not in s:
         s = 'http://' + s
-    if not re.match(r'^(socks5h?|socks4|http|https)://[^\s/]+$', s, re.IGNORECASE):
+    if '@' in s:
+        raise ValueError('Chrome не поддерживает логин/пароль в адресе прокси. Используйте локальный клиент (v2rayN, Clash и т.п.) без авторизации.')
+    m = _PROXY_RE.match(s)
+    if not m:
         raise ValueError('Некорректный формат прокси. Примеры: socks5://127.0.0.1:10808 или http://127.0.0.1:7890')
-    return s
+    port = int(m.group('port'))
+    if not 1 <= port <= 65535:
+        raise ValueError('Порт прокси должен быть в диапазоне 1–65535.')
+    scheme = m.group('scheme').lower()
+    if scheme == 'socks5h':
+        scheme = 'socks5'  # Chrome всегда резолвит DNS на стороне SOCKS5-сервера
+    return f"{scheme}://{m.group('host')}:{port}"
 
 
-WATCHER_SOURCE = r'''import ctypes, json, os, re, shutil, subprocess, sys, threading, time
+def proxy_conflict(active_meta, effective_proxy):
+    """True, если уже запущенный Хабом Chrome работает с другим прокси.
+
+    --proxy-server действует на весь процесс Chrome (все профили одного User Data), поэтому
+    второй профиль, открытый в уже работающем браузере, молча использует прокси первого."""
+    if not active_meta:
+        return False
+    if 'proxy' not in active_meta:
+        # Lock от старой версии Хаба: прокси неизвестен — считаем конфликтом (fail-closed)
+        return True
+    return (active_meta.get('proxy') or '').strip().lower() != (effective_proxy or '').strip().lower()
+
+
+WATCHER_SOURCE = r'''import ctypes, glob, json, os, re, shutil, subprocess, sys, threading, time
 from ctypes import wintypes
 
 user32 = ctypes.windll.user32
@@ -191,9 +227,23 @@ def write_kill_event(path, payload):
     except Exception:
         pass
 
-def peer_lock_alive(paths):
-    for p in paths:
-        if not p or not os.path.exists(p):
+def _expand_lock_paths(paths, exclude=''):
+    out = []
+    excl = os.path.normcase(os.path.abspath(exclude)) if exclude else ''
+    for p in paths or ():
+        if not p:
+            continue
+        cands = glob.glob(p) if any(ch in p for ch in '*?') else [p]
+        for c in cands:
+            if excl and os.path.normcase(os.path.abspath(c)) == excl:
+                continue
+            if c not in out:
+                out.append(c)
+    return out
+
+def peer_lock_alive(paths, exclude=''):
+    for p in _expand_lock_paths(paths, exclude):
+        if not os.path.exists(p):
             continue
         try:
             with open(p, encoding='utf-8') as pf:
@@ -255,6 +305,8 @@ lock_meta = {
     'expected_ip': expected_ip,
     'expected_country': expected_country,
     'kill_switch': kill_switch,
+    'proxy': job.get('proxy', ''),
+    'token': watch_dir_token,
 }
 with open(my_lock, 'w', encoding='utf-8') as f:
     f.write(f"{os.getpid()}\n{json.dumps(lock_meta, ensure_ascii=False)}\n")
@@ -334,7 +386,7 @@ try:
                     break
 finally:
     stop_event.set()
-    if killed_by_ks[0] or not peer_lock_alive(peer_locks):
+    if killed_by_ks[0] or not peer_lock_alive(peer_locks, exclude=my_lock):
         _restore_tz_and_geo(force=killed_by_ks[0])
     for fp in (my_lock, job_path):
         try:
@@ -473,6 +525,60 @@ def build_region_config(country_code='JP', iana_tz=None, utc_offset=None, city=N
     }
 
 
+_BOOL_CONFIG_KEYS = (
+    'sync_win_geoid', 'kill_switch', 'vpn_guard', 'ai_guard_enabled',
+    'glic_enabled', 'chrome_doh', 'block_speech_api',
+)
+_TZ_ID_RE = re.compile(r'^[A-Za-z0-9 ()+.,_-]{1,64}$')
+
+
+def _coerce_bool(val, default):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ('1', 'true', 'yes', 'on', 'да'):
+            return True
+        if low in ('0', 'false', 'no', 'off', 'нет', ''):
+            return False
+    return default
+
+
+def sanitize_app_config(cfg, defaults=None):
+    """Приводит типы значений конфигурации (config.json / импорт настроек) к ожидаемым.
+
+    Защищает от строк вроде "false" (truthy в Python — защита считалась бы включённой/выключенной
+    наоборот), мусорных GeoID и некорректных имён часовых поясов из импортированных файлов."""
+    base = dict(defaults or {})
+    out = dict(cfg or {})
+    for k in _BOOL_CONFIG_KEYS:
+        if k in out:
+            out[k] = _coerce_bool(out[k], bool(base.get(k, True)))
+    tz = out.get('home_tz')
+    if not isinstance(tz, str) or (tz and not _TZ_ID_RE.match(tz)):
+        out['home_tz'] = ''
+    geo = out.get('home_geoid')
+    if isinstance(geo, bool) or not isinstance(geo, (int, type(None))):
+        try:
+            geo = int(str(geo).strip())
+        except (TypeError, ValueError):
+            geo = None
+    out['home_geoid'] = geo if isinstance(geo, int) and 0 < geo < 1_000_000 else None
+    rm = out.get('region_mode')
+    if not isinstance(rm, str) or not (rm == 'AUTO' or (len(rm) == 2 and rm.isalpha())):
+        out['region_mode'] = 'AUTO'
+    else:
+        out['region_mode'] = rm.upper() if rm != 'AUTO' else rm
+    pm = out.get('profile_meta')
+    if not isinstance(pm, dict):
+        pm = {}
+    out['profile_meta'] = {str(k): dict(v) for k, v in pm.items() if isinstance(v, dict)}
+    out['ai_guard_apps'] = normalize_guard_apps(out.get('ai_guard_apps'))
+    return out
+
+
 def load_app_config(config_path=CONFIG_PATH):
     defaults = {
         'home_tz': '',
@@ -494,13 +600,12 @@ def load_app_config(config_path=CONFIG_PATH):
         with open(config_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
         if isinstance(data, dict):
-            defaults.update(data)
+            merged = dict(defaults)
+            merged.update(data)
+            return sanitize_app_config(merged, defaults)
     except Exception:
         pass
-    if not isinstance(defaults.get('profile_meta'), dict):
-        defaults['profile_meta'] = {}
-    defaults['ai_guard_apps'] = normalize_guard_apps(defaults.get('ai_guard_apps'))
-    return defaults
+    return sanitize_app_config(defaults, defaults)
 
 
 def save_app_config(cfg, config_path=CONFIG_PATH):
@@ -591,8 +696,44 @@ def lock_alive(lock_path):
     return read_lock_info(lock_path) is not None
 
 
+PID_LOCK_PREFIX = 'clean_chrome_tz_pid_'
+
+
+def pid_lock_glob(temp_dir=TEMP_DIR):
+    return os.path.join(temp_dir, PID_LOCK_PREFIX + '*.pid')
+
+
+def make_pid_lock_path(token, temp_dir=TEMP_DIR):
+    """Уникальный lock-файл для каждого watcher в режиме 'pid' (Сейф / изолированная сессия).
+
+    Раньше все Сейфы делили один clean_chrome_tz_pid.pid: закрытие второго Сейфа удаляло lock
+    первого и возвращало родной часовой пояс, пока первый Сейф ещё был открыт под VPN."""
+    safe = re.sub(r'[^A-Za-z0-9_-]', '', token or '')[:40] or 'session'
+    return os.path.join(temp_dir, f'{PID_LOCK_PREFIX}{safe}_{uuid.uuid4().hex[:8]}.pid')
+
+
+def list_pid_lock_paths(temp_dir=TEMP_DIR):
+    paths = sorted(glob.glob(pid_lock_glob(temp_dir)))
+    for legacy in (LOCK_PID, LEGACY_LOCK_PID):
+        if legacy not in paths:
+            paths.append(legacy)
+    return paths
+
+
+def read_active_pid_locks(temp_dir=TEMP_DIR):
+    out = []
+    for p in list_pid_lock_paths(temp_dir):
+        meta = read_lock_info(p)
+        if meta:
+            meta['lock_path'] = p
+            out.append(meta)
+    return out
+
+
 def any_watcher_alive():
-    return any(lock_alive(p) for p in (LOCK_ALL, LOCK_PID, LEGACY_LOCK_ALL, LEGACY_LOCK_PID))
+    if any(lock_alive(p) for p in (LOCK_ALL, LEGACY_LOCK_ALL)):
+        return True
+    return bool(read_active_pid_locks())
 
 
 def get_current_tz():
@@ -699,8 +840,8 @@ def create_new_profile_dir(display_name, user_data_dir=USER_DATA_DIR, region=Non
                 'is_using_default_name': False,
                 'active_time': time.time(),
             }
-            with open(ls_path, 'w', encoding='utf-8') as f:
-                json.dump(ls, f, ensure_ascii=False)
+            # Атомарно: обрыв записи Local State стёр бы список ВСЕХ профилей Chrome
+            _atomic_write_json(ls_path, ls)
         except Exception:
             pass
 

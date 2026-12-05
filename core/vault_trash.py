@@ -238,8 +238,18 @@ def list_trash_items(trash_root):
     return items
 
 
+_TRASH_ID_RE = re.compile(r'^\d{1,12}_[0-9a-f]{6}$')
+
+
+def _trash_item_dir(trash_root, item_id):
+    """Путь элемента Корзины только по валидному id (никаких '..\\' и абсолютных путей)."""
+    if not isinstance(item_id, str) or not _TRASH_ID_RE.match(item_id):
+        raise ValueError(f'Некорректный идентификатор элемента Корзины: {item_id!r}')
+    return os.path.join(trash_root, item_id)
+
+
 def restore_trash_item(trash_root, item_id, vaults_root=None):
-    idir = os.path.join(trash_root, item_id)
+    idir = _trash_item_dir(trash_root, item_id)
     mp = os.path.join(idir, 'meta.json')
     data_dir = os.path.join(idir, 'data')
     if not os.path.exists(mp) or not os.path.isdir(data_dir):
@@ -268,7 +278,10 @@ def restore_trash_item(trash_root, item_id, vaults_root=None):
 
 
 def delete_trash_item_permanently(trash_root, item_id):
-    idir = os.path.join(trash_root, item_id)
+    try:
+        idir = _trash_item_dir(trash_root, item_id)
+    except ValueError:
+        return False
     if os.path.isdir(idir) and not is_symlink_or_junction(idir):
         shutil.rmtree(idir, ignore_errors=True)
         return True

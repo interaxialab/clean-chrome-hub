@@ -62,6 +62,8 @@ def _init_apis():
     k32.OpenProcess.restype = wintypes.HANDLE
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     k32.CloseHandle.restype = wintypes.BOOL
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
     k32.ReadProcessMemory.argtypes = [
         wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
     ]
@@ -202,14 +204,13 @@ class SingleInstanceGuard:
         self.already_running = False
 
     def acquire(self):
-        if sys.platform != 'win32':
+        if sys.platform != 'win32' or _K32 is None:
             return True
-        k32 = ctypes.windll.kernel32
-        k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
-        k32.CreateMutexW.restype = wintypes.HANDLE
-        k32.SetLastError(0)
-        h = k32.CreateMutexW(None, False, self.mutex_name)
-        err = k32.GetLastError()
+        # Приватный WinDLL(use_last_error=True): глобальный ctypes.windll не мутируется,
+        # а код ошибки читается надёжно через ctypes.get_last_error()
+        ctypes.set_last_error(0)
+        h = _K32.CreateMutexW(None, False, self.mutex_name)
+        err = ctypes.get_last_error()
         if not h:
             return True
         self._handle = h
@@ -219,9 +220,9 @@ class SingleInstanceGuard:
         return True
 
     def release(self):
-        if sys.platform == 'win32' and self._handle:
+        if sys.platform == 'win32' and self._handle and _K32 is not None:
             try:
-                ctypes.windll.kernel32.CloseHandle(self._handle)
+                _K32.CloseHandle(self._handle)
             except Exception:
                 pass
             self._handle = None

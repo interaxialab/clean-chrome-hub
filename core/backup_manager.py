@@ -8,7 +8,9 @@ import time
 import uuid
 import zipfile
 
-from core.vault_trash import load_vault_index, save_vault_index
+from core.chrome_engine import sanitize_app_config
+from core.constants import APP_VERSION
+from core.vault_trash import is_symlink_or_junction, load_vault_index, save_vault_index
 
 BACKUP_META_FILENAME = 'hub_backup_meta.json'
 
@@ -19,6 +21,9 @@ SKIP_DIR_NAMES = frozenset({
     'safebrowsing', 'cachestorage',
 })
 SKIP_FILE_SUFFIXES = ('.tmp', '.lock', 'lockfile')
+# Защита от Zip-Bomb при восстановлении: суммарный объём распаковки и степень сжатия
+RESTORE_MAX_UNCOMPRESSED_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB
+RESTORE_MAX_RATIO = 200
 
 PORTABLE_CONFIG_KEYS = (
     'home_tz', 'home_geoid', 'sync_win_geoid', 'kill_switch', 'vpn_guard',
@@ -27,7 +32,7 @@ PORTABLE_CONFIG_KEYS = (
 )
 
 
-def export_settings_json(cfg, dest_path, app_version='1.3.0'):
+def export_settings_json(cfg, dest_path, app_version=APP_VERSION):
     payload = {
         'format': 'clean_chrome_hub_config_v1',
         'exported_at': time.strftime('%Y-%m-%d %H:%M:%S'),
@@ -63,10 +68,11 @@ def import_settings_json(src_path, current_cfg, merge=True):
                 pm[pkey] = dict(pval)
         result['profile_meta'] = pm
 
-    return result
+    # Импортированный файл — внешние данные: приводим типы ("false" -> False, мусорный GeoID -> None)
+    return sanitize_app_config(result, current_cfg)
 
 
-def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_dir='', app_version='1.3.0'):
+def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_dir='', app_version=APP_VERSION):
     """Архивирует обычный профиль Chrome или Сейф в компактный .zip без тяжёлых кэшей."""
     is_vault = bool(profile_row.get('is_vault'))
     if is_vault:
@@ -98,13 +104,17 @@ def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_
         with zipfile.ZipFile(tmp_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             zf.writestr(BACKUP_META_FILENAME, json.dumps(meta_payload, ensure_ascii=False, indent=2))
             for root_d, dirnames, filenames in os.walk(src_dir):
-                dirnames[:] = [d for d in dirnames if d.lower() not in SKIP_DIR_NAMES]
+                # Не уходим по NTFS junction / симлинкам за пределы профиля
+                dirnames[:] = [
+                    d for d in dirnames
+                    if d.lower() not in SKIP_DIR_NAMES and not is_symlink_or_junction(os.path.join(root_d, d))
+                ]
                 for fn in filenames:
                     fn_l = fn.lower()
-                    if any(fn_l.endswith(suf) for suf in SKIP_FILE_SUFFIXES):
+                    full_p = os.path.join(root_d, fn)
+                    if any(fn_l.endswith(suf) for suf in SKIP_FILE_SUFFIXES) or is_symlink_or_junction(full_p):
                         files_skipped += 1
                         continue
-                    full_p = os.path.join(root_d, fn)
                     rel_p = os.path.relpath(full_p, src_dir)
                     arc_rel = rel_p if is_vault else os.path.join('Default', rel_p)
                     arc_name = os.path.join('profile_data', arc_rel).replace('\\', '/')
@@ -152,6 +162,14 @@ def restore_profile_from_zip(zip_path, vaults_root):
                     meta = {}
 
             has_prefix = any(n.startswith('profile_data/') or n.startswith('profile_data\\') for n in names)
+            total_declared = 0
+            for info in zf.infolist():
+                total_declared += max(0, info.file_size)
+                if info.file_size > 1024 * 1024 and info.compress_size > 0 \
+                        and info.file_size / info.compress_size > RESTORE_MAX_RATIO:
+                    raise RuntimeError(f'Подозрительно высокая степень сжатия (Zip-Bomb): {info.filename}')
+            if total_declared > RESTORE_MAX_UNCOMPRESSED_BYTES:
+                raise RuntimeError('Архив слишком велик для восстановления (Zip-Bomb защита, лимит 8 ГиБ).')
             for info in zf.infolist():
                 if info.is_dir():
                     continue

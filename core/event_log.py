@@ -4,6 +4,7 @@
 import json
 import os
 import re
+import threading
 import time
 
 MAX_LOG_ENTRIES = 250
@@ -29,6 +30,9 @@ class EventLog:
     def __init__(self, log_path, max_entries=MAX_LOG_ENTRIES):
         self.log_path = log_path
         self.max_entries = int(max_entries)
+        # record() вызывается из GUI и фоновых потоков (AI Guard, VPN Guard): без блокировки
+        # параллельные read-modify-write теряли записи или падали на общем .tmp файле.
+        self._lock = threading.RLock()
 
     def record(self, category, message, level='info'):
         entry = {
@@ -37,17 +41,18 @@ class EventLog:
             'cat': category,
             'msg': anonymize_text(message),
         }
-        try:
-            os.makedirs(os.path.dirname(os.path.abspath(self.log_path)), exist_ok=True)
-            entries = self.read_recent(self.max_entries - 1)
-            entries.append(entry)
-            tmp = self.log_path + '.tmp'
-            with open(tmp, 'w', encoding='utf-8') as f:
-                for it in entries[-self.max_entries:]:
-                    f.write(json.dumps(it, ensure_ascii=False) + '\n')
-            os.replace(tmp, self.log_path)
-        except Exception:
-            pass
+        with self._lock:
+            try:
+                os.makedirs(os.path.dirname(os.path.abspath(self.log_path)), exist_ok=True)
+                entries = self.read_recent(self.max_entries - 1)
+                entries.append(entry)
+                tmp = self.log_path + '.tmp'
+                with open(tmp, 'w', encoding='utf-8') as f:
+                    for it in entries[-self.max_entries:]:
+                        f.write(json.dumps(it, ensure_ascii=False) + '\n')
+                os.replace(tmp, self.log_path)
+            except Exception:
+                pass
         return entry
 
     def read_recent(self, limit=100):
@@ -71,11 +76,12 @@ class EventLog:
         return rows[-limit:]
 
     def clear(self):
-        try:
-            if self.log_path and os.path.exists(self.log_path):
-                os.remove(self.log_path)
-        except OSError:
-            pass
+        with self._lock:
+            try:
+                if self.log_path and os.path.exists(self.log_path):
+                    os.remove(self.log_path)
+            except OSError:
+                pass
 
     def format_text(self, limit=80):
         rows = self.read_recent(limit)

@@ -50,6 +50,29 @@ if sys.platform == 'win32':
         ]
 
 
+def _init_k32():
+    if sys.platform != 'win32':
+        return None
+    # Приватный WinDLL: argtypes/restype не влияют на глобальный ctypes.windll.kernel32
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.Process32FirstW.restype = wintypes.BOOL
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.Process32NextW.restype = wintypes.BOOL
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.TerminateProcess.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
+_K32 = _init_k32()
+
+
 def sanitize_exe_name(name):
     s = (name or '').strip()
     if not s:
@@ -79,10 +102,9 @@ def normalize_guard_apps(apps_dict):
 
 def snapshot_processes():
     """Сверхбыстрый снимок всех процессов Windows через CreateToolhelp32Snapshot (< 0.2 мс)."""
-    if sys.platform != 'win32':
+    if sys.platform != 'win32' or _K32 is None:
         return []
-    kernel32 = ctypes.windll.kernel32
-    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32 = _K32
     snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if not snap or snap == INVALID_HANDLE_VALUE:
         return []
@@ -101,9 +123,9 @@ def snapshot_processes():
 
 
 def terminate_pid(pid):
-    if sys.platform != 'win32' or not pid:
+    if sys.platform != 'win32' or not pid or _K32 is None:
         return False
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _K32
     h = kernel32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
     if not h:
         return False
@@ -172,34 +194,41 @@ class AIAppGuard:
 
     def _loop(self):
         while not self._stop.wait(self.poll_interval):
-            with self._lock:
-                if not self._enabled:
-                    continue
-                watched = {k.lower(): k for k, v in self._apps.items() if v and not is_protected_process(k)}
-                exempt = set(self._exempt_pids)
-            if not watched:
-                continue
             try:
-                if self.is_vpn_safe_fn():
-                    continue
+                self._tick()
             except Exception:
+                # Раньше одно исключение Win32 молча убивало поток — защита отключалась (fail-open)
                 continue
 
-            procs = snapshot_processes()
-            alive_pids = {pid for pid, _ in procs}
-            with self._lock:
-                self._exempt_pids.intersection_update(alive_pids)
+    def _tick(self):
+        with self._lock:
+            if not self._enabled:
+                return
+            watched = {k.lower(): k for k, v in self._apps.items() if v and not is_protected_process(k)}
+            exempt = set(self._exempt_pids)
+        if not watched:
+            return
+        try:
+            if self.is_vpn_safe_fn():
+                return
+        except Exception:
+            return
 
-            for pid, exe in procs:
-                exe_l = exe.lower()
-                if exe_l in watched and pid not in exempt:
-                    if terminate_pid(pid):
-                        now = time.time()
-                        last_t = self._last_alert_ts.get(exe_l, 0.0)
-                        if now - last_t >= 2.0:
-                            self._last_alert_ts[exe_l] = now
-                            if self.on_blocked_fn:
-                                try:
-                                    self.on_blocked_fn(watched[exe_l], pid)
-                                except Exception:
-                                    pass
+        procs = snapshot_processes()
+        alive_pids = {pid for pid, _ in procs}
+        with self._lock:
+            self._exempt_pids.intersection_update(alive_pids)
+
+        for pid, exe in procs:
+            exe_l = exe.lower()
+            if exe_l in watched and pid not in exempt:
+                if terminate_pid(pid):
+                    now = time.time()
+                    last_t = self._last_alert_ts.get(exe_l, 0.0)
+                    if now - last_t >= 2.0:
+                        self._last_alert_ts[exe_l] = now
+                        if self.on_blocked_fn:
+                            try:
+                                self.on_blocked_fn(watched[exe_l], pid)
+                            except Exception:
+                                pass
