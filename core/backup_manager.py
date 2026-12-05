@@ -127,7 +127,7 @@ RESTORE_MAX_RATIO = 200
 PORTABLE_CONFIG_KEYS = (
     'home_tz', 'home_geoid', 'sync_win_geoid', 'kill_switch', 'vpn_guard',
     'ai_guard_enabled', 'ai_guard_apps', 'region_mode', 'glic_enabled',
-    'chrome_doh', 'block_speech_api', 'mask_ip_ui',
+    'chrome_doh', 'block_speech_api', 'seasonal_theme', 'mask_ip_ui',
 )
 
 

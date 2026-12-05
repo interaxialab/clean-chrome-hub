@@ -367,6 +367,7 @@ class OledDotPill(tk.Canvas):
         self._font_spec = font or ('Segoe UI', 8, 'bold')
         self._font_obj = tkfont.Font(root=parent, font=self._font_spec)
         self._text = text
+        self._meta = ''
         self._dot = dot_color
         self._fg = '#cbd5e1'
         self._fill = '#0e1118'
@@ -388,11 +389,15 @@ class OledDotPill(tk.Canvas):
 
     def _measure_width(self):
         tw = self._font_obj.measure(self._text) if self._text else 0
+        if self._meta:
+            tw += self._font_obj.measure(self._meta) + 6
         return tw + self._padx * 2 + 18
 
-    def set_state(self, text=None, dot_color=None, fg=None, fill=None, border=None):
+    def set_state(self, text=None, dot_color=None, fg=None, fill=None, border=None, meta=None):
         if text is not None:
             self._text = text
+        if meta is not None:
+            self._meta = meta
         if dot_color is not None:
             self._dot = dot_color
         if fg is not None:
@@ -424,6 +429,9 @@ class OledDotPill(tk.Canvas):
         r = 3.2
         self.create_oval(dx, cy - r, dx + r * 2, cy + r, fill=self._dot, outline='')
         self.create_text(dx + 12, cy, text=self._text, fill=self._fg, font=self._font_spec, anchor='w')
+        if self._meta:
+            mx = dx + 12 + self._font_obj.measure(self._text) + 6
+            self.create_text(mx, cy, text=self._meta, fill='#64748b', font=self._font_spec, anchor='w')
 
 
 class ProfileListView(tk.Frame):
@@ -457,6 +465,7 @@ class ProfileListView(tk.Frame):
         self._f_secondary = tkfont.Font(root=self, family=fonts['ui'], size=9)
         self._f_badge = tkfont.Font(root=self, family=fonts['mono'], size=8, weight='bold')
         self._f_hint = tkfont.Font(root=self, family=fonts['ui'], size=8, weight='bold')
+        self._f_mono_letter = tkfont.Font(root=self, family=fonts['ui'], size=9, weight='bold')
 
         self.sb = ttk.Scrollbar(self, orient='vertical', style='OLED.Vertical.TScrollbar')
         self.sb.pack(side='right', fill='y', padx=(0, 2), pady=4)
@@ -653,23 +662,23 @@ class ProfileListView(tk.Frame):
             if is_sel:
                 draw_rounded_rect(c, pad_x + 2, y1 + 9, pad_x + 5, y2 - 9, radius=2, fill=self.tokens['accent'], outline='')
 
-            # Точка цвета метки
-            dot_cx = pad_x + 20
-            dot_cy = (y1 + y2) / 2
-            if ckey != 'none':
-                c.create_oval(dot_cx - 4.5, dot_cy - 4.5, dot_cx + 4.5, dot_cy + 4.5, fill=tag['dot'], outline='')
-            else:
-                c.create_oval(dot_cx - 4, dot_cy - 4, dot_cx + 4, dot_cy + 4, fill='', outline='#2d3748', width=1.4)
-
-            text_x = pad_x + 36
-            right_reserve = 92 if (is_sel or is_hov) else 22
-
             # Верхняя строка: Email (или имя, если без email) + бейдж СЕЙФ / Profile N
             email = row.get('email') or ''
             name = row.get('name') or ''
             has_real_email = bool(email and not email.startswith('('))
             primary_txt = email if has_real_email else (name or row['dir'])
             sub_txt = name if (has_real_email and name and name != email) else ('' if has_real_email else email)
+
+            # Монограмма в цвете метки (первая буква профиля) вместо простой точки
+            dot_cx = pad_x + 25
+            dot_cy = (y1 + y2) / 2
+            ring_c = tag['dot'] if ckey != 'none' else '#2d3748'
+            letter_c = tag['dot'] if ckey != 'none' else self.tokens['fg_sec']
+            c.create_oval(dot_cx - 13, dot_cy - 13, dot_cx + 13, dot_cy + 13, fill=self.tokens['bg'], outline=ring_c, width=1.5)
+            c.create_text(dot_cx, dot_cy, text=profile_monogram(primary_txt), fill=letter_c, font=self._f_mono_letter)
+
+            text_x = pad_x + 48
+            right_reserve = 92 if (is_sel or is_hov) else 22
 
             badge_txt = 'СЕЙФ' if is_vault else row['dir']
             badge_w = self._f_badge.measure(badge_txt) + 14
@@ -736,3 +745,280 @@ class ProfileListView(tk.Frame):
                     fill=self.tokens['accent'] if is_sel else self.tokens['muted'],
                     font=self._f_hint, anchor='e',
                 )
+
+
+# ===== Графика статуса: «Кольцо защиты» + «Пульс сети» =====
+
+RING_LEVEL_COLORS = {
+    'good': '#34d399',
+    'warn': '#fbbf24',
+    'bad': '#f87171',
+    'off': '#1e2633',
+    'pending': '#1a2130',
+}
+
+
+def profile_monogram(text):
+    """Первая буква/цифра имени профиля для монограммы (СЕЙФ · Тесты → «Т», user@x → «U»)."""
+    for part in (text or '').replace('·', ' ').split():
+        if part.upper() == 'СЕЙФ':
+            continue
+        for ch in part:
+            if ch.isalnum():
+                return ch.upper()
+    return '•'
+
+
+def shield_ring_summary(levels):
+    """levels: уровни 5 слоёв ('good'|'warn'|'bad'|'off'). → (активно, всего, цвет подписи)."""
+    levels = list(levels or [])
+    total = len(levels)
+    good = sum(1 for lv in levels if lv == 'good')
+    if any(lv == 'bad' for lv in levels):
+        color = RING_LEVEL_COLORS['bad']
+    elif total and good == total:
+        color = RING_LEVEL_COLORS['good']
+    else:
+        color = RING_LEVEL_COLORS['warn']
+    return good, total, color
+
+
+def mix_hex(c1, c2, t):
+    """Линейная смесь двух #rrggbb (t=0 → c1, t=1 → c2) для мягкого «дыхания» без альфы в Tk."""
+    t = max(0.0, min(1.0, float(t)))
+    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+    return '#' + ''.join(f'{round(x + (y - x) * t):02x}' for x, y in zip(a, b))
+
+
+def ru_plural(n, forms):
+    """Русское склонение по числу: forms = ('сбой', 'сбоя', 'сбоев') → 1 сбой, 3 сбоя, 11 сбоев."""
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return forms[0]
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return forms[1]
+    return forms[2]
+
+
+class LatencyHistory:
+    """Кольцевая история RTT фоновых проверок IP (запрос → первый байт по TLS, мс; None — проверка не прошла)."""
+
+    def __init__(self, maxlen=20):
+        self.maxlen = max(2, int(maxlen))
+        self.values = []
+        self.ip_changes = 0
+        self._last_ip = ''
+
+    def add(self, ms, ip=''):
+        self.values.append(None if ms is None else max(0, int(ms)))
+        if len(self.values) > self.maxlen:
+            del self.values[:len(self.values) - self.maxlen]
+        self.note_ip(ip)
+
+    def note_ip(self, ip):
+        """Учитывает смену IP без точки на графике (IP получен, но curl не отдал тайминг)."""
+        if ip:
+            if self._last_ip and ip != self._last_ip:
+                self.ip_changes += 1
+            self._last_ip = ip
+
+    @property
+    def last(self):
+        for v in reversed(self.values):
+            if v is not None:
+                return v
+        return None
+
+    @property
+    def failures(self):
+        return sum(1 for v in self.values if v is None)
+
+    def caption(self):
+        if not self.values:
+            return 'Пульс сети · ожидание'
+        last = self.last
+        last_txt = f'{last} мс' if last is not None else 'нет ответа'
+        n = len(self.values)
+        parts = [f'RTT {last_txt}', f"{n} {ru_plural(n, ('проверка', 'проверки', 'проверок'))}"]
+        if self.failures:
+            parts.append(f"{self.failures} {ru_plural(self.failures, ('сбой', 'сбоя', 'сбоев'))}")
+        parts.append(f"{self.ip_changes} {ru_plural(self.ip_changes, ('смена', 'смены', 'смен'))} IP")
+        return ' · '.join(parts)
+
+
+def sparkline_points(values, width, height, pad=4):
+    """Точки спарклайна: [(x, y)] для успешных замеров, None — разрыв (сбой проверки).
+
+    Возвращает (points, fails): points — список (x, y) или None; fails — x-координаты сбоев."""
+    n = len(values)
+    if n == 0:
+        return [], []
+    nums = [v for v in values if v is not None]
+    lo = min(nums) if nums else 0
+    hi = max(nums) if nums else 1
+    span = max(1, hi - lo)
+    step = (width - 2 * pad) / max(1, n - 1)
+    pts, fails = [], []
+    for i, v in enumerate(values):
+        x = pad + i * step if n > 1 else width / 2
+        if v is None:
+            pts.append(None)
+            fails.append(x)
+            continue
+        y = height - pad - (v - lo) / span * (height - 2 * pad)
+        pts.append((x, y))
+    return pts, fails
+
+
+class _BreathMixin:
+    """Медленное «дыхание» (~10 FPS) только пока виджет виден; в трее/свёрнутом окне — пауза."""
+
+    BREATH_MS = 100
+    BREATH_PERIOD = 3.2
+
+    def _breath_init(self):
+        self._breath_t = 0.0
+        self._breath_after = None
+        self._breath_on = True
+        self.bind('<Destroy>', self._breath_destroy, add='+')
+        self._breath_after = self.after(self.BREATH_MS, self._breath_tick)
+
+    def _breath_destroy(self, e):
+        if e.widget is self and self._breath_after is not None:
+            try:
+                self.after_cancel(self._breath_after)
+            except Exception:
+                pass
+            self._breath_after = None
+
+    def _breath_tick(self):
+        self._breath_after = None
+        try:
+            visible = bool(self.winfo_viewable())
+        except tk.TclError:
+            return
+        if visible and self._breath_on:
+            import math as _m
+            self._breath_t += self.BREATH_MS / 1000.0
+            phase = 0.5 - 0.5 * _m.cos(2 * _m.pi * self._breath_t / self.BREATH_PERIOD)
+            self._breath_apply(phase)
+            delay = self.BREATH_MS
+        else:
+            delay = 700
+        try:
+            self._breath_after = self.after(delay, self._breath_tick)
+        except tk.TclError:
+            pass
+
+    def _breath_apply(self, phase):
+        pass
+
+
+class ShieldRing(_BreathMixin, tk.Canvas):
+    """Кольцо защиты: 5 сегментов = слои (VPN Guard, Kill-Switch, AI Guard, Регион ОС, WebRTC),
+    в центре страна выхода и счёт активных слоёв; внутренний контур мягко «дышит»."""
+
+    def __init__(self, parent, fonts, size=64, bg_parent=None, command=None):
+        pbg = bg_parent if bg_parent is not None else parent.cget('bg')
+        super().__init__(parent, width=size, height=size, bg=pbg, highlightthickness=0, bd=0,
+                         cursor='hand2' if command else 'arrow')
+        self._size = size
+        self._fonts = fonts
+        self._levels = ['pending'] * 5
+        self._center = '…'
+        self._center_fg = '#94a3b8'
+        self._breath_color = '#1a2130'
+        self._pbg = pbg
+        if command:
+            self.bind('<Button-1>', lambda _e: command())
+        self._redraw()
+        self._breath_init()
+
+    def set_layers(self, levels):
+        lv = list(levels)[:5] + ['pending'] * max(0, 5 - len(levels))
+        if lv != self._levels:
+            self._levels = lv
+            self._redraw()
+
+    def set_center(self, text, color):
+        if (text, color) != (self._center, self._center_fg):
+            self._center = text or '…'
+            self._center_fg = color
+            self._redraw()
+
+    @property
+    def summary(self):
+        known = [lv for lv in self._levels if lv != 'pending']
+        return shield_ring_summary(known)
+
+    def _redraw(self):
+        self.delete('all')
+        s = self._size
+        m = 5
+        n = len(self._levels)
+        gap = 9
+        for i, lv in enumerate(self._levels):
+            start = 90 - i * (360 / n) - gap / 2
+            self.create_arc(m, m, s - m, s - m, start=start, extent=-(360 / n - gap), style='arc',
+                            outline=RING_LEVEL_COLORS.get(lv, RING_LEVEL_COLORS['off']), width=4.5)
+        good, total, sub_c = self.summary
+        self._breath_color = sub_c if total else '#38bdf8'
+        r = s / 2 - 13
+        self._breath_id = self.create_oval(s / 2 - r, s / 2 - r, s / 2 + r, s / 2 + r, outline=self._pbg, width=1)
+        self.create_text(s / 2, s / 2 - 5, text=self._center, fill=self._center_fg,
+                         font=(self._fonts['mono'], 11, 'bold'))
+        self.create_text(s / 2, s / 2 + 10, text=f'{good}/{total}' if total else '·',
+                         fill=sub_c, font=(self._fonts['ui'], 7, 'bold'))
+
+    def _breath_apply(self, phase):
+        self.itemconfigure(self._breath_id, outline=mix_hex(self._pbg, self._breath_color, 0.15 + 0.6 * phase))
+
+
+class LatencySparkline(_BreathMixin, tk.Canvas):
+    """Пульс сети: спарклайн задержки последних проверок IP + подпись; последняя точка «дышит»."""
+
+    def __init__(self, parent, fonts, width=160, height=48, bg_parent=None):
+        pbg = bg_parent if bg_parent is not None else parent.cget('bg')
+        super().__init__(parent, width=width, height=height, bg=pbg, highlightthickness=0, bd=0)
+        self._sw = width
+        self._sh = height
+        self._fonts = fonts
+        self._pbg = pbg
+        self._values = []
+        self._caption = 'Пульс сети · ожидание'
+        self._dot_id = None
+        self._redraw()
+        self._breath_init()
+
+    def set_history(self, history):
+        self._values = list(history.values)
+        self._caption = history.caption()
+        self._redraw()
+
+    def _redraw(self):
+        self.delete('all')
+        gh = self._sh - 14
+        self.create_line(2, gh, self._sw - 2, gh, fill='#141925')
+        pts, fails = sparkline_points(self._values, self._sw, gh, pad=5)
+        seg = []
+        for p in pts + [None]:
+            if p is None:
+                if len(seg) >= 2:
+                    self.create_line(*[c for xy in seg for c in xy], fill='#38bdf8', width=1.5)
+                seg = []
+            else:
+                seg.append(p)
+        for fx in fails:
+            self.create_line(fx, gh - 4, fx, gh, fill='#f87171', width=2)
+        self._dot_id = None
+        last = next((p for p in reversed(pts) if p is not None), None)
+        if last:
+            x, y = last
+            self._dot_id = self.create_oval(x - 3, y - 3, x + 3, y + 3, fill='#38bdf8', outline='')
+        self.create_text(self._sw - 2, self._sh - 1, text=self._caption, anchor='se',
+                         fill='#64748b', font=(self._fonts['ui'], 7))
+
+    def _breath_apply(self, phase):
+        if self._dot_id is not None:
+            self.itemconfigure(self._dot_id, fill=mix_hex('#0a3a52', '#7dd3fc', phase))
