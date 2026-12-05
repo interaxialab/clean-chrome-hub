@@ -594,10 +594,13 @@ def _acquire_doh_session(if_index, server_ip, timeout=4):
 
 
 def _release_doh_session(sess):
-    """Освобождает блокировку DoHSession и будит ожидающий поток пула."""
+    """Освобождает блокировку DoHSession и будит все ожидающие потоки пула.
+
+    Условие общее для всех серверов, поэтому notify() мог разбудить поток, ждущий
+    другой сервер, а нужный простаивал бы до таймаута; ждущих единицы — будим всех."""
     sess._lock.release()
     with _DOH_POOL_COND:
-        _DOH_POOL_COND.notify()
+        _DOH_POOL_COND.notify_all()
 
 
 def close_doh_sessions(if_index=None):

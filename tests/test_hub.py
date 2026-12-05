@@ -1745,6 +1745,48 @@ class TestP2Hardening(unittest.TestCase):
         self.assertEqual(m_co.call_count, 3)
 
     # --- E1: пул DoH ждёт освобождения ЛЮБОЙ сессии через Condition
+    def test_e1_release_wakes_waiter_of_the_right_server(self):
+        import threading
+        import time
+        from core import win_net
+
+        key_a = (7, '1.1.1.1')
+        key_b = (7, '1.0.0.1')
+        win_net.close_doh_sessions()
+        try:
+            held_a = [win_net._acquire_doh_session(*key_a, timeout=0.2) for _ in range(2)]
+            held_b = [win_net._acquire_doh_session(*key_b, timeout=0.2) for _ in range(2)]
+            got = {}
+
+            def wait_for(key, name):
+                t0 = time.monotonic()
+                try:
+                    sess = win_net._acquire_doh_session(*key, timeout=2.0)
+                    got[name] = time.monotonic() - t0
+                    win_net._release_doh_session(sess)
+                except ConnectionError:
+                    got[name] = None
+
+            # Первым ждёт сервер B, чтобы notify() достался именно ему
+            tb = threading.Thread(target=wait_for, args=(key_b, 'b'), daemon=True)
+            tb.start()
+            time.sleep(0.1)
+            ta = threading.Thread(target=wait_for, args=(key_a, 'a'), daemon=True)
+            ta.start()
+            time.sleep(0.1)
+
+            win_net._release_doh_session(held_a[1])
+            ta.join(timeout=3)
+            self.assertIsNotNone(got.get('a'))
+            self.assertLess(got['a'], 0.8)
+
+            for sess in held_b:
+                win_net._release_doh_session(sess)
+            tb.join(timeout=3)
+            win_net._release_doh_session(held_a[0])
+        finally:
+            win_net.close_doh_sessions()
+
     def test_e1_doh_pool_waits_for_any_free_session(self):
         import threading
         import time
