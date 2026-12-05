@@ -1,0 +1,103 @@
+name: Release
+
+# Публикует GitHub Release по тегу vX.Y.Z: тесты, сборка ZIP + EXE, SHA-256 в описании,
+# подпись происхождения сборки (build provenance). Автообновлятор Хаба берёт SHA-256
+# из поля digest ассета, которое GitHub заполняет сам.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish ${{ github.ref_name }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+
+      - name: Tag must match VERSION and APP_VERSION
+        run: |
+          $tagVer = "$env:GITHUB_REF_NAME".TrimStart('v').Trim()
+          $fileVer = (Get-Content VERSION -Raw).Trim()
+          $constVer = (python -c "from core.constants import APP_VERSION; print(APP_VERSION)").Trim()
+          if ($tagVer -ne $fileVer -or $tagVer -ne $constVer) {
+            Write-Error "Version mismatch: tag=$tagVer VERSION=$fileVer APP_VERSION=$constVer"
+            exit 1
+          }
+          "VER=$tagVer" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Unit tests (0 errors, 0 ResourceWarning)
+        run: |
+          python -W default tests\test_hub.py *> test.log
+          $code = $LASTEXITCODE
+          Get-Content test.log
+          if ($code -ne 0) { exit $code }
+          if (Select-String -Path test.log -Pattern 'ResourceWarning' -SimpleMatch -Quiet) {
+            Write-Error 'ResourceWarning found in test output'
+            exit 1
+          }
+
+      - name: Build release (ZIP + EXE)
+        run: python build_release.py
+
+      - name: Release notes with SHA-256
+        run: |
+          $zip = "dist\CleanChrome_v$($env:VER)_Setup.zip"
+          $exe = "dist\CleanChrome_v$($env:VER)_Setup.exe"
+          foreach ($f in @($zip, $exe)) { if (-not (Test-Path $f)) { Write-Error "Missing $f"; exit 1 } }
+          $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToUpper()
+          $exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToUpper()
+          $bt = [char]96
+          $notes = @(
+            "## Чистый хром v.$($env:VER)",
+            '',
+            'Описание изменений будет добавлено к релизу отдельно.',
+            '',
+            '## Контрольные суммы (SHA-256)',
+            "- ${bt}CleanChrome_v$($env:VER)_Setup.exe${bt}: ${bt}$exeHash${bt}",
+            "- ${bt}CleanChrome_v$($env:VER)_Setup.zip${bt}: ${bt}$zipHash${bt}"
+          ) -join "`n"
+          Set-Content -Path dist\RELEASE_NOTES.md -Value $notes -Encoding utf8
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: 'dist/CleanChrome_v*_Setup.*'
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $zip = "dist\CleanChrome_v$($env:VER)_Setup.zip"
+          $exe = "dist\CleanChrome_v$($env:VER)_Setup.exe"
+          gh release view "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            # Релиз уже создан вручную — заменяем файлы на собранные и подписанные в CI
+            gh release upload "$env:GITHUB_REF_NAME" $zip $exe --clobber --repo "$env:GITHUB_REPOSITORY"
+          } else {
+            gh release create "$env:GITHUB_REF_NAME" $zip $exe --repo "$env:GITHUB_REPOSITORY" `
+              --title "Чистый хром v.$($env:VER)" --notes-file dist\RELEASE_NOTES.md --latest
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

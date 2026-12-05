@@ -279,6 +279,7 @@ PROFILE_SOFT_DIRS = (
     'GPUCache',
     'Cache',
     'Code Cache',
+    'Shared Dictionary',
 )
 
 PROFILE_TRACE_FILES = (

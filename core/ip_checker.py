@@ -134,6 +134,26 @@ def mask_ip_address(ip_str):
     return s
 
 
+IPV6_TRACE_URL = 'https://[2606:4700:4700::1111]/cdn-cgi/trace'
+
+
+def analyze_ipv6_exposure(v6_trace, ipv4_country):
+    """L2: утечка IPv6 мимо IPv4-туннеля (Dual-Stack / Happy Eyeballs).
+
+    v6_trace — разобранный ответ /cdn-cgi/trace, полученный по IPv6-адресу Cloudflare.
+    Утечка: внешний IPv6 есть, и его страна в блок-листе AI или не совпадает со страной IPv4."""
+    tr = v6_trace if isinstance(v6_trace, dict) else {}
+    ip6 = (tr.get('ip') or '').strip()
+    if ':' not in ip6 or not _valid_ip_str(ip6):
+        return {'exposed': False, 'ip': '', 'country': '', 'leak': False}
+    cc6 = (tr.get('loc') or '').strip().upper()
+    cc4 = (ipv4_country or '').strip().upper()
+    if len(cc6) != 2 or not cc6.isalpha() or cc6 == 'XX':
+        cc6 = ''
+    leak = bool(cc6) and (cc6 in BLOCKED_AI_COUNTRIES or (len(cc4) == 2 and cc4 != '?' and cc6 != cc4))
+    return {'exposed': True, 'ip': ip6, 'country': cc6 or '?', 'leak': leak}
+
+
 def build_curl_proxy_args(proxy=''):
     """Формирует аргументы прокси для curl.exe (--socks5-hostname для socks5://, -x для остальных)."""
     px = (proxy or '').strip().rstrip('/')
@@ -570,6 +590,8 @@ def check_ip_and_ai_services():
             'GET', None, None, True, 5
         )
         f_cf_fast = ex.submit(_curl_request, 'https://1.1.1.1/cdn-cgi/trace', 'GET', None, None, True, 4)
+        # L2: тот же trace по IPv6-адресу Cloudflare — есть ли у ОС внешний IPv6 мимо туннеля
+        f_cf_v6 = ex.submit(_curl_request, IPV6_TRACE_URL, 'GET', None, None, False, 3)
 
         # Раздельная проверка реальной геолокации в Google (устойчиво к сплит-роутингу / WARP)
         f_g_terms = ex.submit(_curl_request, 'https://policies.google.com/terms?hl=en', 'GET', None, None, True, 5)
@@ -629,6 +651,7 @@ def check_ip_and_ai_services():
             except Exception:
                 pass
         cf_tr = _parse_cf_trace(r_cf_fast['body'])
+        r_cf_v6 = f_cf_v6.result()
 
         ip = info.get('ip') or iq.get('ip') or cf_tr.get('ip') or '?'
         r_pcheck = {'body': ''}
@@ -962,7 +985,13 @@ def check_ip_and_ai_services():
     ]
 
     any_service_bad = any(s['level'] == 'bad' for s in services)
-    overall_ok = (g_level == 'good' and not any_service_bad and clean_level != 'bad' and country not in BLOCKED_AI_COUNTRIES)
+    ipv6 = analyze_ipv6_exposure(
+        _parse_cf_trace(r_cf_v6['body']) if r_cf_v6.get('status') == 200 else {}, country,
+    )
+    overall_ok = (
+        g_level == 'good' and not any_service_bad and clean_level != 'bad'
+        and country not in BLOCKED_AI_COUNTRIES and not ipv6['leak']
+    )
 
     return {
         'ok': overall_ok,
@@ -1001,6 +1030,10 @@ def check_ip_and_ai_services():
         'g_region_level': g_reg_level,
         'g_region_warning': g_reg_warning,
         'split_routing': split_routing,
+        'ipv6_exposed': ipv6['exposed'],
+        'ipv6_ip': ipv6['ip'],
+        'ipv6_country': ipv6['country'],
+        'ipv6_leak': ipv6['leak'],
         'geo_mismatch': geo_consensus['mismatch'],
         'geo_country_mismatch': geo_consensus['country_mismatch'],
         'geo_mismatch_summary': geo_consensus['mismatch_summary'],

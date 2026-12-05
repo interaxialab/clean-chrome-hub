@@ -2026,6 +2026,125 @@ class TestP2Hardening(unittest.TestCase):
         self.assertFalse(st['geo_country_mismatch'])
 
 
+class TestV15SecurityPack(unittest.TestCase):
+    """v1.5: L5 (шлюз без частных адресов), L7 (Privacy Sandbox, Shared Dictionary), L2 (утечка IPv6), V15-9 (release.yml)."""
+
+    def test_l5_gateway_blocks_private_linklocal_cgnat_and_loopback_ips(self):
+        from unittest import mock
+        from core import win_net
+
+        for ip in ('10.0.0.1', '172.16.5.5', '192.168.1.1', '127.0.0.1', '169.254.1.1',
+                   '100.64.0.1', '0.0.0.0', '224.0.0.1', '255.255.255.255', '::1', 'fe80::1',
+                   '::ffff:192.168.1.1', '', 'not-an-ip'):
+            self.assertFalse(win_net.is_public_unicast_ip(ip), ip)
+        for ip in ('1.1.1.1', '8.8.8.8', '2606:4700:4700::1111'):
+            self.assertTrue(win_net.is_public_unicast_ip(ip), ip)
+
+        gw = win_net.VPNGatewayServer.__new__(win_net.VPNGatewayServer)
+        gw.if_index = 7
+        gw._tunnel_alive = True
+        with mock.patch.object(win_net, 'is_adapter_up', return_value=True), \
+                mock.patch.object(win_net, 'resolve_via_doh', return_value=['192.168.1.1']), \
+                mock.patch.object(win_net.socket, 'socket') as sock_ctor:
+            with self.assertRaises(ConnectionError):
+                gw._connect_via_vpn('rebind.example', 80)
+            sock_ctor.assert_not_called()
+
+    def test_l7_privacy_sandbox_prefs_and_shared_dictionary_soft_clean(self):
+        import tempfile
+        import shutil
+        from core import chrome_engine as ce
+        from core.constants import PROFILE_SOFT_DIRS, PROFILE_TRACE_DIRS
+
+        p = ce.patch_prefs_dict({}, region=ce.build_region_config('JP'))
+        ps = p['privacy_sandbox']
+        self.assertFalse(ps['apis_enabled_v2'])
+        self.assertFalse(ps['m1']['topics_enabled'])
+        self.assertFalse(ps['m1']['fledge_enabled'])
+        self.assertFalse(ps['m1']['ad_measurement_enabled'])
+        self.assertIn('Shared Dictionary', PROFILE_SOFT_DIRS)
+        self.assertIn('Shared Dictionary', PROFILE_TRACE_DIRS)
+
+        tmp = tempfile.mkdtemp()
+        try:
+            sd = os.path.join(tmp, 'Shared Dictionary')
+            os.makedirs(sd)
+            with open(os.path.join(sd, 'db'), 'w') as f:
+                f.write('x')
+            with open(os.path.join(tmp, 'Bookmarks'), 'w') as f:
+                f.write('{}')
+            ce.clean_profile_dir(tmp, mode='soft')
+            self.assertFalse(os.path.exists(sd))
+            self.assertTrue(os.path.exists(os.path.join(tmp, 'Bookmarks')))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_l2_dual_stack_ipv6_leak_detection(self):
+        from unittest import mock
+        from core import ip_checker
+
+        a = ip_checker.analyze_ipv6_exposure({'ip': '2001:db8::5', 'loc': 'RU'}, 'NL')
+        self.assertTrue(a['exposed'])
+        self.assertTrue(a['leak'])
+        same = ip_checker.analyze_ipv6_exposure({'ip': '2001:db8::5', 'loc': 'NL'}, 'NL')
+        self.assertFalse(same['leak'])
+        other = ip_checker.analyze_ipv6_exposure({'ip': '2001:db8::5', 'loc': 'DE'}, 'NL')
+        self.assertTrue(other['leak'])
+        none = ip_checker.analyze_ipv6_exposure({}, 'NL')
+        self.assertFalse(none['exposed'])
+        self.assertFalse(none['leak'])
+        v4_only = ip_checker.analyze_ipv6_exposure({'ip': '198.51.100.9', 'loc': 'RU'}, 'NL')
+        self.assertFalse(v4_only['exposed'])
+
+        def _fake_curl(url, *_a, **_kw):
+            base = {'status': 200, 'headers': {}, 'locations': [], 'body': '', 'ttfb_ms': 40, 'error': ''}
+            if url == ip_checker.IPV6_TRACE_URL:
+                return dict(base, body='ip=2001:db8::5' + chr(10) + 'loc=RU' + chr(10))
+            if 'ipinfo.io' in url:
+                return dict(base, body='{"ip":"198.51.100.7","country":"NL","city":"Amsterdam","org":"AS64500 Example","timezone":"Europe/Amsterdam"}')
+            if 'proxycheck.io' in url:
+                return dict(base, body='{"status":"ok","198.51.100.7":{"proxy":"no","type":"Residential","risk":0}}')
+            if 'policies.google.com' in url:
+                return dict(base, body='Country version: Netherlands')
+            if '/cdn-cgi/trace' in url:
+                return dict(base, body='ip=198.51.100.7' + chr(10) + 'loc=NL' + chr(10))
+            return base
+
+        with mock.patch.object(ip_checker, '_curl_request', side_effect=_fake_curl):
+            st = ip_checker.check_ip_and_ai_services()
+        self.assertTrue(st['ipv6_exposed'])
+        self.assertTrue(st['ipv6_leak'])
+        self.assertEqual(st['ipv6_country'], 'RU')
+        self.assertFalse(st['ok'])
+
+    def test_v15_9_release_workflow_matches_updater(self):
+        from core import updater
+
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        wf_path = os.path.join(root, '.github', 'workflows', 'release.yml')
+        with open(wf_path, encoding='utf-8') as f:
+            wf = f.read()
+        self.assertIn("tags: ['v*']", wf)
+        self.assertIn('APP_VERSION', wf)
+        self.assertIn('VERSION', wf)
+        self.assertIn('build_release.py', wf)
+        self.assertIn('ResourceWarning', wf)
+        self.assertIn('CleanChrome_v$($env:VER)_Setup.zip', wf)
+        # Автообновлятор выбирает именно этот ассет и берёт SHA-256 из digest GitHub
+        assets = [
+            {'name': 'CleanChrome_v9.9.9_Setup.exe', 'browser_download_url': 'https://github.com/x/y/releases/download/v9.9.9/CleanChrome_v9.9.9_Setup.exe', 'digest': 'sha256:' + 'b' * 64},
+            {'name': 'CleanChrome_v9.9.9_Setup.zip', 'browser_download_url': 'https://github.com/x/y/releases/download/v9.9.9/CleanChrome_v9.9.9_Setup.zip', 'digest': 'sha256:' + 'a' * 64},
+        ]
+        payload = {'tag_name': 'v9.9.9', 'assets': assets, 'html_url': 'https://github.com/x/y/releases/tag/v9.9.9', 'body': ''}
+        import json as _json
+        from unittest import mock
+        with mock.patch.object(updater, '_curl_request', return_value={'status': 200, 'body': _json.dumps(payload)}):
+            info = updater.check_github_update(current_version='1.0.0')
+        self.assertTrue(info['update_available'])
+        self.assertEqual(info['zip_name'], 'CleanChrome_v9.9.9_Setup.zip')
+        self.assertEqual(updater.validate_update_info(info)[1], 'A' * 64)
+
+
 class TestVisualsAndSeasonalTheme(unittest.TestCase):
     """v1.5: «Кольцо защиты» + «Пульс сети» и новогодняя тема (снег) — без реального Chrome/реестра."""
 
