@@ -14,9 +14,9 @@ import webbrowser
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
-APP_VERSION = '1.2.0'
+APP_VERSION = '1.3.0'
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
@@ -32,6 +32,20 @@ from core.ai_guard import (
     is_protected_process,
     normalize_guard_apps,
     sanitize_exe_name,
+)
+from core.backup_manager import (
+    backup_profile_to_zip,
+    export_settings_json,
+    import_settings_json,
+    restore_profile_from_zip,
+)
+from core.privacy_shield import (
+    apply_user_shield,
+    get_autostart_status,
+    inspect_profile_privacy,
+    restore_user_shield,
+    run_leak_audit,
+    set_autostart_enabled,
 )
 from core.ui_oled import (
     OLED_TAG_COLORS,
@@ -61,6 +75,13 @@ from core.win_net import (
     list_vpn_adapters,
     open_windows_vpn_settings,
 )
+from core.win_proc import (
+    SingleInstanceGuard,
+    activate_existing_window,
+    consume_ipc_signal,
+    get_chrome_pids,
+    write_ipc_signal,
+)
 from core.win_system import (
     Win32TrayIcon,
     clear_recovery_state,
@@ -83,9 +104,14 @@ TEMP_DIR = tempfile.gettempdir()
 CONFIG_DIR = os.path.join(os.environ.get('LOCALAPPDATA') or TEMP_DIR, 'CleanChromeHub')
 CONFIG_PATH = os.path.join(CONFIG_DIR, 'config.json')
 RECOVERY_PATH = os.path.join(CONFIG_DIR, 'timezone_recovery.json')
+SHIELD_BACKUP_PATH = os.path.join(CONFIG_DIR, 'shield_backup.json')
 VAULTS_DIR = os.path.join(CONFIG_DIR, 'vaults')
 TRASH_DIR = os.path.join(CONFIG_DIR, 'trash')
 BACKUP_DIR = os.path.join(CONFIG_DIR, 'backup_prev')
+IPC_SIGNAL_PATH = os.path.join(TEMP_DIR, 'clean_chrome_ipc.json')
+
+GEO_HARDEN_DISABLE_FEATURES = 'WinrtGeolocationImplementation,SensorExtraClasses,GenericSensorExtraClasses'
+DEFAULT_DOH_TEMPLATE = 'https://cloudflare-dns.com/dns-query'
 
 LOCK_ALL = os.path.join(TEMP_DIR, 'clean_chrome_tz_all.pid')
 LOCK_PID = os.path.join(TEMP_DIR, 'clean_chrome_tz_pid.pid')
@@ -816,6 +842,8 @@ def load_app_config(config_path=CONFIG_PATH):
         'ai_guard_apps': dict(DEFAULT_AI_GUARD_APPS),
         'region_mode': 'AUTO',
         'glic_enabled': True,
+        'chrome_doh': True,
+        'block_speech_api': True,
         'profile_meta': {},
     }
     if not os.path.exists(config_path):
@@ -939,30 +967,13 @@ def set_tz(tz_name):
 
 
 def get_running_chrome_pids(exclude_iso=True, match_token=None):
+    """Мгновенный поиск процессов chrome.exe через нативный Win32 (< 3 мс, без PowerShell)."""
     try:
-        out = subprocess.check_output(
-            ['powershell', '-NoProfile', '-Command',
-             "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress"],
-            stderr=subprocess.DEVNULL, creationflags=0x08000000
-        ).decode('utf-8', 'ignore').strip()
-        if not out:
-            return []
-        items = json.loads(out)
-        if isinstance(items, dict):
-            items = [items]
-        pids = []
-        tok_low = (match_token or '').lower()
-        for it in items:
-            cmd = it.get('CommandLine') or ''
-            cmd_low = cmd.lower()
-            if tok_low:
-                if tok_low in cmd_low:
-                    pids.append(int(it['ProcessId']))
-                continue
-            if exclude_iso and ('ai_isolated_session' in cmd_low or 'cleanchromehub\\vaults' in cmd_low):
-                continue
-            pids.append(int(it['ProcessId']))
-        return pids
+        if match_token:
+            return get_chrome_pids(include_substrings=(match_token,))
+        if exclude_iso:
+            return get_chrome_pids(exclude_substrings=('ai_isolated_session', 'cleanchromehub\\vaults'))
+        return get_chrome_pids()
     except Exception:
         return []
 
@@ -1095,8 +1106,41 @@ def load_profiles(user_data_dir=USER_DATA_DIR):
     return sorted(rows, key=sort_key)
 
 
+def _atomic_write_json(path, data):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def build_chrome_hardening_args(reg, enable_glic=True, block_quic=False, block_speech_api=True):
+    """Единый набор анти-слив флагов запуска Chrome (WebRTC 3x, WinRT Geo, Speech TTS, QUIC)."""
+    args = [
+        f"--lang={reg['lang']}",
+        f"--accept-lang={reg['accept_lang']}",
+        '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+        '--enforce-webrtc-ip-permission-check',
+        '--disable-background-mode',
+    ]
+    if block_speech_api:
+        args.append('--disable-speech-api')
+    if block_quic:
+        args.append('--disable-quic')
+    else:
+        args.append('--enable-quic')
+
+    disable_feats = [GEO_HARDEN_DISABLE_FEATURES]
+    if enable_glic:
+        args.append(f'--enable-features={GLIC_FEATURES}')
+        disable_feats.append(GLIC_DISABLE)
+    args.append('--disable-features=' + ','.join(disable_feats))
+    return args
+
+
 def patch_prefs_dict(p, region=None):
     reg = region or build_region_config('JP')
+    cc_up = (reg.get('country') or 'JP').upper()
     p['countryid_at_install'] = reg['chrome_country_id']
     intl = p.setdefault('intl', {})
     intl['selected_languages'] = reg['accept_lang']
@@ -1107,10 +1151,49 @@ def patch_prefs_dict(p, region=None):
         if isinstance(acc_intl, dict):
             acc_intl['selected_languages'] = reg['accept_lang']
             acc_intl['accept_languages'] = reg['accept_lang']
-    cs = p.setdefault('profile', {}).setdefault('default_content_setting_values', {})
+
+    # Выравниваем словари орфографии и список языков перевода под регион VPN (без утечки 'ru')
+    if cc_up not in BLOCKED_AI_COUNTRIES:
+        sc = p.setdefault('spellcheck', {})
+        if isinstance(sc, dict):
+            sc['dictionaries'] = [reg['lang']]
+        tbl = p.get('translate_blocked_languages')
+        if isinstance(tbl, list):
+            cleaned_tbl = [x for x in tbl if str(x).lower() not in ('ru', 'ru-ru', 'be', 'be-by')]
+            primary_lang = reg['lang'].split('-')[0].lower()
+            if primary_lang and primary_lang not in [str(x).lower() for x in cleaned_tbl]:
+                cleaned_tbl.insert(0, primary_lang)
+            p['translate_blocked_languages'] = cleaned_tbl
+
+    # Жёсткий запрет геолокации, датчиков, Bluetooth и перечисления локальных шрифтов + очистка исключений Allow
+    prof_obj = p.setdefault('profile', {})
+    cs = prof_obj.setdefault('default_content_setting_values', {})
     cs['geolocation'] = 2
     cs['sensors'] = 2
-    p.setdefault('webrtc', {})['ip_handling_policy'] = 'disable_non_proxied_udp'
+    cs['bluetooth_guard'] = 2
+    cs['local_fonts'] = 2
+    exc = prof_obj.get('content_settings', {}).get('exceptions', {})
+    if isinstance(exc, dict) and isinstance(exc.get('geolocation'), dict):
+        geo_exc = exc['geolocation']
+        for site_key in list(geo_exc.keys()):
+            entry = geo_exc.get(site_key)
+            if isinstance(entry, dict) and entry.get('setting') == 1:
+                del geo_exc[site_key]
+
+    # Полный 3-ключевой блок WebRTC (STUN UDP, multiple_routes, nonproxied_udp)
+    wr = p.setdefault('webrtc', {})
+    wr['ip_handling_policy'] = 'disable_non_proxied_udp'
+    wr['multiple_routes_enabled'] = False
+    wr['nonproxied_udp_enabled'] = False
+
+    # Запрет спекулятивной предзагрузки DNS
+    net = p.setdefault('net', {})
+    if isinstance(net, dict):
+        net['network_prediction_options'] = 2
+    alt_err = p.setdefault('alternate_error_pages', {})
+    if isinstance(alt_err, dict):
+        alt_err['enabled'] = False
+
     dsp = p.get('default_search_provider_data', {})
     if isinstance(dsp.get('template_url_data'), dict):
         dsp['template_url_data']['send_x_geo_header'] = False
@@ -1119,7 +1202,10 @@ def patch_prefs_dict(p, region=None):
     return p
 
 
-def harden_user_data(chrome_exe, user_data_dir=USER_DATA_DIR, target_profile=None, region=None):
+def harden_user_data(
+    chrome_exe, user_data_dir=USER_DATA_DIR, target_profile=None, region=None,
+    doh_enabled=True, doh_template=DEFAULT_DOH_TEMPLATE,
+):
     reg = region or build_region_config('JP')
     cc_low = reg['country_lower']
     ls_p = os.path.join(user_data_dir, 'Local State')
@@ -1135,12 +1221,27 @@ def harden_user_data(chrome_exe, user_data_dir=USER_DATA_DIR, target_profile=Non
     d['variations_country'] = cc_low
     d['variations_geo_level1'] = ''
     d['variations_permanent_consistency_country'] = [ver, cc_low]
-    d['variations_country_consistency_country'] = [ver, cc_low]
+    d.pop('variations_country_consistency_country', None)
     d['variations_safe_seed_permanent_consistency_country'] = cc_low
     d['variations_safe_seed_session_consistency_country'] = cc_low
     d['variations_safe_seed_locale'] = reg['lang']
-    with open(ls_p, 'w', encoding='utf-8') as f:
-        json.dump(d, f)
+
+    ls_intl = d.setdefault('intl', {})
+    if isinstance(ls_intl, dict):
+        ls_intl['app_locale'] = reg['lang']
+
+    # Отключаем фоновый режим Chrome, чтобы браузер не висел и не ходил в сеть до VPN
+    bg_mode = d.setdefault('background_mode', {})
+    if isinstance(bg_mode, dict):
+        bg_mode['enabled'] = False
+
+    # Встроенный Secure DNS (DoH поверх HTTPS/443 внутри VPN в обход Windows SMHNR)
+    if doh_enabled:
+        d['dns_over_https'] = {'mode': 'secure', 'templates': doh_template or DEFAULT_DOH_TEMPLATE}
+    elif isinstance(d.get('dns_over_https'), dict) and d['dns_over_https'].get('mode') == 'secure':
+        d['dns_over_https'] = {'mode': 'automatic', 'templates': ''}
+
+    _atomic_write_json(ls_p, d)
 
     dirs = [target_profile] if target_profile else list_profile_dirs(user_data_dir)
     for pdir in dirs:
@@ -1154,8 +1255,7 @@ def harden_user_data(chrome_exe, user_data_dir=USER_DATA_DIR, target_profile=Non
             else:
                 p = {}
             patch_prefs_dict(p, region=reg)
-            with open(pr_p, 'w', encoding='utf-8') as f:
-                json.dump(p, f)
+            _atomic_write_json(pr_p, p)
         except Exception:
             pass
 
@@ -2073,8 +2173,9 @@ def download_and_apply_update(update_info, target_dir=APP_DIR):
 
 
 class HubApp:
-    def __init__(self, root, pending_url=None):
+    def __init__(self, root, pending_url=None, start_hidden=False, single_instance=None):
         self.root = root
+        self._single_instance = single_instance
         self.root.title(f'Чистый хром v.{APP_VERSION}')
         self.root.geometry('980x740')
         self.root.minsize(880, 620)
@@ -2108,6 +2209,9 @@ class HubApp:
         self.vpn_guard_var = tk.BooleanVar(value=bool(self.cfg.get('vpn_guard', True)))
         self.geo_sync_var = tk.BooleanVar(value=bool(self.cfg.get('sync_win_geoid', True)))
         self.ai_guard_var = tk.BooleanVar(value=bool(self.cfg.get('ai_guard_enabled', False)))
+        self.doh_var = tk.BooleanVar(value=bool(self.cfg.get('chrome_doh', True)))
+        self.speech_block_var = tk.BooleanVar(value=bool(self.cfg.get('block_speech_api', True)))
+        self.autostart_var = tk.BooleanVar(value=bool(get_autostart_status().get('enabled', False)))
         self.search_var = tk.StringVar()
         self.search_var.trace_add('write', lambda *_: self.refresh_list())
 
@@ -2153,9 +2257,12 @@ class HubApp:
         self.root.bind('<FocusIn>', self._on_window_focus)
         self.root.protocol('WM_DELETE_WINDOW', self._on_close_window)
         self.root.after(200, lambda: self.check_updates_async(silent=True))
+        self.root.after(600, self._poll_ipc_signal)
         self.root.after(1500, self._poll_kill_event)
         self.root.after(5000, self._poll_vpn_adapter)
         self.root.after(10000, self._background_ip_watch)
+        if start_hidden:
+            self.root.after(120, self.hide_to_tray)
         if self._crash_recovery.get('recovered'):
             self.root.after(
                 600,
@@ -2233,10 +2340,31 @@ class HubApp:
         self.cfg['sync_win_geoid'] = bool(self.geo_sync_var.get())
         self.cfg['ai_guard_enabled'] = bool(self.ai_guard_var.get())
         self.cfg['glic_enabled'] = bool(self.glic_var.get())
+        self.cfg['chrome_doh'] = bool(self.doh_var.get())
+        self.cfg['block_speech_api'] = bool(self.speech_block_var.get())
         self.cfg['region_mode'] = self._selected_region_mode()
         save_app_config(self.cfg)
         self._update_region_ui()
         self._refresh_protection_layers()
+
+    def _on_autostart_toggled(self):
+        want = bool(self.autostart_var.get())
+        ok = set_autostart_enabled(want, os.path.abspath(__file__))
+        if not ok:
+            self.autostart_var.set(not want)
+            messagebox.showerror('Автозапуск Windows', 'Не удалось изменить запись автозапуска в реестре HKCU.')
+        else:
+            status_txt = 'включён (тихий запуск в трей при входе в Windows)' if want else 'отключён'
+            messagebox.showinfo('Автозапуск Windows', f'Автозапуск «Чистый хром» {status_txt}.')
+
+    def _poll_ipc_signal(self):
+        sig = consume_ipc_signal(IPC_SIGNAL_PATH)
+        if sig:
+            self.restore_from_tray()
+            url = (sig.get('url') or '').strip()
+            if url:
+                self.root.after(150, lambda u=url: self.open_external_link_dialog(prefill_url=u))
+        self.root.after(600, self._poll_ipc_signal)
 
     def _update_region_ui(self):
         reg, is_fallback = self._resolve_target_region()
@@ -2386,7 +2514,7 @@ class HubApp:
             ('ks', 'Kill-Switch', self._toggle_ks_pill),
             ('aiguard', 'AI Guard', self.show_ai_guard_dialog),
             ('geoid', 'Регион ОС', self._toggle_geo_sync),
-            ('webrtc', 'WebRTC · Пояс · Язык', self._explain_static_layers),
+            ('webrtc', 'WebRTC · Пояс · Язык', self.show_leak_audit_dialog),
         ):
             pl = OledDotPill(
                 layer_row, text=ltitle, dot_color=muted,
@@ -2635,6 +2763,18 @@ class HubApp:
             selectcolor=THEME['accent'],
         )
         menu.add_checkbutton(
+            label='Защищённый DNS (DoH) в Chrome поверх VPN',
+            variable=self.doh_var,
+            command=self._on_prefs_changed,
+            selectcolor=THEME['accent'],
+        )
+        menu.add_checkbutton(
+            label='Скрывать русские TTS-голоса (--disable-speech-api)',
+            variable=self.speech_block_var,
+            command=self._on_prefs_changed,
+            selectcolor=THEME['accent'],
+        )
+        menu.add_checkbutton(
             label='Сокетный VPN Guard (0 мс при TUN)',
             variable=self.vpn_guard_var,
             command=self._on_prefs_changed,
@@ -2646,9 +2786,22 @@ class HubApp:
             command=self._on_prefs_changed,
             selectcolor=THEME['accent'],
         )
+        menu.add_checkbutton(
+            label='Автозапуск с Windows (тихо в трей)',
+            variable=self.autostart_var,
+            command=self._on_autostart_toggled,
+            selectcolor=THEME['accent'],
+        )
         menu.add_separator()
+        menu.add_command(label='Аудит утечек и User-Щит (без UAC)...', command=self.show_leak_audit_dialog)
         menu.add_command(label='Настроить AI Guard (настольные AI)...', command=self.show_ai_guard_dialog)
         menu.add_command(label='VPN Guard и список VPN-клиентов...', command=self.show_vpn_guard_dialog)
+        menu.add_separator()
+        menu.add_command(label='Бэкап профиля в .zip...', command=self.backup_selected_profile_dialog)
+        menu.add_command(label='Восстановить .zip-бэкап как Сейф...', command=self.restore_profile_zip_dialog)
+        menu.add_command(label='Экспорт настроек и меток (.json)...', command=self.export_settings_dialog)
+        menu.add_command(label='Импорт настроек и меток (.json)...', command=self.import_settings_dialog)
+        menu.add_separator()
         menu.add_command(label='Обновить список профилей', command=self.reload_profiles)
         self._popup_under_widget(self.opts_menu_btn, menu)
 
@@ -2698,21 +2851,30 @@ class HubApp:
         all_meta = self.cfg.get('profile_meta') or {}
         m = all_meta.get(pdir)
         if not isinstance(m, dict):
-            return {'color': 'none', 'note': ''}
+            return {'color': 'none', 'note': '', 'home_country': ''}
         color = m.get('color', 'none')
         if color not in PROFILE_COLORS:
             color = 'none'
-        return {'color': color, 'note': (m.get('note') or '').strip()}
+        hc = (m.get('home_country') or '').strip().upper()
+        if len(hc) != 2 or not hc.isalpha():
+            hc = ''
+        return {'color': color, 'note': (m.get('note') or '').strip(), 'home_country': hc}
 
-    def _set_profile_meta(self, pdir, color=None, note=None):
+    def _set_profile_meta(self, pdir, color=None, note=None, home_country=None):
         all_meta = self.cfg.setdefault('profile_meta', {})
         cur = self._get_profile_meta(pdir)
         new_color = cur['color'] if color is None else (color if color in PROFILE_COLORS else 'none')
         new_note = cur['note'] if note is None else (note or '').strip()
-        if new_color == 'none' and not new_note:
+        new_hc = cur['home_country'] if home_country is None else (home_country or '').strip().upper()
+        if len(new_hc) != 2 or not new_hc.isalpha():
+            new_hc = ''
+        if new_color == 'none' and not new_note and not new_hc:
             all_meta.pop(pdir, None)
         else:
-            all_meta[pdir] = {'color': new_color, 'note': new_note}
+            entry = {'color': new_color, 'note': new_note}
+            if new_hc:
+                entry['home_country'] = new_hc
+            all_meta[pdir] = entry
         save_app_config(self.cfg)
         self.refresh_list(select_dir=pdir)
 
@@ -2756,12 +2918,13 @@ class HubApp:
             if self.color_filter != 'all' and ck != self.color_filter:
                 continue
             if q:
-                hay = f"{r['dir']} {r['email']} {r['name']} {note} {cname}".lower()
+                hay = f"{r['dir']} {r['email']} {r['name']} {note} {cname} {meta.get('home_country', '')}".lower()
                 if q not in hay:
                     continue
             self.filtered.append(r)
 
-        self.listbox.set_items(self.filtered, self._get_profile_meta, select_dir=keep_dir)
+        active_cc = (self.ip_state or {}).get('ipinfo_country', '')
+        self.listbox.set_items(self.filtered, self._get_profile_meta, select_dir=keep_dir, active_country=active_cc)
         if hasattr(self, 'count_lbl'):
             self.count_lbl.config(text=f"Профилей: {len(self.filtered)} / {len(self.profiles)}")
 
@@ -2785,6 +2948,7 @@ class HubApp:
         menu.add_command(label='Изменить метку и заметку...', command=lambda r=target: self.edit_profile_meta_dialog(r))
         menu.add_command(label='Открыть профиль', command=self.launch_selected)
         menu.add_command(label='Открыть ссылку в этом профиле...', command=lambda r=target: self.open_external_link_dialog(target_row=r))
+        menu.add_command(label='Сделать ZIP-бэкап профиля...', command=lambda r=target: self.backup_selected_profile_dialog(r))
         menu.add_separator()
         menu.add_command(label='Удалить в Корзину (30 дней)...', foreground=THEME['bad'], command=lambda r=target: self.delete_selected_to_trash(r))
         try:
@@ -2944,16 +3108,16 @@ class HubApp:
         cur_meta = self._get_profile_meta(target['dir'])
 
         dlg = tk.Toplevel(self.root)
-        dlg.title(f"Метка и цвет — {target['dir']}")
-        dlg.geometry('500x320')
-        dlg.minsize(460, 295)
+        dlg.title(f"Метка, цвет и страна — {target['dir']}")
+        dlg.geometry('520x385')
+        dlg.minsize(470, 355)
         dlg.configure(bg=THEME['bg'])
         dlg.transient(self.root)
         dlg.grab_set()
         apply_oled_titlebar(dlg)
 
         tk.Label(
-            dlg, text=f"{target['dir']}  |  {target['email']}  ({target['name']})",
+            dlg, text=f"{target['dir']}  ·  {target['email']}  ({target['name']})",
             bg=THEME['bg'], fg=THEME['accent'], font=('Segoe UI', 10, 'bold'), anchor='w'
         ).pack(fill='x', padx=16, pady=(14, 10))
 
@@ -2963,8 +3127,31 @@ class HubApp:
             dlg, textvariable=note_var, bg=THEME['card'], fg='#ffffff', insertbackground='#ffffff',
             relief='flat', font=('Segoe UI', 10), highlightbackground=THEME['border'], highlightcolor=THEME['accent'], highlightthickness=1
         )
-        note_ent.pack(fill='x', padx=16, pady=(4, 12), ipady=5)
+        note_ent.pack(fill='x', padx=16, pady=(4, 10), ipady=5)
         note_ent.focus_set()
+
+        bound_items = [('', 'Не привязана (любой VPN)')] + [
+            (cc, f"{cc} — {get_country_display_name(cc)}") for cc in MANUAL_REGION_CHOICES
+        ]
+        lbl_to_cc = {lbl: cc for cc, lbl in bound_items}
+        cc_to_lbl = {cc: lbl for cc, lbl in bound_items}
+        init_cc = cur_meta.get('home_country', '')
+        if init_cc and init_cc not in cc_to_lbl:
+            lbl = f"{init_cc} — {get_country_display_name(init_cc)}"
+            bound_items.append((init_cc, lbl))
+            lbl_to_cc[lbl] = init_cc
+            cc_to_lbl[init_cc] = lbl
+
+        tk.Label(
+            dlg, text='Привязка к стране аккаунта (предупредит при запуске под другим VPN):',
+            bg=THEME['bg'], fg=THEME['fg'], font=('Segoe UI', 9), anchor='w'
+        ).pack(fill='x', padx=16)
+        bound_var = tk.StringVar(value=cc_to_lbl.get(init_cc, bound_items[0][1]))
+        bound_cb = ttk.Combobox(
+            dlg, textvariable=bound_var, state='readonly',
+            values=[lbl for _, lbl in bound_items], style='Dark.TCombobox', font=('Segoe UI', 9)
+        )
+        bound_cb.pack(fill='x', padx=16, pady=(4, 12))
 
         tk.Label(dlg, text='Цвет маркировки:', bg=THEME['bg'], fg=THEME['fg'], font=('Segoe UI', 9), anchor='w').pack(fill='x', padx=16, pady=(0, 4))
         sw_holder = tk.Frame(dlg, bg=THEME['bg'])
@@ -2975,25 +3162,21 @@ class HubApp:
         bar.pack(fill='x', padx=16, pady=(0, 14))
 
         def on_save():
-            self._set_profile_meta(target['dir'], color=picked_color[0], note=note_var.get())
+            self._set_profile_meta(
+                target['dir'],
+                color=picked_color[0],
+                note=note_var.get(),
+                home_country=lbl_to_cc.get(bound_var.get(), ''),
+            )
             dlg.destroy()
 
         def on_clear():
-            self._set_profile_meta(target['dir'], color='none', note='')
+            self._set_profile_meta(target['dir'], color='none', note='', home_country='')
             dlg.destroy()
 
-        tk.Button(
-            bar, text='Сохранить', command=on_save,
-            bg=THEME['accent'], fg='#ffffff', relief='flat', padx=14, pady=7, font=('Segoe UI', 9, 'bold')
-        ).pack(side='left')
-        tk.Button(
-            bar, text='Сбросить метку', command=on_clear,
-            bg='#240a0e', fg='#ff8b8b', relief='flat', padx=12, pady=7, font=('Segoe UI', 9)
-        ).pack(side='left', padx=(8, 0))
-        tk.Button(
-            bar, text='Отмена', command=dlg.destroy,
-            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=14, pady=7, font=('Segoe UI', 9)
-        ).pack(side='right')
+        OledButton(bar, text='Сохранить', command=on_save, variant='primary', height=32, padx=14, bg_parent=THEME['bg']).pack(side='left')
+        OledButton(bar, text='Сбросить метку', command=on_clear, variant='danger', height=32, padx=12, bg_parent=THEME['bg']).pack(side='left', padx=(8, 0))
+        OledButton(bar, text='Отмена', command=dlg.destroy, variant='ghost', height=32, padx=14, bg_parent=THEME['bg']).pack(side='right')
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
         dlg.bind('<Return>', lambda _e: on_save())
 
@@ -3045,6 +3228,11 @@ class HubApp:
             pass
         try:
             self.tray.stop()
+        except Exception:
+            pass
+        try:
+            if self._single_instance:
+                self._single_instance.release()
         except Exception:
             pass
         try:
@@ -3737,6 +3925,7 @@ class HubApp:
                     fg=fg_c, fill=fill_c, border=bd_c,
                 )
         self._update_region_ui()
+        self.refresh_list()
 
     def _build_report_text(self):
         st = self.ip_state
@@ -3857,20 +4046,237 @@ class HubApp:
             copy_btn.config(text='Скопировано!')
             win.after(1500, lambda: copy_btn.config(text='Копировать отчёт'))
 
-        copy_btn = tk.Button(
-            bar, text='Копировать отчёт', command=copy_report,
-            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=12, pady=6, font=('Segoe UI', 9)
-        )
+        copy_btn = OledButton(bar, text='Копировать отчёт', command=copy_report, variant='secondary', height=32, padx=12, bg_parent=THEME['bg'])
         copy_btn.pack(side='left')
-        tk.Button(
+        OledButton(
             bar, text='Обновить', command=lambda: (win.destroy(), self.refresh_ip_async()),
-            bg=THEME['accent'], fg='#ffffff', relief='flat', padx=12, pady=6, font=('Segoe UI', 9, 'bold')
+            variant='primary', height=32, padx=12, bg_parent=THEME['bg']
         ).pack(side='left', padx=(8, 0))
-        tk.Button(
-            bar, text='Закрыть', command=win.destroy,
-            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=12, pady=6, font=('Segoe UI', 9)
-        ).pack(side='right')
+        OledButton(
+            bar, text='Аудит утечек и Щит', command=lambda: (win.destroy(), self.show_leak_audit_dialog()),
+            variant='accent_soft', height=32, padx=12, bg_parent=THEME['bg']
+        ).pack(side='left', padx=(8, 0))
+        OledButton(bar, text='Закрыть', command=win.destroy, variant='ghost', height=32, padx=12, bg_parent=THEME['bg']).pack(side='right')
         win.bind('<Escape>', lambda _e: win.destroy())
+
+    def show_leak_audit_dialog(self):
+        row = self._selected_profile()
+        is_vault = bool(row and row.get('is_vault'))
+        ud_dir = row['user_data_dir'] if is_vault else USER_DATA_DIR
+        p_dir = 'Default' if (is_vault or not row) else row['dir']
+        reg, _ = self._resolve_target_region()
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title('Аудит утечек и безопасный User-Щит (без UAC)')
+        dlg.geometry('760x580')
+        dlg.minsize(640, 480)
+        dlg.configure(bg=THEME['bg'])
+        dlg.transient(self.root)
+        apply_oled_titlebar(dlg)
+
+        tk.Label(
+            dlg, text='Диагностика утечек (read-only) и безопасный User-Щит без прав администратора',
+            bg=THEME['bg'], fg=THEME['accent'], font=(self.fonts['ui'], 10, 'bold'), anchor='w'
+        ).pack(fill='x', padx=16, pady=(14, 4))
+        tk.Label(
+            dlg,
+            text='Щит не трогает системные службы Windows, Bluetooth, mDNS, NetBIOS и IPv6 — закрывает только\n'
+                 'HKCU-геолокацию для Chrome и очищает фоновый предзапуск Chrome до VPN (с бэкапом для отката).',
+            bg=THEME['bg'], fg=THEME['muted'], font=(self.fonts['ui'], 8), anchor='w', justify='left'
+        ).pack(fill='x', padx=16, pady=(0, 10))
+
+        wrap = tk.Frame(dlg, bg=THEME['card'], highlightbackground=THEME['border'], highlightthickness=1)
+        wrap.pack(fill='both', expand=True, padx=16, pady=(0, 10))
+        sb = ttk.Scrollbar(wrap, orient='vertical', style='OLED.Vertical.TScrollbar')
+        sb.pack(side='right', fill='y')
+        txt = tk.Text(
+            wrap, bg=THEME['card'], fg=THEME['fg'], relief='flat',
+            font=(self.fonts['mono'], 9), wrap='word', padx=12, pady=10, yscrollcommand=sb.set
+        )
+        txt.pack(side='left', fill='both', expand=True)
+        sb.config(command=txt.yview)
+
+        def render_text(content):
+            txt.config(state='normal')
+            txt.delete('1.0', 'end')
+            txt.insert('1.0', content)
+            txt.config(state='disabled')
+
+        def run_check():
+            render_text('Выполняется параллельный аудит IPv6, DNS egress, ОС Windows и настроек профиля...')
+
+            def worker():
+                res = run_leak_audit(
+                    user_data_dir=ud_dir,
+                    profile_dir=p_dir,
+                    target_country=reg['country'],
+                    block_speech_api=bool(self.speech_block_var.get()),
+                )
+
+                def finish():
+                    if not dlg.winfo_exists():
+                        return
+                    os_i = res['os']
+                    pr_i = res['profile']
+                    v6 = res['ipv6']
+                    egress = res['dns_egress']
+                    lines = [
+                        f"=== АУДИТ ПРОФИЛЯ: {row['dir'] if row else 'Default'} (целевой регион: {reg['country']}) ===",
+                        f"WebRTC 3x блок:          {'[OK] 3/3 ключа' if pr_i['webrtc_full_lock'] else '[ВНИМАНИЕ] ' + pr_i['webrtc_policy']}",
+                        f"Геолокация / Датчики:    {'[OK] Запрещено' if (pr_i['geo_blocked'] and pr_i['sensors_blocked']) else '[ВНИМАНИЕ] Не всё закрыто'} (исключений Allow: {pr_i['geo_allow_count']})",
+                        f"Шрифты / Bluetooth:      {'[OK] Запрещено' if (pr_i['fonts_blocked'] and pr_i['bt_blocked']) else '[ВНИМАНИЕ] Частично'}",
+                        f"Chrome Secure DNS (DoH): {'[OK] Включён (HTTPS/443)' if pr_i['doh_secure'] else '[ВНИМАНИЕ] Выключен'}",
+                        f"Фоновый режим Chrome:    {'[OK] Отключён' if pr_i['bg_mode_off'] else '[ВНИМАНИЕ] Активен'}",
+                        f"Русские TTS-голоса:      {'[OK] Скрыты (--disable-speech-api)' if res['block_speech_api'] else '[ВНИМАНИЕ] Открыты'}",
+                        f"app_locale / spellcheck: {pr_i['app_locale']}  |  {', '.join(pr_i['spellcheck']) or '—'}",
+                        '',
+                        '=== СЕТЬ (IPv6 и DNS EGRESS) ===',
+                        f"Внешний IPv6:            {'[РИСК] ' + v6['ip'] + ' (' + v6['country'] + ', ' + v6['org'] + ')' if v6['exposed'] else '[OK] Не светится'}",
+                        f"Системные DNS (Win):     {', '.join(res['dns_servers']) or 'не определены'}",
+                        f"DNS egress (Google TXT): {', '.join(e['egress_ip'] + ' via ' + e['server'] for e in egress) or 'нет ответа / перекрыто DoH'}",
+                        '',
+                        '=== ПАССИВНАЯ ДИАГНОСТИКА WINDOWS (READ-ONLY) ===',
+                        f"HKCU Location (Chrome):  {'[OK] Deny (закрыто)' if os_i['user_loc_blocked'] else '[РИСК] ' + os_i['hkcu_nonpkg_location'] + ' (можно закрыть без UAC)'}",
+                        f"Предзапуск до VPN (Run): {'[OK] Чисто' if os_i['pre_vpn_clean'] else '[РИСК] ' + ', '.join(x['name'] for x in os_i['pre_vpn_apps'])}",
+                        f"Служба lfsvc (Geo ОС):   {os_i['lfsvc_status']}  (перекрывается HKCU Deny + флагами Chrome)",
+                        f"SMHNR / LLMNR / mDNS:    SMHNR={'выкл' if os_i['smhnr_disabled'] else 'вкл'} · LLMNR={'выкл' if os_i['llmnr_disabled'] else 'вкл'} · mDNS={'выкл' if os_i['mdns_disabled'] else 'вкл'}",
+                    ]
+                    if res['risks']:
+                        lines.extend(['', '=== НАЙДЕННЫЕ ЗАМЕЧАНИЯ ==='])
+                        for lv, msg in res['risks']:
+                            tag = '[!]' if lv == 'warn' else '[i]'
+                            lines.append(f"  {tag} {msg}")
+                    else:
+                        lines.extend(['', '✓ Критичных утечек не обнаружено!'])
+                    render_text('\n'.join(lines))
+
+                self.root.after(0, finish)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def on_apply_shield():
+            r = apply_user_shield(SHIELD_BACKUP_PATH)
+            rem = ', '.join(r['removed_pre_vpn']) if r['removed_pre_vpn'] else 'не найдены'
+            messagebox.showinfo(
+                'User-Щит применён',
+                f"Безопасный щит (без UAC) применён:\n"
+                f"• HKCU геолокация Chrome (NonPackaged): {'Deny ✓' if r['location_ok'] else 'ошибка'}\n"
+                f"• Удалён предзапуск до VPN: {rem}\n\n"
+                f"Резервная копия сохранена — в любой момент можно нажать «↩ Откатить щит».",
+                parent=dlg,
+            )
+            run_check()
+
+        def on_restore_shield():
+            r = restore_user_shield(SHIELD_BACKUP_PATH)
+            if not r.get('restored'):
+                messagebox.showinfo('Откат щита', r.get('reason', 'Нечего откатывать.'), parent=dlg)
+                return
+            messagebox.showinfo('Щит откатан', 'Исходные значения HKCU и автозапуска восстановлены из резервной копии.', parent=dlg)
+            run_check()
+
+        bar = tk.Frame(dlg, bg=THEME['bg'])
+        bar.pack(fill='x', padx=16, pady=(0, 14))
+        OledButton(bar, text='Применить user-щит (без UAC)', command=on_apply_shield, variant='emerald', height=32, padx=12, bg_parent=THEME['bg']).pack(side='left')
+        OledButton(bar, text='↩ Откатить щит', command=on_restore_shield, variant='ghost', height=32, padx=10, bg_parent=THEME['bg']).pack(side='left', padx=(8, 0))
+        OledButton(bar, text='↻ Повторить', command=run_check, variant='secondary', height=32, padx=10, bg_parent=THEME['bg']).pack(side='left', padx=(8, 0))
+        OledButton(bar, text='Закрыть', command=dlg.destroy, variant='ghost', height=32, padx=12, bg_parent=THEME['bg']).pack(side='right')
+        dlg.bind('<Escape>', lambda _e: dlg.destroy())
+        run_check()
+
+    def export_settings_dialog(self):
+        dest = filedialog.asksaveasfilename(
+            parent=self.root,
+            title='Экспорт настроек и меток профилей',
+            defaultextension='.json',
+            initialfile=f'clean_chrome_settings_v{APP_VERSION}.json',
+            filetypes=[('JSON файлы', '*.json'), ('Все файлы', '*.*')],
+        )
+        if not dest:
+            return
+        try:
+            export_settings_json(self.cfg, dest, app_version=APP_VERSION)
+            messagebox.showinfo('Экспорт завершён', f'Настройки, цвета, заметки и привязки стран сохранены:\n{dest}')
+        except Exception as e:
+            messagebox.showerror('Ошибка экспорта', str(e))
+
+    def import_settings_dialog(self):
+        src = filedialog.askopenfilename(
+            parent=self.root,
+            title='Импорт настроек и меток профилей',
+            filetypes=[('JSON файлы', '*.json'), ('Все файлы', '*.*')],
+        )
+        if not src:
+            return
+        try:
+            merged = import_settings_json(src, self.cfg, merge=True)
+            self.cfg = merged
+            save_app_config(self.cfg)
+            self.kill_switch_var.set(bool(self.cfg.get('kill_switch', True)))
+            self.vpn_guard_var.set(bool(self.cfg.get('vpn_guard', True)))
+            self.geo_sync_var.set(bool(self.cfg.get('sync_win_geoid', True)))
+            self.glic_var.set(bool(self.cfg.get('glic_enabled', True)))
+            self.doh_var.set(bool(self.cfg.get('chrome_doh', True)))
+            self.speech_block_var.set(bool(self.cfg.get('block_speech_api', True)))
+            self.reload_profiles()
+            self._refresh_protection_layers()
+            messagebox.showinfo('Импорт завершён', 'Настройки, цветовые метки, заметки и привязки стран успешно импортированы.')
+        except Exception as e:
+            messagebox.showerror('Ошибка импорта', str(e))
+
+    def backup_selected_profile_dialog(self, row=None):
+        target = row or self._selected_profile()
+        if not target:
+            messagebox.showinfo('Нет профиля', 'Выберите профиль или Сейф в списке.')
+            return
+        safe_name = re.sub(r'[^A-Za-z0-9_-]+', '_', target.get('vault_id') or target['dir']).strip('_') or 'profile'
+        dest = filedialog.asksaveasfilename(
+            parent=self.root,
+            title=f"Бэкап профиля {target['dir']}",
+            defaultextension='.zip',
+            initialfile=f'backup_{safe_name}_{time.strftime("%Y%m%d")}.zip',
+            filetypes=[('ZIP архивы', '*.zip')],
+        )
+        if not dest:
+            return
+        meta = self._get_profile_meta(target['dir'])
+        try:
+            res = backup_profile_to_zip(target, meta, dest, chrome_user_data_dir=USER_DATA_DIR, app_version=APP_VERSION)
+            messagebox.showinfo(
+                'Бэкап создан',
+                f"Профиль «{target['name']}» сохранён в архив:\n{dest}\n\n"
+                f"Файлов: {res['files_added']} (пропущено кэшей/lock: {res['files_skipped']})\n"
+                f"Размер: {res['size_mb']:.2f} МБ",
+            )
+        except Exception as e:
+            messagebox.showerror('Ошибка бэкапа', str(e))
+
+    def restore_profile_zip_dialog(self):
+        src = filedialog.askopenfilename(
+            parent=self.root,
+            title='Восстановить ZIP-бэкап как изолированный Сейф',
+            filetypes=[('ZIP архивы', '*.zip')],
+        )
+        if not src:
+            return
+        try:
+            restored = restore_profile_from_zip(src, VAULTS_DIR)
+            rm = restored.get('restored_meta') or {}
+            if rm:
+                self._set_profile_meta(
+                    restored['dir'],
+                    color=rm.get('color', 'none'),
+                    note=rm.get('note', ''),
+                    home_country=rm.get('home_country', ''),
+                )
+            self.reload_profiles(select_dir=restored['dir'])
+            messagebox.showinfo(
+                'Сейф восстановлен',
+                f"Бэкап восстановлен как новый изолированный Сейф «{restored['name']}».\n"
+                f"Извлечено файлов: {restored['files_extracted']}.",
+            )
+        except Exception as e:
+            messagebox.showerror('Ошибка восстановления', str(e))
 
     def show_guide(self):
         win = tk.Toplevel(self.root)
@@ -4295,6 +4701,20 @@ class HubApp:
         write_recovery_state(RECOVERY_PATH, orig_tz, reg['win_tz'], orig_geo, target_geo)
         return orig_tz, orig_geo, target_geo
 
+    def _confirm_bound_country(self, row, reg):
+        meta = self._get_profile_meta(row['dir'])
+        bound_cc = (meta.get('home_country') or '').strip().upper()
+        cur_cc = (reg.get('country') or '').strip().upper()
+        if bound_cc and cur_cc and bound_cc != cur_cc:
+            return messagebox.askyesno(
+                'Несовпадение страны аккаунта',
+                f"Профиль «{row['name']}» ({row['email']}) привязан к стране: {bound_cc} ({get_country_display_name(bound_cc)}).\n"
+                f"Сейчас активен регион VPN: {cur_cc} ({get_country_display_name(cur_cc)}).\n\n"
+                f"Запуск под другой страной может вызвать проверку или смену региона аккаунта.\n"
+                f"Всё равно открыть профиль?"
+            )
+        return True
+
     def _do_launch_selected(self, row, st, cur_ip, start_url=None):
         if not self._confirm_ip_if_bad(st):
             return
@@ -4304,8 +4724,11 @@ class HubApp:
             return
 
         reg, _ = self._resolve_target_region(st)
+        if not self._confirm_bound_country(row, reg):
+            return
         is_vault = bool(row.get('is_vault'))
         gw = self._ensure_vpn_gateway()
+        use_proxy = bool(gw and gw.is_running)
 
         args = []
         if is_vault:
@@ -4318,24 +4741,23 @@ class HubApp:
         else:
             args.append(f"--profile-directory={row['dir']}")
 
-        args.extend([
-            f"--lang={reg['lang']}",
-            f"--accept-lang={reg['accept_lang']}",
-            '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
-            '--disable-background-mode',
-        ])
-        if gw and gw.is_running:
+        args.extend(build_chrome_hardening_args(
+            reg,
+            enable_glic=bool(self.glic_var.get()),
+            block_quic=use_proxy,
+            block_speech_api=bool(self.speech_block_var.get()),
+        ))
+        if use_proxy:
             args.extend([f'--proxy-server={gw.proxy_url}', '--proxy-bypass-list=<-loopback>'])
-        else:
-            args.append('--enable-quic')
-        if self.glic_var.get():
-            args.extend([f'--enable-features={GLIC_FEATURES}', f'--disable-features={GLIC_DISABLE}'])
         if start_url:
             args.append(start_url)
 
         if is_vault:
             orig_tz, orig_geo, target_geo = self._apply_region_os_state(reg)
-            harden_user_data(chrome_exe, row['user_data_dir'], target_profile='Default', region=reg)
+            harden_user_data(
+                chrome_exe, row['user_data_dir'], target_profile='Default',
+                region=reg, doh_enabled=bool(self.doh_var.get()),
+            )
             self._spawn_watcher(
                 'pid', orig_tz, reg, chrome_exe, '', args, cur_ip,
                 orig_geoid=orig_geo, target_geoid=target_geo, watch_dir_token=row.get('vault_id') or row['dir']
@@ -4370,7 +4792,7 @@ class HubApp:
             kill_pids(running)
 
         orig_tz, orig_geo, target_geo = self._apply_region_os_state(reg)
-        harden_user_data(chrome_exe, USER_DATA_DIR, region=reg)
+        harden_user_data(chrome_exe, USER_DATA_DIR, region=reg, doh_enabled=bool(self.doh_var.get()))
         self._spawn_watcher(
             'all', orig_tz, reg, chrome_exe, '', args, cur_ip,
             orig_geoid=orig_geo, target_geoid=target_geo
@@ -4391,23 +4813,24 @@ class HubApp:
 
         reg, _ = self._resolve_target_region(st)
         gw = self._ensure_vpn_gateway()
+        use_proxy = bool(gw and gw.is_running)
         orig_tz, orig_geo, target_geo = self._apply_region_os_state(reg)
-        harden_user_data(chrome_exe, ISO_DIR, target_profile='Default', region=reg)
+        harden_user_data(chrome_exe, ISO_DIR, target_profile='Default', region=reg, doh_enabled=bool(self.doh_var.get()))
         args = [
             f'--user-data-dir={ISO_DIR}',
             '--incognito',
             '--no-first-run',
             '--no-default-browser-check',
-            f"--lang={reg['lang']}",
-            f"--accept-lang={reg['accept_lang']}",
-            '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
             '--deny-permission-prompts',
-            '--disable-background-mode',
         ]
-        if gw and gw.is_running:
+        args.extend(build_chrome_hardening_args(
+            reg,
+            enable_glic=False,
+            block_quic=use_proxy,
+            block_speech_api=bool(self.speech_block_var.get()),
+        ))
+        if use_proxy:
             args.extend([f'--proxy-server={gw.proxy_url}', '--proxy-bypass-list=<-loopback>'])
-        else:
-            args.append('--enable-quic')
         args.append('https://one.google.com/about/google-ai-plans/')
         self._spawn_watcher(
             'pid', orig_tz, reg, chrome_exe, ISO_DIR, args, cur_ip,
@@ -4691,9 +5114,25 @@ def _parse_cli_open_url(argv=None):
     return ''
 
 
+def _parse_cli_flags(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    return {
+        'open_url': _parse_cli_open_url(args),
+        'startup': ('--startup' in args),
+    }
+
+
 if __name__ == '__main__':
-    enable_hidpi()
-    pending_url = _parse_cli_open_url()
-    root = tk.Tk()
-    HubApp(root, pending_url=pending_url)
-    root.mainloop()
+    cli = _parse_cli_flags()
+    guard = SingleInstanceGuard()
+    if not guard.acquire():
+        write_ipc_signal(IPC_SIGNAL_PATH, {'action': 'show', 'url': cli['open_url']})
+        activate_existing_window('Чистый хром')
+        sys.exit(0)
+    try:
+        enable_hidpi()
+        root = tk.Tk()
+        HubApp(root, pending_url=cli['open_url'], start_hidden=cli['startup'], single_instance=guard)
+        root.mainloop()
+    finally:
+        guard.release()

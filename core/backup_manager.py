@@ -1,0 +1,199 @@
+"""1-клик экспорт/импорт настроек (.json) и компактный бэкап/перенос профилей и Сейфов (.zip)
+с пропуском тяжёлых кэшей и защитой от Zip-Slip."""
+
+import json
+import os
+import shutil
+import time
+import uuid
+import zipfile
+
+from core.vault_trash import load_vault_index, save_vault_index
+
+BACKUP_META_FILENAME = 'hub_backup_meta.json'
+
+SKIP_DIR_NAMES = frozenset({
+    'cache', 'code cache', 'gpucache', 'grshadercache', 'shadercache',
+    'dawngraphitecache', 'dawnwebgpucache', 'crashpad', 'browsermetrics',
+    'component_crx_cache', 'extensions_crx_cache', 'optimization_guide_model_store',
+    'safebrowsing', 'cachestorage',
+})
+SKIP_FILE_SUFFIXES = ('.tmp', '.lock', 'lockfile')
+
+PORTABLE_CONFIG_KEYS = (
+    'home_tz', 'home_geoid', 'sync_win_geoid', 'kill_switch', 'vpn_guard',
+    'ai_guard_enabled', 'ai_guard_apps', 'region_mode', 'glic_enabled',
+    'chrome_doh', 'block_speech_api',
+)
+
+
+def export_settings_json(cfg, dest_path, app_version='1.3.0'):
+    payload = {
+        'format': 'clean_chrome_hub_config_v1',
+        'exported_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+        'app_version': app_version,
+        'config': cfg,
+    }
+    os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
+    tmp = dest_path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, dest_path)
+    return dest_path
+
+
+def import_settings_json(src_path, current_cfg, merge=True):
+    with open(src_path, 'r', encoding='utf-8') as f:
+        raw = json.load(f)
+    if not isinstance(raw, dict):
+        raise ValueError('Файл не является корректным JSON-объектом настроек.')
+    imported = raw.get('config') if raw.get('format') == 'clean_chrome_hub_config_v1' else raw
+    if not isinstance(imported, dict):
+        raise ValueError('В файле отсутствуют данные настроек.')
+
+    result = dict(current_cfg) if merge else {}
+    for k in PORTABLE_CONFIG_KEYS:
+        if k in imported:
+            result[k] = imported[k]
+
+    if isinstance(imported.get('profile_meta'), dict):
+        pm = dict(result.get('profile_meta') or {}) if merge else {}
+        for pkey, pval in imported['profile_meta'].items():
+            if isinstance(pval, dict):
+                pm[pkey] = dict(pval)
+        result['profile_meta'] = pm
+
+    return result
+
+
+def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_dir='', app_version='1.3.0'):
+    """Архивирует обычный профиль Chrome или Сейф в компактный .zip без тяжёлых кэшей."""
+    is_vault = bool(profile_row.get('is_vault'))
+    if is_vault:
+        src_dir = profile_row.get('user_data_dir') or ''
+    else:
+        base_ud = profile_row.get('user_data_dir') or chrome_user_data_dir
+        src_dir = os.path.join(base_ud, profile_row['dir'])
+
+    if not src_dir or not os.path.isdir(src_dir):
+        raise FileNotFoundError(f'Папка профиля не найдена: {src_dir}')
+
+    meta_payload = {
+        'format': 'clean_chrome_profile_backup_v1',
+        'app_version': app_version,
+        'backed_up_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+        'source_dir': profile_row['dir'],
+        'display_name': profile_row.get('name') or profile_row['dir'],
+        'email': profile_row.get('email') or '',
+        'was_vault': is_vault,
+        'profile_meta': dict(profile_meta or {}),
+    }
+
+    os.makedirs(os.path.dirname(os.path.abspath(dest_zip)), exist_ok=True)
+    tmp_zip = dest_zip + '.tmp'
+    files_added = 0
+    files_skipped = 0
+
+    try:
+        with zipfile.ZipFile(tmp_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            zf.writestr(BACKUP_META_FILENAME, json.dumps(meta_payload, ensure_ascii=False, indent=2))
+            for root_d, dirnames, filenames in os.walk(src_dir):
+                dirnames[:] = [d for d in dirnames if d.lower() not in SKIP_DIR_NAMES]
+                for fn in filenames:
+                    fn_l = fn.lower()
+                    if any(fn_l.endswith(suf) for suf in SKIP_FILE_SUFFIXES):
+                        files_skipped += 1
+                        continue
+                    full_p = os.path.join(root_d, fn)
+                    rel_p = os.path.relpath(full_p, src_dir)
+                    arc_rel = rel_p if is_vault else os.path.join('Default', rel_p)
+                    arc_name = os.path.join('profile_data', arc_rel).replace('\\', '/')
+                    try:
+                        zf.write(full_p, arc_name)
+                        files_added += 1
+                    except OSError:
+                        files_skipped += 1
+        os.replace(tmp_zip, dest_zip)
+    except Exception:
+        if os.path.exists(tmp_zip):
+            try:
+                os.remove(tmp_zip)
+            except OSError:
+                pass
+        raise
+
+    return {
+        'files_added': files_added,
+        'files_skipped': files_skipped,
+        'size_mb': os.path.getsize(dest_zip) / (1024 * 1024),
+    }
+
+
+def restore_profile_from_zip(zip_path, vaults_root):
+    """Безопасно восстанавливает .zip-бэкап профиля как новый изолированный Сейф (с защитой Zip-Slip)."""
+    if not os.path.exists(zip_path):
+        raise FileNotFoundError(f'Архив не найден: {zip_path}')
+
+    os.makedirs(vaults_root, exist_ok=True)
+    vid = 'vault_' + uuid.uuid4().hex[:8]
+    dest_dir = os.path.join(vaults_root, vid)
+    os.makedirs(dest_dir, exist_ok=True)
+    dest_real = os.path.realpath(dest_dir)
+
+    meta = {}
+    extracted = 0
+    try:
+        with zipfile.ZipFile(zip_path, 'r') as zf:
+            names = zf.namelist()
+            if BACKUP_META_FILENAME in names:
+                try:
+                    meta = json.loads(zf.read(BACKUP_META_FILENAME).decode('utf-8', 'ignore'))
+                except Exception:
+                    meta = {}
+
+            has_prefix = any(n.startswith('profile_data/') or n.startswith('profile_data\\') for n in names)
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                n = info.filename.replace('\\', '/')
+                if n == BACKUP_META_FILENAME:
+                    continue
+                if has_prefix:
+                    if not n.startswith('profile_data/'):
+                        continue
+                    rel = n[len('profile_data/'):]
+                else:
+                    rel = n
+                if not rel or rel.startswith('/') or '..' in rel.split('/'):
+                    continue
+                target_path = os.path.realpath(os.path.join(dest_real, rel))
+                if os.path.commonpath([dest_real, target_path]) != dest_real:
+                    continue
+                os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                with zf.open(info, 'r') as src_f, open(target_path, 'wb') as out_f:
+                    shutil.copyfileobj(src_f, out_f)
+                extracted += 1
+    except Exception:
+        shutil.rmtree(dest_dir, ignore_errors=True)
+        raise
+
+    if extracted == 0:
+        shutil.rmtree(dest_dir, ignore_errors=True)
+        raise RuntimeError('В архиве не найдено файлов профиля Chrome.')
+
+    display_name = (meta.get('display_name') or vid).strip()
+    idx = load_vault_index(vaults_root)
+    idx[vid] = {'id': vid, 'name': display_name, 'created_ts': time.time()}
+    save_vault_index(vaults_root, idx)
+
+    return {
+        'dir': f'vault:{vid}',
+        'vault_id': vid,
+        'user_data_dir': dest_dir,
+        'profile_dir': 'Default',
+        'name': display_name,
+        'email': meta.get('email') or '(Сейф из бэкапа)',
+        'is_vault': True,
+        'restored_meta': dict(meta.get('profile_meta') or {}),
+        'files_extracted': extracted,
+    }

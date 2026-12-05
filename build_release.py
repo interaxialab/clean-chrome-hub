@@ -16,8 +16,11 @@ CORE_FILES = (
     os.path.join('core', '__init__.py'),
     os.path.join('core', 'win_system.py'),
     os.path.join('core', 'win_net.py'),
+    os.path.join('core', 'win_proc.py'),
     os.path.join('core', 'ai_guard.py'),
     os.path.join('core', 'vault_trash.py'),
+    os.path.join('core', 'privacy_shield.py'),
+    os.path.join('core', 'backup_manager.py'),
     os.path.join('core', 'ui_oled.py'),
 )
 
@@ -136,8 +139,11 @@ def build_iexpress_exe(version):
             (os.path.join('core', '__init__.py'), 'core___init__.py'),
             (os.path.join('core', 'win_system.py'), 'core_win_system.py'),
             (os.path.join('core', 'win_net.py'), 'core_win_net.py'),
+            (os.path.join('core', 'win_proc.py'), 'core_win_proc.py'),
             (os.path.join('core', 'ai_guard.py'), 'core_ai_guard.py'),
             (os.path.join('core', 'vault_trash.py'), 'core_vault_trash.py'),
+            (os.path.join('core', 'privacy_shield.py'), 'core_privacy_shield.py'),
+            (os.path.join('core', 'backup_manager.py'), 'core_backup_manager.py'),
             (os.path.join('core', 'ui_oled.py'), 'core_ui_oled.py'),
             ('icon.ico', 'icon.ico'),
             ('README.md', 'README.md'),

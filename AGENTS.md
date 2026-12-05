@@ -6,7 +6,7 @@
 
 ## 1. Назначение проекта
 
-**«Чистый хром» v.1.2.0** (окно приложения — `Чистый хром v.1.2.0`) — универсальная локальная Windows-утилита на Python + Tkinter (без внешних пакетов) в минималистичной теме **Obsidian True OLED** (`core/ui_oled.py`, HiDPI) для безопасной работы с профилями Google Chrome под **любым VPN и IP**.
+**«Чистый хром» v.1.3.0** (окно приложения — `Чистый хром v.1.3.0`) — универсальная локальная Windows-утилита на Python + Tkinter (без внешних пакетов) в минималистичной теме **Obsidian True OLED** (`core/ui_oled.py`, HiDPI) для безопасной работы с профилями Google Chrome под **любым VPN и IP**.
 
 Ключевые возможности:
 1. **Автоподстройка профилей Chrome под любой VPN** — определяет страну, языки (`en-US` + язык страны VPN), `countryid_at_install`, отключает WebRTC UDP и `send_x_geo_header`, патчит `Local State` и `Preferences`, опционально разблокирует встроенный Gemini в Chrome (`Glic`). Никогда не патчит Chrome под заблокированную страну (`RU`, `BY`, `CN`, `KP`, `IR`, `SY`, `CU`).
@@ -24,13 +24,16 @@
 
 ```text
 Чистый хром/
-├── hub.py                  # Главный модуль (APP_VERSION='1.2.0'), Obsidian OLED UI и встроенный watcher
+├── hub.py                  # Главный модуль (APP_VERSION='1.3.0'), Obsidian OLED UI и встроенный watcher
 ├── core/
 │   ├── __init__.py
 │   ├── ui_oled.py          # Obsidian True OLED дизайн-система: токены, HiDPI, OledButton, OledDotPill, ProfileListView
 │   ├── win_system.py       # GeoID, timezone_recovery.json, нативный Win32TrayIcon
 │   ├── win_net.py          # Win32 TUN/VPN адаптеры, поиск VPN-клиентов, VPNGatewayServer (IP_UNICAST_IF)
+│   ├── win_proc.py         # Нативный Win32 поиск chrome.exe (< 3 мс без PowerShell), SingleInstanceGuard + IPC
 │   ├── ai_guard.py         # Win32 CreateToolhelp32Snapshot сторож настольных AI-программ
+│   ├── privacy_shield.py   # Read-only аудит утечек (IPv6, DNS egress, профиль, ОС) + обратимый HKCU user-щит (без UAC)
+│   ├── backup_manager.py   # 1-клик экспорт/импорт настроек (.json) и компактный .zip бэкап/восстановление профилей
 │   └── vault_trash.py      # Изолированные Сейфы и обратимая 30-дневная Корзина
 ├── VERSION                 # Версия релиза (синхронизирована с hub.APP_VERSION)
 ├── icon.ico                # Кастомная OLED-иконка (16/32/48/256px)

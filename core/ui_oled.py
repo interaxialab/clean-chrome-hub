@@ -419,7 +419,8 @@ class ProfileListView(tk.Frame):
         self.on_right_click = on_right_click
 
         self._rows = []
-        self._meta_fn = lambda _d: {'color': 'none', 'note': ''}
+        self._meta_fn = lambda _d: {'color': 'none', 'note': '', 'home_country': ''}
+        self._active_country = ''
         self._selected_idx = -1
         self._hover_idx = -1
 
@@ -449,9 +450,10 @@ class ProfileListView(tk.Frame):
         self.canvas.bind('<Down>', lambda _e: self._move_selection(1))
         self.canvas.bind('<Return>', self._on_return)
 
-    def set_items(self, rows, meta_fn, select_dir=None):
+    def set_items(self, rows, meta_fn, select_dir=None, active_country=''):
         self._rows = list(rows or [])
         self._meta_fn = meta_fn
+        self._active_country = (active_country or '').strip().upper()
         self._hover_idx = -1
         if not self._rows:
             self._selected_idx = -1
@@ -642,7 +644,11 @@ class ProfileListView(tk.Frame):
 
             badge_txt = 'СЕЙФ' if is_vault else row['dir']
             badge_w = self._f_badge.measure(badge_txt) + 14
-            max_primary_w = max(80, w - text_x - right_reserve - badge_w - 14)
+            bound_cc = (meta.get('home_country') or '').strip().upper()
+            bound_mismatch = bool(bound_cc and self._active_country and self._active_country != '?' and bound_cc != self._active_country)
+            bound_txt = f"{bound_cc} ≠ {self._active_country}" if bound_mismatch else bound_cc
+            bound_w = (self._f_badge.measure(bound_txt) + 14 + 6) if bound_txt else 0
+            max_primary_w = max(80, w - text_x - right_reserve - badge_w - bound_w - 14)
             p_draw = self._truncate(self._f_primary, primary_txt, max_primary_w)
             p_w = self._f_primary.measure(p_draw)
 
@@ -657,6 +663,16 @@ class ProfileListView(tk.Frame):
             else:
                 draw_rounded_rect(c, bx1, top_y - 8, bx2, top_y + 8, radius=5, fill='#121620', outline='#1e2536', width=1)
                 c.create_text((bx1 + bx2) / 2, top_y, text=badge_txt, fill=self.tokens['muted'], font=self._f_badge)
+
+            if bound_txt:
+                cx1 = bx2 + 6
+                cx2 = cx1 + self._f_badge.measure(bound_txt) + 14
+                if bound_mismatch:
+                    draw_rounded_rect(c, cx1, top_y - 8, cx2, top_y + 8, radius=5, fill=self.tokens['warn_bg'], outline=self.tokens['warn_border'], width=1)
+                    c.create_text((cx1 + cx2) / 2, top_y, text=bound_txt, fill=self.tokens['warn'], font=self._f_badge)
+                else:
+                    draw_rounded_rect(c, cx1, top_y - 8, cx2, top_y + 8, radius=5, fill='#0c1824', outline='#1b3a54', width=1)
+                    c.create_text((cx1 + cx2) / 2, top_y, text=bound_txt, fill='#7dd3fc', font=self._f_badge)
 
             # Нижняя строка: имя профиля + аккуратная пилюля заметки
             bot_y = y1 + 35

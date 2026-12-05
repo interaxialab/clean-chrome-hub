@@ -252,7 +252,7 @@ class TestCleanChromeHub(unittest.TestCase):
         self.assertEqual(cfg2['profile_meta']['Profile 6']['note'], 'Gemini Pro')
 
     def test_version_icon_and_bat_crlf(self):
-        self.assertEqual(hub.APP_VERSION, '1.2.0')
+        self.assertEqual(hub.APP_VERSION, '1.3.0')
         with open(os.path.join(PROJECT_DIR, 'VERSION'), 'r', encoding='utf-8') as f:
             self.assertEqual(f.read().strip(), hub.APP_VERSION)
         icon_p = os.path.join(PROJECT_DIR, 'icon.ico')
@@ -502,6 +502,96 @@ class TestCleanChromeHub(unittest.TestCase):
         self.assertIn('green', ui_oled.OLED_TAG_COLORS)
         self.assertIn('primary', ui_oled.OledButton.VARIANTS)
         self.assertIn('emerald', ui_oled.OledButton.VARIANTS)
+
+    def test_chrome_v130_hardening_and_privacy_audit(self):
+        from core import privacy_shield
+        jp_reg = hub.build_region_config('JP')
+        args = hub.build_chrome_hardening_args(jp_reg, enable_glic=True, block_quic=True, block_speech_api=True)
+        self.assertIn('--enforce-webrtc-ip-permission-check', args)
+        self.assertIn('--disable-speech-api', args)
+        self.assertIn('--disable-quic', args)
+        self.assertNotIn('--enable-quic', args)
+        disable_flags = [a for a in args if a.startswith('--disable-features=')]
+        self.assertEqual(len(disable_flags), 1)
+        self.assertIn('WinrtGeolocationImplementation', disable_flags[0])
+
+        pdir = os.path.join(self.tmp, 'Default')
+        os.makedirs(pdir, exist_ok=True)
+        with open(os.path.join(pdir, 'Preferences'), 'w', encoding='utf-8') as f:
+            json.dump({
+                'profile': {'content_settings': {'exceptions': {'geolocation': {'https://evil.test': {'setting': 1}}}}},
+                'spellcheck': {'dictionaries': ['ru-RU']},
+                'translate_blocked_languages': ['ru', 'en'],
+            }, f)
+        hub.harden_user_data(None, user_data_dir=self.tmp, target_profile='Default', region=jp_reg, doh_enabled=True)
+
+        audit = privacy_shield.inspect_profile_privacy(self.tmp, profile_dir='Default', target_country='JP')
+        self.assertEqual(audit['level'], 'good')
+        self.assertTrue(audit['webrtc_full_lock'])
+        self.assertTrue(audit['geo_blocked'])
+        self.assertEqual(audit['geo_allow_count'], 0)
+        self.assertTrue(audit['fonts_blocked'])
+        self.assertTrue(audit['bt_blocked'])
+        self.assertTrue(audit['doh_secure'])
+        self.assertTrue(audit['bg_mode_off'])
+        self.assertTrue(audit['dns_prefetch_off'])
+        self.assertEqual(audit['issues'], [])
+
+    def test_core_win_proc_and_single_instance(self):
+        from core import win_proc
+        cmd = win_proc.get_process_cmdline(os.getpid())
+        self.assertTrue(bool(cmd))
+        mutex_name = f'Local\\CleanChromeHub_TestMutex_{os.getpid()}'
+        g1 = win_proc.SingleInstanceGuard(mutex_name)
+        g2 = win_proc.SingleInstanceGuard(mutex_name)
+        try:
+            self.assertTrue(g1.acquire())
+            self.assertFalse(g2.acquire())
+            self.assertTrue(g2.already_running)
+        finally:
+            g2.release()
+            g1.release()
+
+        sig_p = os.path.join(self.tmp, 'ipc.json')
+        self.assertTrue(win_proc.write_ipc_signal(sig_p, {'action': 'show', 'url': 'https://claude.ai'}))
+        got = win_proc.consume_ipc_signal(sig_p)
+        self.assertEqual(got['url'], 'https://claude.ai')
+        self.assertFalse(os.path.exists(sig_p))
+        self.assertEqual(hub._parse_cli_flags(['--startup', '--open-url', 'https://chatgpt.com']), {'open_url': 'https://chatgpt.com', 'startup': True})
+
+    def test_core_backup_manager_settings_and_zip_roundtrip(self):
+        from core import backup_manager, vault_trash
+        cfg_src = {
+            'kill_switch': True,
+            'chrome_doh': True,
+            'block_speech_api': True,
+            'profile_meta': {'Profile 1': {'color': 'blue', 'note': 'JP Pro', 'home_country': 'JP'}},
+        }
+        js_p = os.path.join(self.tmp, 'export.json')
+        backup_manager.export_settings_json(cfg_src, js_p, app_version='1.3.0')
+        merged = backup_manager.import_settings_json(js_p, {'home_tz': 'UTC', 'profile_meta': {}}, merge=True)
+        self.assertEqual(merged['home_tz'], 'UTC')
+        self.assertEqual(merged['profile_meta']['Profile 1']['home_country'], 'JP')
+
+        pdir = self._create_dummy_profile(self.tmp, name='Profile 4')
+        zip_p = os.path.join(self.tmp, 'prof4.zip')
+        res = backup_manager.backup_profile_to_zip(
+            {'dir': 'Profile 4', 'name': 'TestAcc', 'email': 'acc@example.com'},
+            {'color': 'green', 'note': 'Main', 'home_country': 'US'},
+            zip_p, chrome_user_data_dir=self.tmp, app_version='1.3.0',
+        )
+        self.assertGreater(res['files_added'], 0)
+        with zipfile.ZipFile(zip_p, 'r') as zf:
+            names = zf.namelist()
+            self.assertIn('profile_data/Default/Bookmarks', names)
+            self.assertFalse(any('/Cache/' in n or '/Code Cache/' in n for n in names))
+
+        vaults_root = os.path.join(self.tmp, 'restored_vaults')
+        restored = backup_manager.restore_profile_from_zip(zip_p, vaults_root)
+        self.assertTrue(restored['is_vault'])
+        self.assertEqual(restored['restored_meta']['home_country'], 'US')
+        self.assertTrue(os.path.exists(os.path.join(restored['user_data_dir'], 'Default', 'Bookmarks')))
+        self.assertEqual(len(vault_trash.list_vault_profiles(vaults_root)), 1)
 
 
 if __name__ == '__main__':
