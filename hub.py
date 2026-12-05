@@ -161,6 +161,7 @@ from core.ip_checker import (
     parse_cf_warp,
     quick_check_ip,
     quick_check_ip_timed,
+    summarize_proxy_probe,
 )
 from core.privacy_shield import (
     apply_user_shield,
@@ -1024,7 +1025,7 @@ class HubApp:
         all_meta = self.cfg.get('profile_meta') or {}
         m = all_meta.get(pdir)
         if not isinstance(m, dict):
-            return {'color': 'none', 'note': '', 'home_country': '', 'proxy_url': ''}
+            return {'color': 'none', 'note': '', 'home_country': '', 'proxy_url': '', 'pinned': False}
         color = m.get('color', 'none')
         if color not in PROFILE_COLORS:
             color = 'none'
@@ -1032,9 +1033,12 @@ class HubApp:
         if len(hc) != 2 or not hc.isalpha():
             hc = ''
         px = (m.get('proxy_url') or '').strip()
-        return {'color': color, 'note': (m.get('note') or '').strip(), 'home_country': hc, 'proxy_url': px}
+        return {
+            'color': color, 'note': (m.get('note') or '').strip(), 'home_country': hc, 'proxy_url': px,
+            'pinned': m.get('pinned') is True,
+        }
 
-    def _set_profile_meta(self, pdir, color=None, note=None, home_country=None, proxy_url=None):
+    def _set_profile_meta(self, pdir, color=None, note=None, home_country=None, proxy_url=None, pinned=None):
         all_meta = self.cfg.setdefault('profile_meta', {})
         cur = self._get_profile_meta(pdir)
         new_color = cur['color'] if color is None else (color if color in PROFILE_COLORS else 'none')
@@ -1043,7 +1047,8 @@ class HubApp:
         if len(new_hc) != 2 or not new_hc.isalpha():
             new_hc = ''
         new_px = cur['proxy_url'] if proxy_url is None else (proxy_url or '').strip()
-        if new_color == 'none' and not new_note and not new_hc and not new_px:
+        new_pin = cur['pinned'] if pinned is None else bool(pinned)
+        if new_color == 'none' and not new_note and not new_hc and not new_px and not new_pin:
             all_meta.pop(pdir, None)
         else:
             entry = {'color': new_color, 'note': new_note}
@@ -1051,6 +1056,8 @@ class HubApp:
                 entry['home_country'] = new_hc
             if new_px:
                 entry['proxy_url'] = new_px
+            if new_pin:
+                entry['pinned'] = True
             all_meta[pdir] = entry
         save_app_config(self.cfg)
         self.refresh_list(select_dir=pdir)
@@ -1087,6 +1094,7 @@ class HubApp:
         q_raw = '' if getattr(self, '_search_has_placeholder', False) else self.search_var.get()
         q = q_raw.strip().lower()
         self.filtered = []
+        pinned_dirs = set()
         for r in self.profiles:
             meta = self._get_profile_meta(r['dir'])
             ck = meta['color']
@@ -1098,7 +1106,11 @@ class HubApp:
                 hay = f"{r['dir']} {r['email']} {r['name']} {note} {cname} {meta.get('home_country', '')}".lower()
                 if q not in hay:
                     continue
+            if meta.get('pinned'):
+                pinned_dirs.add(r['dir'])
             self.filtered.append(r)
+        # V15-7: закреплённые профили — наверху списка (стабильная сортировка сохраняет порядок внутри групп)
+        self.filtered.sort(key=lambda row: row['dir'] not in pinned_dirs)
 
         active_cc = (self.ip_state or {}).get('ipinfo_country', '')
         self.listbox.set_items(self.filtered, self._get_profile_meta, select_dir=keep_dir, active_country=active_cc)
@@ -1123,6 +1135,11 @@ class HubApp:
         )
         menu.add_separator()
         menu.add_command(label='Изменить метку и заметку...', command=lambda r=target: self.edit_profile_meta_dialog(r))
+        is_pinned = self._get_profile_meta(target['dir']).get('pinned')
+        menu.add_command(
+            label='☆  Открепить' if is_pinned else '★  Закрепить наверху (и в трее)',
+            command=lambda p=target['dir'], v=not is_pinned: self._set_profile_meta(p, pinned=v),
+        )
         menu.add_command(label='Открыть профиль', command=self.launch_selected)
         menu.add_command(label='Открыть ссылку в этом профиле...', command=lambda r=target: self.open_external_link_dialog(target_row=r))
         menu.add_command(label='Сделать ZIP-бэкап профиля...', command=lambda r=target: self.backup_selected_profile_dialog(r))
@@ -1286,8 +1303,8 @@ class HubApp:
 
         dlg = tk.Toplevel(self.root)
         dlg.title(f"Метка, страна и прокси — {target['dir']}")
-        dlg.geometry('540x450')
-        dlg.minsize(490, 420)
+        dlg.geometry('540x480')
+        dlg.minsize(490, 450)
         dlg.configure(bg=THEME['bg'])
         dlg.transient(self.root)
         dlg.grab_set()
@@ -1335,10 +1352,53 @@ class HubApp:
             bg=THEME['bg'], fg=THEME['fg'], font=('Segoe UI', 9), anchor='w'
         ).pack(fill='x', padx=16)
         proxy_var = tk.StringVar(value=cur_meta.get('proxy_url', ''))
+        px_row = tk.Frame(dlg, bg=THEME['bg'])
+        px_row.pack(fill='x', padx=16, pady=(4, 2))
         tk.Entry(
-            dlg, textvariable=proxy_var, bg=THEME['card'], fg='#ffffff', insertbackground='#ffffff',
+            px_row, textvariable=proxy_var, bg=THEME['card'], fg='#ffffff', insertbackground='#ffffff',
             relief='flat', font=(self.fonts['mono'], 9), highlightbackground=THEME['border'], highlightcolor=THEME['accent'], highlightthickness=1
-        ).pack(fill='x', padx=16, pady=(4, 10), ipady=5)
+        ).pack(side='left', fill='x', expand=True, ipady=5)
+        probe_lbl = tk.Label(dlg, text='', bg=THEME['bg'], fg=THEME['fg_sec'], font=('Segoe UI', 8), anchor='w')
+        probe_lbl.pack(fill='x', padx=16, pady=(0, 8))
+        probe_busy = [False]
+
+        def on_probe():
+            if probe_busy[0]:
+                return
+            try:
+                px = normalize_proxy_url(proxy_var.get())
+            except ValueError as e:
+                probe_lbl.config(text=f'✕ {e}', fg=THEME['bad'])
+                return
+            if not px:
+                probe_lbl.config(text='Прокси не задан — профиль пойдёт через VPN / шлюз VPN Guard', fg=THEME['fg_sec'])
+                return
+            probe_busy[0] = True
+            probe_lbl.config(text='Проверяю прокси…', fg=THEME['fg_sec'])
+            masked = bool(self.mask_ip_var.get())
+            leak_hint = proxy_dns_leak_warning(px)
+
+            def worker():
+                t0 = time.monotonic()
+                geo = check_proxy_geo(px, timeout=5)
+                text, level = summarize_proxy_probe(geo, (time.monotonic() - t0) * 1000, mask=masked)
+                if geo and leak_hint and level == 'good':
+                    text, level = text + '  ·  SOCKS4: DNS мимо прокси', 'warn'
+
+                def done():
+                    probe_busy[0] = False
+                    try:
+                        if probe_lbl.winfo_exists():
+                            probe_lbl.config(text=text, fg=THEME.get(level, THEME['fg']))
+                    except tk.TclError:
+                        pass
+                try:
+                    self.root.after(0, done)
+                except Exception:
+                    pass
+            threading.Thread(target=worker, daemon=True).start()
+
+        OledButton(px_row, text='Проверить', command=on_probe, variant='ghost', height=30, padx=12, bg_parent=THEME['bg']).pack(side='left', padx=(8, 0))
 
         tk.Label(dlg, text='Цвет маркировки:', bg=THEME['bg'], fg=THEME['fg'], font=('Segoe UI', 9), anchor='w').pack(fill='x', padx=16, pady=(0, 4))
         sw_holder = tk.Frame(dlg, bg=THEME['bg'])
@@ -1385,8 +1445,19 @@ class HubApp:
 
     def _tray_menu_items(self):
         ai_lbl = f"AI Guard: {'ВКЛ ✓' if self.ai_guard.enabled else 'выкл'}"
+        pinned_items = []
+        for prow in self._pinned_profiles(limit=5):
+            lbl = prow.get('email') if (prow.get('email') and not str(prow.get('email')).startswith('(')) else (prow.get('name') or prow['dir'])
+            lbl = str(lbl)
+            if len(lbl) > 40:
+                lbl = lbl[:39] + '…'
+            pinned_items.append((f'▶  {lbl}', lambda d=prow['dir']: self.root.after(0, lambda: self._quick_launch_from_tray(d))))
+        if pinned_items:
+            pinned_items.append(None)
         return [
             ('Открыть Чистый хром', lambda: self.root.after(0, self.restore_from_tray)),
+            None,
+            *pinned_items,
             (ai_lbl, lambda: self.root.after(0, self._toggle_ai_guard_quick)),
             ('VPN Guard / Адаптеры...', lambda: self.root.after(0, self.show_vpn_guard_dialog)),
             None,
@@ -1394,6 +1465,34 @@ class HubApp:
             None,
             ('Выход', lambda: self.root.after(0, self.exit_app)),
         ]
+
+    def _pinned_profiles(self, limit=5):
+        """Закреплённые профили в порядке списка (для быстрого запуска из трея)."""
+        out = []
+        for r in list(self.profiles or []):
+            if self._get_profile_meta(r['dir']).get('pinned'):
+                out.append(r)
+                if len(out) >= limit:
+                    break
+        return out
+
+    def _quick_launch_from_tray(self, pdir):
+        row = next((r for r in (self.profiles or []) if r['dir'] == pdir), None)
+        self.restore_from_tray()
+        if not row:
+            return
+        self.refresh_list(select_dir=pdir)
+        self.launch_selected(row)
+
+    def _tray_notify(self, title, message, level='info'):
+        """Уведомление Windows от значка трея; IP в тексте уже должен пройти через _disp_ip."""
+        tray = getattr(self, 'tray', None)
+        if tray is None:
+            return False
+        try:
+            return tray.notify(title, message, level)
+        except Exception:
+            return False
 
     def hide_to_tray(self):
         try:
@@ -1466,6 +1565,7 @@ class HubApp:
         self._show_alert_banner(
             f'AI GUARD ЗАБЛОКИРОВАЛ ЗАПУСК {exe_name} — VPN не активен или IP в блокируемой стране! Включите VPN.'
         )
+        self._tray_notify('AI Guard: запуск заблокирован', f'{exe_name} закрыт: VPN не активен или IP в блокируемой стране.', 'warn')
 
     def _toggle_ai_guard_quick(self):
         new_val = not self.ai_guard.enabled
@@ -1564,6 +1664,10 @@ class HubApp:
                 self.restore_home_tz()
             self._show_alert_banner(
                 f'VPN GUARD: туннель {adapter_name} оборвался! Сокетный шлюз мгновенно перекрыл трафик (0 мс) и закрыл Chrome.'
+            )
+            self._tray_notify(
+                'VPN Guard: туннель оборвался',
+                f'{adapter_name}: трафик Chrome перекрыт, браузер закрыт. Переподключите VPN.', 'bad',
             )
             self.active_vpn_adapter = get_best_vpn_adapter()
             self._refresh_protection_layers()
@@ -2031,8 +2135,8 @@ class HubApp:
     def _poll_kill_event(self):
         ev = consume_kill_event()
         if ev:
-            old_ip = ev.get('old_ip', '?')
-            new_ip = ev.get('new_ip', '?')
+            old_ip = self._disp_ip(ev.get('old_ip', '?'))
+            new_ip = self._disp_ip(ev.get('new_ip', '?'))
             old_cc = ev.get('old_country') or '?'
             new_cc = ev.get('new_country') or '?'
             msg = (
@@ -2040,6 +2144,10 @@ class HubApp:
                 f"Все процессы Chrome экстренно закрыты, часовой пояс возвращён."
             )
             self._show_alert_banner(msg)
+            self._tray_notify(
+                'Kill-Switch: Chrome закрыт',
+                f'IP сменился: {old_ip} ({old_cc}) → {new_ip} ({new_cc}). Часовой пояс возвращён.', 'bad',
+            )
             self.refresh_tz_label()
             self.refresh_ip_async()
             try:
@@ -3169,8 +3277,8 @@ class HubApp:
             pyw = sys.executable
         subprocess.Popen([pyw, WATCH_PY, job_path])
 
-    def launch_selected(self):
-        row = self._selected_profile()
+    def launch_selected(self, row=None):
+        row = row or self._selected_profile()
         if not row:
             return
         px, is_custom = self._resolve_profile_proxy_for_check(row)

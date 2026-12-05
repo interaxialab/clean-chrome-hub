@@ -676,6 +676,8 @@ class ProfileListView(tk.Frame):
             letter_c = tag['dot'] if ckey != 'none' else self.tokens['fg_sec']
             c.create_oval(dot_cx - 13, dot_cy - 13, dot_cx + 13, dot_cy + 13, fill=self.tokens['bg'], outline=ring_c, width=1.5)
             c.create_text(dot_cx, dot_cy, text=profile_monogram(primary_txt), fill=letter_c, font=self._f_mono_letter)
+            if meta.get('pinned'):
+                c.create_text(dot_cx + 12, dot_cy - 12, text='★', fill=self.tokens['warn'], font=self._f_badge)
 
             text_x = pad_x + 48
             right_reserve = 92 if (is_sel or is_hov) else 22
