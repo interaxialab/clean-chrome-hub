@@ -1250,6 +1250,68 @@ class TestP2Hardening(unittest.TestCase):
         self.assertNotIn('on_copy_anon()', inspect.getsource(hub.HubApp.show_event_log_dialog).split("'<Return>'", 1)[1])
         self.assertNotIn('refresh_ip_async', inspect.getsource(hub.HubApp.show_ip_details).split("'<Return>'", 1)[1])
 
+    # --- R1: гео и выбор региона для профиля со своим прокси
+    def test_r1_proxy_geo_and_launch_region_resolution(self):
+        from unittest import mock
+        from core import chrome_engine as ce, constants, ip_checker
+
+        # 1. check_proxy_geo с socks5:// разбирает trace + ipinfo.io и передаёт --socks5-hostname
+        trace_jp = b'fl=1\nip=203.0.113.55\nloc=JP\n'
+        ipinfo_jp = b'{"ip":"203.0.113.55","country":"JP","city":"Tokyo","timezone":"Asia/Tokyo"}'
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=[trace_jp, ipinfo_jp]) as m_co:
+            geo = ip_checker.check_proxy_geo('socks5://127.0.0.1:10808', timeout=4)
+        self.assertIsNotNone(geo)
+        self.assertEqual(geo['ip'], '203.0.113.55')
+        self.assertEqual(geo['country'], 'JP')
+        self.assertEqual(geo['iana_tz'], 'Asia/Tokyo')
+        self.assertEqual(geo['city'], 'Tokyo')
+        self.assertIsNone(geo['utc_offset'])
+        cmd_trace = m_co.call_args_list[0][0][0]
+        cmd_info = m_co.call_args_list[1][0][0]
+        self.assertIn('--socks5-hostname', cmd_trace)
+        self.assertEqual(cmd_trace[cmd_trace.index('--socks5-hostname') + 1], '127.0.0.1:10808')
+        self.assertIn('--socks5-hostname', cmd_info)
+
+        # 2. check_proxy_geo с http:// передаёт -x и работает даже если ipinfo упал
+        trace_de = b'ip=198.51.100.88\nloc=DE\n'
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=[trace_de, OSError('timeout')]) as m_co:
+            geo2 = ip_checker.check_proxy_geo('http://127.0.0.1:7890', timeout=3)
+        self.assertIsNotNone(geo2)
+        self.assertEqual(geo2['ip'], '198.51.100.88')
+        self.assertEqual(geo2['country'], 'DE')
+        cmd_http = m_co.call_args_list[0][0][0]
+        self.assertIn('-x', cmd_http)
+        self.assertEqual(cmd_http[cmd_http.index('-x') + 1], 'http://127.0.0.1:7890')
+
+        # 3. Мусорный ответ, исключение или пустой прокси -> None
+        with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=b'not a trace'):
+            self.assertIsNone(ip_checker.check_proxy_geo('socks5://127.0.0.1:10808'))
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=OSError('refused')):
+            self.assertIsNone(ip_checker.check_proxy_geo('socks5://127.0.0.1:10808'))
+        self.assertIsNone(ip_checker.check_proxy_geo(''))
+
+        # 4. Чистая функция resolve_launch_region
+        sys_nl = {'ipinfo_country': 'NL', 'iana_tz': 'Europe/Amsterdam', 'utc_offset': 3600, 'city': 'Amsterdam'}
+        px_jp = {'ip': '203.0.113.55', 'country': 'JP', 'iana_tz': 'Asia/Tokyo', 'utc_offset': 32400, 'city': 'Tokyo'}
+        px_ru = {'ip': '198.51.100.1', 'country': 'RU', 'iana_tz': 'Europe/Moscow', 'utc_offset': 10800, 'city': 'Moscow'}
+
+        reg_jp, fb_jp = ce.resolve_launch_region('AUTO', ip_state=sys_nl, proxy_geo=px_jp)
+        self.assertEqual(reg_jp['country'], 'JP')
+        self.assertEqual(reg_jp['city'], 'Tokyo')
+        self.assertFalse(fb_jp)
+
+        reg_us, fb_us = ce.resolve_launch_region('US', ip_state=sys_nl, proxy_geo=px_jp)
+        self.assertEqual(reg_us['country'], 'US')
+        self.assertFalse(fb_us)
+
+        reg_ru, fb_ru = ce.resolve_launch_region('AUTO', ip_state=sys_nl, proxy_geo=px_ru)
+        self.assertEqual(reg_ru['country'], constants.DEFAULT_SAFE_COUNTRY)
+        self.assertTrue(fb_ru)
+
+        reg_nl, fb_nl = ce.resolve_launch_region('AUTO', ip_state=sys_nl, proxy_geo=None)
+        self.assertEqual(reg_nl['country'], 'NL')
+        self.assertFalse(fb_nl)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

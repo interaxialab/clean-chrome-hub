@@ -20,8 +20,8 @@
 ├── core/
 │   ├── __init__.py
 │   ├── constants.py        # APP_VERSION='1.4.1', пути, COUNTRY_PROFILES, IANA_TO_WINDOWS_TZ, THEME, GITHUB_REPO
-│   ├── chrome_engine.py    # Поиск Chrome, 3x WebRTC/DoH/TTS харденинг, патчинг, профили, normalize_proxy_url, proxy_dns_leak_warning, launch_conflict, collect_tz_status_snapshot, WATCHER_SOURCE
-│   ├── ip_checker.py       # Параллельная проверка IP (включая через прокси профиля), чистоты, Google Terms/One/валюты/YT/Search CAPTCHA и 6 AI (TTFB)
+│   ├── chrome_engine.py    # Поиск Chrome, 3x WebRTC/DoH/TTS харденинг, патчинг, профили, normalize_proxy_url, proxy_dns_leak_warning, launch_conflict, resolve_launch_region, collect_tz_status_snapshot, WATCHER_SOURCE
+│   ├── ip_checker.py       # Параллельная проверка IP, check_proxy_geo (регион прокси профиля), чистоты, Google Terms/One/валюты/YT/Search CAPTCHA и 6 AI (TTFB)
 │   ├── updater.py          # Защищённый автообновлятор GitHub Releases (SHA-256, Zip-Slip/Bomb, backup_prev откат)
 │   ├── event_log.py        # Кольцевой JSONL журнал событий + anonymize_text + анонимный отчёт для чата/Issues
 │   ├── ui_oled.py          # Obsidian True OLED дизайн-система: токены, HiDPI, OledButton (Tab/Enter/Space), OledDotPill, ProfileListView

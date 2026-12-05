@@ -65,6 +65,61 @@ def quick_check_ip(timeout=2, proxy=''):
     return None, ''
 
 
+def check_proxy_geo(proxy, timeout=4):
+    """Определяет внешний IP и геолокацию через заданный прокси профиля.
+
+    Использует только уже применяемые в Хабе сервисы: Cloudflare trace и ipinfo.io/json.
+    Возвращает {'ip', 'country', 'iana_tz', 'utc_offset', 'city'} или None при сбое/мусоре."""
+    proxy_args = build_curl_proxy_args(proxy)
+    if not proxy_args:
+        return None
+    try:
+        trace_cmd = ['curl.exe', '-s', '--max-time', str(timeout)] + proxy_args + ['https://1.1.1.1/cdn-cgi/trace']
+        trace_raw = subprocess.check_output(
+            trace_cmd,
+            stderr=subprocess.DEVNULL, creationflags=0x08000000,
+        ).decode('utf-8', 'ignore').strip()
+    except Exception:
+        return None
+    tr = _parse_cf_trace(trace_raw)
+    ip = (tr.get('ip') or '').strip()
+    if not _valid_ip_str(ip):
+        return None
+    country = (tr.get('loc') or '').strip().upper()
+    iana_tz = ''
+    city = ''
+    utc_offset = None
+
+    try:
+        geo_cmd = ['curl.exe', '-s', '--max-time', str(timeout)] + proxy_args + ['https://ipinfo.io/json']
+        geo_raw = subprocess.check_output(
+            geo_cmd,
+            stderr=subprocess.DEVNULL, creationflags=0x08000000,
+        ).decode('utf-8', 'ignore').strip()
+        if geo_raw.startswith('{'):
+            info = json.loads(geo_raw)
+            if isinstance(info, dict):
+                info_cc = (info.get('country') or '').strip().upper()
+                if (len(country) != 2 or not country.isalpha() or country == 'XX') and len(info_cc) == 2 and info_cc.isalpha():
+                    country = info_cc
+                iana_tz = str(info.get('timezone') or '').strip()
+                city = str(info.get('city') or '').strip()
+                if isinstance(info.get('offset'), (int, float)):
+                    utc_offset = info.get('offset')
+    except Exception:
+        pass
+
+    if len(country) != 2 or not country.isalpha() or country == 'XX':
+        return None
+    return {
+        'ip': ip,
+        'country': country,
+        'iana_tz': iana_tz,
+        'utc_offset': utc_offset,
+        'city': city,
+    }
+
+
 def _curl_request(url, method='GET', headers=None, data=None, follow=True, timeout=5):
     ua = get_chrome_user_agent()
     cmd = ['curl.exe', '-s', '-i', '--max-time', str(timeout), '-A', ua]

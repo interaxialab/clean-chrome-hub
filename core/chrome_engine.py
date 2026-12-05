@@ -566,6 +566,39 @@ def build_region_config(country_code='JP', iana_tz=None, utc_offset=None, city=N
     }
 
 
+def resolve_launch_region(mode, ip_state=None, proxy_geo=None):
+    """Вычисляет целевой регион запуска (region_cfg, is_fallback).
+
+    Приоритет:
+    1. Ручной выбор региона (mode != 'AUTO') всегда главнее.
+    2. В режиме AUTO при наличии proxy_geo (пользовательский прокси профиля) регион берётся из него
+       (страны из BLOCKED_AI_COUNTRIES -> DEFAULT_SAFE_COUNTRY).
+    3. Иначе в режиме AUTO регион берётся из системного ip_state (или DEFAULT_SAFE_COUNTRY)."""
+    m = (mode or 'AUTO').strip().upper()
+    if m and m != 'AUTO':
+        return build_region_config(m), False
+    if proxy_geo is not None:
+        cc = (proxy_geo.get('country') or '').strip().upper()
+        if len(cc) == 2 and cc.isalpha() and cc not in BLOCKED_AI_COUNTRIES:
+            return build_region_config(
+                cc,
+                iana_tz=proxy_geo.get('iana_tz'),
+                utc_offset=proxy_geo.get('utc_offset'),
+                city=proxy_geo.get('city'),
+            ), False
+        return build_region_config(DEFAULT_SAFE_COUNTRY), True
+    if ip_state:
+        cc = (ip_state.get('ipinfo_country') or '').strip().upper()
+        if len(cc) == 2 and cc.isalpha() and cc not in BLOCKED_AI_COUNTRIES:
+            return build_region_config(
+                cc,
+                iana_tz=ip_state.get('iana_tz'),
+                utc_offset=ip_state.get('utc_offset'),
+                city=ip_state.get('city'),
+            ), False
+    return build_region_config(DEFAULT_SAFE_COUNTRY), True
+
+
 _BOOL_CONFIG_KEYS = (
     'sync_win_geoid', 'kill_switch', 'vpn_guard', 'ai_guard_enabled',
     'glic_enabled', 'chrome_doh', 'block_speech_api',
