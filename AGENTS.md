@@ -6,7 +6,7 @@
 
 ## 1. Назначение проекта
 
-**«Чистый хром» v.1.1.0** (окно приложения — `Чистый хром v.1.1.0 — Universal AI Hub`) — универсальная локальная Windows-утилита на Python + Tkinter (без внешних пакетов) в теме **True Dark OLED** для безопасной работы с профилями Google Chrome под **любым VPN и IP**.
+**«Чистый хром» v.1.2.0** (окно приложения — `Чистый хром v.1.2.0`) — универсальная локальная Windows-утилита на Python + Tkinter (без внешних пакетов) в минималистичной теме **Obsidian True OLED** (`core/ui_oled.py`, HiDPI) для безопасной работы с профилями Google Chrome под **любым VPN и IP**.
 
 Ключевые возможности:
 1. **Автоподстройка профилей Chrome под любой VPN** — определяет страну, языки (`en-US` + язык страны VPN), `countryid_at_install`, отключает WebRTC UDP и `send_x_geo_header`, патчит `Local State` и `Preferences`, опционально разблокирует встроенный Gemini в Chrome (`Glic`). Никогда не патчит Chrome под заблокированную страну (`RU`, `BY`, `CN`, `KP`, `IR`, `SY`, `CU`).
@@ -24,9 +24,10 @@
 
 ```text
 Чистый хром/
-├── hub.py                  # Главный модуль (APP_VERSION='1.1.0'), OLED UI и встроенный watcher
+├── hub.py                  # Главный модуль (APP_VERSION='1.2.0'), Obsidian OLED UI и встроенный watcher
 ├── core/
 │   ├── __init__.py
+│   ├── ui_oled.py          # Obsidian True OLED дизайн-система: токены, HiDPI, OledButton, OledDotPill, ProfileListView
 │   ├── win_system.py       # GeoID, timezone_recovery.json, нативный Win32TrayIcon
 │   ├── win_net.py          # Win32 TUN/VPN адаптеры, поиск VPN-клиентов, VPNGatewayServer (IP_UNICAST_IF)
 │   ├── ai_guard.py         # Win32 CreateToolhelp32Snapshot сторож настольных AI-программ

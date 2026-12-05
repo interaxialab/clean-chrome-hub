@@ -252,7 +252,7 @@ class TestCleanChromeHub(unittest.TestCase):
         self.assertEqual(cfg2['profile_meta']['Profile 6']['note'], 'Gemini Pro')
 
     def test_version_icon_and_bat_crlf(self):
-        self.assertEqual(hub.APP_VERSION, '1.1.0')
+        self.assertEqual(hub.APP_VERSION, '1.2.0')
         with open(os.path.join(PROJECT_DIR, 'VERSION'), 'r', encoding='utf-8') as f:
             self.assertEqual(f.read().strip(), hub.APP_VERSION)
         icon_p = os.path.join(PROJECT_DIR, 'icon.ico')
@@ -494,6 +494,14 @@ class TestCleanChromeHub(unittest.TestCase):
         self.assertEqual(hub._parse_cli_open_url(['--open-url', 'https://chatgpt.com']), 'https://chatgpt.com')
         self.assertEqual(hub._parse_cli_open_url(['--open-url=https://claude.ai']), 'https://claude.ai')
         self.assertEqual(hub._parse_cli_open_url([]), '')
+
+    def test_core_ui_oled_tokens_and_headless_widgets(self):
+        from core import ui_oled
+        self.assertEqual(ui_oled.OLED_TOKENS['bg'], '#000000')
+        self.assertIn('accent', ui_oled.OLED_TOKENS)
+        self.assertIn('green', ui_oled.OLED_TAG_COLORS)
+        self.assertIn('primary', ui_oled.OledButton.VARIANTS)
+        self.assertIn('emerald', ui_oled.OledButton.VARIANTS)
 
 
 if __name__ == '__main__':

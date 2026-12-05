@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from tkinter import messagebox, ttk
 
-APP_VERSION = '1.1.0'
+APP_VERSION = '1.2.0'
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
@@ -32,6 +32,17 @@ from core.ai_guard import (
     is_protected_process,
     normalize_guard_apps,
     sanitize_exe_name,
+)
+from core.ui_oled import (
+    OLED_TAG_COLORS,
+    OLED_TOKENS,
+    OledButton,
+    OledDotPill,
+    ProfileListView,
+    configure_oled_ttk_styles,
+    enable_hidpi,
+    make_oled_menu,
+    resolve_fonts,
 )
 from core.vault_trash import (
     create_vault_profile,
@@ -99,33 +110,35 @@ KNOWN_CURRENCIES = {
 DEFAULT_SAFE_COUNTRY = 'US'
 
 THEME = {
-    'bg': '#000000',
-    'card': '#09090b',
-    'surface': '#111115',
-    'border': '#1e1e24',
-    'btn': '#16161c',
-    'btn_alt': '#121218',
-    'btn_hover': '#22222c',
-    'fg': '#f5f5f7',
-    'muted': '#8e8e93',
-    'accent': '#0a84ff',
-    'good': '#30d158',
-    'warn': '#ff9f0a',
-    'bad': '#ff453a',
-    'badge_good_bg': '#071c0e',
-    'badge_warn_bg': '#1f1505',
-    'badge_bad_bg': '#24080b',
+    'bg': OLED_TOKENS['bg'],
+    'card': OLED_TOKENS['card'],
+    'surface': OLED_TOKENS['surface'],
+    'border': OLED_TOKENS['border'],
+    'border_strong': OLED_TOKENS['border_strong'],
+    'btn': OLED_TOKENS['btn'],
+    'btn_alt': OLED_TOKENS['btn_alt'],
+    'btn_hover': OLED_TOKENS['btn_hover'],
+    'fg': OLED_TOKENS['fg'],
+    'fg_sec': OLED_TOKENS['fg_sec'],
+    'muted': OLED_TOKENS['muted'],
+    'accent': OLED_TOKENS['accent'],
+    'accent_fg': OLED_TOKENS['accent_fg'],
+    'good': OLED_TOKENS['good'],
+    'warn': OLED_TOKENS['warn'],
+    'bad': OLED_TOKENS['bad'],
+    'badge_good_bg': OLED_TOKENS['good_bg'],
+    'badge_warn_bg': OLED_TOKENS['warn_bg'],
+    'badge_bad_bg': OLED_TOKENS['bad_bg'],
 }
 
 PROFILE_COLORS = {
-    'none': {'name': 'Без цвета', 'bg': '#09090b', 'fg': '#f5f5f7', 'dot': '#48484a'},
-    'green': {'name': 'Зелёный', 'bg': '#061c0f', 'fg': '#4ade80', 'dot': '#30d158'},
-    'blue': {'name': 'Синий', 'bg': '#06162b', 'fg': '#60a5fa', 'dot': '#0a84ff'},
-    'yellow': {'name': 'Жёлтый', 'bg': '#1c1704', 'fg': '#fde047', 'dot': '#ffd60a'},
-    'orange': {'name': 'Оранжевый', 'bg': '#211205', 'fg': '#fb923c', 'dot': '#ff9f0a'},
-    'red': {'name': 'Красный', 'bg': '#24080b', 'fg': '#f87171', 'dot': '#ff453a'},
-    'purple': {'name': 'Фиолетовый', 'bg': '#180b29', 'fg': '#c084fc', 'dot': '#bf5af2'},
-    'cyan': {'name': 'Бирюзовый', 'bg': '#051d21', 'fg': '#22d3ee', 'dot': '#32d4e6'},
+    k: {
+        'name': v['label'],
+        'bg': v['pill_bg'],
+        'fg': v['pill_fg'],
+        'dot': v['dot'],
+    }
+    for k, v in OLED_TAG_COLORS.items()
 }
 PROFILE_COLOR_ORDER = ('none', 'green', 'blue', 'yellow', 'orange', 'red', 'purple', 'cyan')
 
@@ -147,10 +160,10 @@ def apply_oled_titlebar(win):
         val_dark = ctypes.c_int(1)
         for attr in (20, 19):
             dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val_dark), ctypes.sizeof(val_dark))
-        # DWMWA_CAPTION_COLOR = 35 (pure OLED black #000000), DWMWA_BORDER_COLOR = 34 (#1e1e24)
+        # DWMWA_CAPTION_COLOR = 35 (pure OLED black #000000), DWMWA_BORDER_COLOR = 34 (#1a1f2c)
         cap_color = ctypes.c_int(0x00000000)
         dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(cap_color), ctypes.sizeof(cap_color))
-        brd_color = ctypes.c_int(0x00241E1E)
+        brd_color = ctypes.c_int(0x002C1F1A)
         dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(brd_color), ctypes.sizeof(brd_color))
     except Exception:
         pass
@@ -2062,10 +2075,11 @@ def download_and_apply_update(update_info, target_dir=APP_DIR):
 class HubApp:
     def __init__(self, root, pending_url=None):
         self.root = root
-        self.root.title(f'Чистый хром v.{APP_VERSION} — Universal AI Hub')
-        self.root.geometry('960x760')
-        self.root.minsize(880, 650)
+        self.root.title(f'Чистый хром v.{APP_VERSION}')
+        self.root.geometry('980x740')
+        self.root.minsize(880, 620)
         self.root.configure(bg=THEME['bg'])
+        self.fonts = resolve_fonts(self.root)
         apply_oled_titlebar(self.root)
 
         self.cfg = load_app_config()
@@ -2229,11 +2243,11 @@ class HubApp:
         mode = self._selected_region_mode()
         if mode == 'AUTO':
             if is_fallback:
-                btn_txt = f"Открыть профиль (Авто: нет VPN / {reg['country']})"
+                btn_txt = f"▶  Открыть профиль · нет VPN ({reg['country']})"
             else:
-                btn_txt = f"Открыть профиль (Авто: {reg['country']} — {reg['name']})"
+                btn_txt = f"▶  Открыть профиль · {reg['country']} ({reg['name']})"
         else:
-            btn_txt = f"Открыть профиль ({reg['country']} — {reg['name']})"
+            btn_txt = f"▶  Открыть профиль · {reg['country']} ({reg['name']})"
         self.launch_btn.config(text=btn_txt)
 
     def _build_ui(self):
@@ -2241,389 +2255,407 @@ class HubApp:
         card = THEME['card']
         surface = THEME['surface']
         border = THEME['border']
-        btn_bg = THEME['btn']
-        btn_alt = THEME['btn_alt']
         fg = THEME['fg']
+        fg_sec = THEME['fg_sec']
         muted = THEME['muted']
         accent = THEME['accent']
+        f_ui = self.fonts['ui']
+        f_disp = self.fonts['display']
+        f_mono = self.fonts['mono']
 
-        style = ttk.Style()
-        try:
-            style.theme_use('clam')
-        except Exception:
-            pass
-        style.configure(
-            'Dark.TCombobox',
-            fieldbackground=card,
-            background=btn_bg,
-            foreground='#ffffff',
-            arrowcolor='#ffffff',
-            bordercolor=border,
-            darkcolor=border,
-            lightcolor=border,
-            selectbackground=card,
-            selectforeground='#ffffff',
-            padding=(8, 4),
-        )
-        style.map(
-            'Dark.TCombobox',
-            fieldbackground=[('readonly', card), ('active', surface), ('disabled', '#050507')],
-            foreground=[('readonly', '#ffffff'), ('active', '#ffffff')],
-            background=[('readonly', btn_bg), ('active', THEME['btn_hover'])],
-            selectbackground=[('readonly', card)],
-            selectforeground=[('readonly', '#ffffff')],
-        )
-        style.configure(
-            'OLED.Vertical.TScrollbar',
-            gripcount=0,
-            background='#222228',
-            darkcolor='#09090b',
-            lightcolor='#09090b',
-            troughcolor='#050507',
-            bordercolor='#050507',
-            arrowcolor='#636366',
-            relief='flat',
-        )
-        style.map(
-            'OLED.Vertical.TScrollbar',
-            background=[('active', '#32323c'), ('pressed', '#454552')],
-        )
-        self.root.option_add('*TCombobox*Listbox.background', card)
-        self.root.option_add('*TCombobox*Listbox.foreground', fg)
-        self.root.option_add('*TCombobox*Listbox.selectBackground', accent)
-        self.root.option_add('*TCombobox*Listbox.selectForeground', '#ffffff')
-        self.root.option_add('*TCombobox*Listbox.font', ('Segoe UI', 9))
+        configure_oled_ttk_styles(self.root, self.fonts, OLED_TOKENS)
 
-        top = tk.Frame(self.root, bg=card, padx=14, pady=10, highlightbackground=border, highlightthickness=1)
-        top.pack(fill='x', padx=14, pady=(14, 8))
+        # === ЗОНА 1: Минималистичная шапка на чистом OLED-чёрном ===
+        header = tk.Frame(self.root, bg=bg)
+        header.pack(fill='x', padx=18, pady=(14, 10))
 
-        top_row1 = tk.Frame(top, bg=card)
-        top_row1.pack(fill='x')
+        brand = tk.Frame(header, bg=bg)
+        brand.pack(side='left')
+        b_dot = tk.Canvas(brand, width=10, height=10, bg=bg, highlightthickness=0, bd=0)
+        b_dot.create_oval(1, 1, 9, 9, fill=accent, outline='')
+        b_dot.pack(side='left', padx=(0, 8), pady=(2, 0))
+        tk.Label(
+            brand, text='Чистый хром', bg=bg, fg=fg,
+            font=(f_disp, 13, 'bold'),
+        ).pack(side='left')
+        tk.Label(
+            brand, text=f'v{APP_VERSION}', bg=card, fg=muted,
+            font=(f_mono, 8, 'bold'), padx=6, pady=2,
+            highlightbackground=border, highlightthickness=1,
+        ).pack(side='left', padx=(9, 0), pady=(2, 0))
 
-        tk.Button(
-            top_row1, text='Обновить IP', command=self.refresh_ip_async,
-            bg=btn_bg, fg=fg, activebackground=THEME['btn_hover'], activeforeground='#ffffff',
-            relief='flat', padx=10, pady=4, font=('Segoe UI', 9)
+        nav = tk.Frame(header, bg=bg)
+        nav.pack(side='right')
+        OledButton(
+            nav, text='В трей', command=self.hide_to_tray,
+            variant='subtle', height=28, radius=7, padx=10, font=(f_ui, 8), bg_parent=bg,
         ).pack(side='right')
-        tk.Button(
-            top_row1, text='Подробнее', command=self.show_ip_details,
-            bg=btn_alt, fg=muted, activebackground=THEME['btn_hover'], activeforeground='#ffffff',
-            relief='flat', padx=10, pady=4, font=('Segoe UI', 9)
+        OledButton(
+            nav, text='Telegram', command=self.open_telegram_chat,
+            variant='subtle', height=28, radius=7, padx=10, font=(f_ui, 8), bg_parent=bg,
+        ).pack(side='right', padx=(0, 4))
+        OledButton(
+            nav, text='Руководство', command=self.show_guide,
+            variant='subtle', height=28, radius=7, padx=10, font=(f_ui, 8), bg_parent=bg,
+        ).pack(side='right', padx=(0, 4))
+        OledButton(
+            nav, text='Подробнее', command=self.show_ip_details,
+            variant='subtle', height=28, radius=7, padx=10, font=(f_ui, 8), bg_parent=bg,
+        ).pack(side='right', padx=(0, 4))
+        OledButton(
+            nav, text='↻ Обновить IP', command=self.refresh_ip_async,
+            variant='ghost', height=28, radius=7, padx=11, font=(f_ui, 8, 'bold'), bg_parent=bg,
         ).pack(side='right', padx=(0, 6))
 
+        # === ЗОНА 2: Единая Obsidian Bento-карточка сети, AI и слоёв защиты ===
+        self.status_card = tk.Frame(
+            self.root, bg=card, padx=16, pady=12,
+            highlightbackground=border, highlightthickness=1,
+        )
+        self.status_card.pack(fill='x', padx=18, pady=(0, 10))
+
+        net_row = tk.Frame(self.status_card, bg=card)
+        net_row.pack(fill='x')
+
+        self.ip_dot = tk.Canvas(net_row, width=10, height=10, bg=card, highlightthickness=0, bd=0)
+        self._ip_dot_id = self.ip_dot.create_oval(1, 1, 9, 9, fill=THEME['warn'], outline='')
+        self.ip_dot.pack(side='left', padx=(0, 9), pady=(1, 0))
+
         self.vpn_lbl = tk.Label(
-            top_row1, text='Проверка IP, чистоты и доступности нейронок...',
-            bg=card, fg=THEME['warn'], font=('Segoe UI', 10, 'bold'), anchor='w'
+            net_row, text='Проверка IP, геолокации Google и нейросетей...',
+            bg=card, fg=fg, font=(f_ui, 10, 'bold'), anchor='w',
         )
         self.vpn_lbl.pack(side='left', fill='x', expand=True, padx=(0, 10))
 
+        OledButton(
+            net_row, text='Корзина', command=self.show_trash_dialog,
+            variant='ghost', height=26, radius=7, padx=10, font=(f_ui, 8, 'bold'), bg_parent=card,
+        ).pack(side='right')
+        self.trash_btn = net_row.winfo_children()[-1]
+
+        OledButton(
+            net_row, text='Ссылка', command=self.open_external_link_dialog,
+            variant='ghost', height=26, radius=7, padx=10, font=(f_ui, 8, 'bold'), bg_parent=card,
+        ).pack(side='right', padx=(0, 5))
+
+        OledButton(
+            net_row, text='VPN', command=self.show_vpn_guard_dialog,
+            variant='accent_soft', height=26, radius=7, padx=11, font=(f_ui, 8, 'bold'), bg_parent=card,
+        ).pack(side='right', padx=(0, 5))
+
         self.clean_lbl = tk.Label(
-            top, text='Чистота IP: проверяется...',
-            bg=card, fg=muted, font=('Segoe UI', 9), anchor='w'
+            self.status_card, text='Анализ чистоты IP, Google Terms, Google One и капчи Search...',
+            bg=card, fg=fg_sec, font=(f_ui, 9), anchor='w',
         )
-        self.clean_lbl.pack(fill='x', pady=(4, 2))
+        self.clean_lbl.pack(fill='x', padx=(19, 0), pady=(3, 1))
 
         self.geo_tz_lbl = tk.Label(
-            top, text='Часовой пояс VPN: определяется...',
-            bg=card, fg=muted, font=('Segoe UI', 9), anchor='w'
+            self.status_card, text='Определение часового пояса VPN...',
+            bg=card, fg=muted, font=(f_ui, 8), anchor='w',
         )
-        self.geo_tz_lbl.pack(fill='x', pady=(0, 6))
+        self.geo_tz_lbl.pack(fill='x', padx=(19, 0), pady=(0, 8))
 
-        badges_row = tk.Frame(top, bg=card)
-        badges_row.pack(fill='x')
-        tk.Button(
-            badges_row, text='Руководство', command=self.show_guide,
-            bg='#09192e', fg='#60a5fa', activebackground='#0f294a', activeforeground='#93c5fd',
-            relief='flat', padx=10, pady=3, font=('Segoe UI', 8, 'bold'), cursor='hand2'
-        ).pack(side='right')
-        tk.Button(
-            badges_row, text='Чат TG', command=self.open_telegram_chat,
-            bg='#082330', fg='#38bdf8', activebackground='#0d3447', activeforeground='#7dd3fc',
-            relief='flat', padx=10, pady=3, font=('Segoe UI', 8, 'bold'), cursor='hand2'
-        ).pack(side='right', padx=(0, 6))
+        # Тонкий hairline-разделитель внутри Bento-карточки
+        tk.Frame(self.status_card, bg='#141925', height=1).pack(fill='x', pady=(0, 9))
 
+        # Ряд статус-капсул AI-сервисов
+        svc_row = tk.Frame(self.status_card, bg=card)
+        svc_row.pack(fill='x', pady=(0, 7))
+        tk.Label(svc_row, text='AI', bg=card, fg=muted, font=(f_mono, 8, 'bold'), width=7, anchor='w').pack(side='left')
         for key, title in (
-            ('google', 'Google AI'),
+            ('google', 'Google'),
             ('chatgpt', 'ChatGPT'),
             ('claude', 'Claude'),
             ('grok', 'Grok'),
             ('perplexity', 'Perplexity'),
             ('mistral', 'Mistral'),
         ):
-            lbl = tk.Label(
-                badges_row, text=f'{title}: ...', bg='#000000', fg=muted,
-                font=('Segoe UI', 9, 'bold'), padx=8, pady=3, cursor='hand2',
-                highlightbackground=border, highlightthickness=1
+            pill = OledDotPill(
+                svc_row, text=f'{title} · …', dot_color=muted,
+                command=self.show_ip_details, bg_parent=card, height=25, font=(f_ui, 8, 'bold'), padx=9,
             )
-            lbl.pack(side='left', padx=(0, 6))
-            lbl.bind('<Button-1>', lambda _e: self.show_ip_details())
-            self.service_badges[key] = lbl
+            pill.pack(side='left', padx=(0, 6))
+            self.service_badges[key] = (title, pill)
 
-        self.alert_frame = tk.Frame(self.root, bg='#2b070c', padx=12, pady=8, highlightbackground='#6e1420', highlightthickness=1)
-        self.alert_lbl = tk.Label(
-            self.alert_frame, text='', bg='#2b070c', fg='#ffd6d6',
-            font=('Segoe UI', 9, 'bold'), anchor='w', justify='left'
-        )
-        self.alert_lbl.pack(side='left', fill='x', expand=True)
-        tk.Button(
-            self.alert_frame, text='Скрыть', command=self._hide_alert_banner,
-            bg='#1a0508', fg='#ffd6d6', relief='flat', padx=8, pady=2, font=('Segoe UI', 8)
-        ).pack(side='right')
-
-        self.chrome_upd_frame = tk.Frame(self.root, bg='#1f1505', padx=12, pady=7, highlightbackground='#5c3d0c', highlightthickness=1)
-        tk.Label(
-            self.chrome_upd_frame,
-            text='Chrome скачал обновление (new_chrome.exe) — чтобы применить его безопасно, закройте Chrome и откройте профиль снова через Хаб.',
-            bg='#1f1505', fg='#fde047', font=('Segoe UI', 8, 'bold'), anchor='w', justify='left'
-        ).pack(side='left', fill='x', expand=True)
-        tk.Button(
-            self.chrome_upd_frame, text='Скрыть', command=self._dismiss_chrome_upd_banner,
-            bg='#140e03', fg='#fde047', relief='flat', padx=8, pady=2, font=('Segoe UI', 8)
-        ).pack(side='right')
-
-        self.app_upd_frame = tk.Frame(self.root, bg='#062112', padx=12, pady=7, highlightbackground='#165b33', highlightthickness=1)
-        self.app_upd_lbl = tk.Label(
-            self.app_upd_frame, text='', bg='#062112', fg='#4ade80',
-            font=('Segoe UI', 9, 'bold'), anchor='w', justify='left'
-        )
-        self.app_upd_lbl.pack(side='left', fill='x', expand=True)
-        tk.Button(
-            self.app_upd_frame, text='Позже', command=self._hide_app_upd_banner,
-            bg='#091910', fg='#8e8e93', relief='flat', padx=8, pady=2, font=('Segoe UI', 8)
-        ).pack(side='right')
-        tk.Button(
-            self.app_upd_frame, text='Обновить сейчас', command=lambda: self.update_info and self._show_update_dialog(self.update_info),
-            bg='#1c7c38', fg='#ffffff', activebackground='#249946', activeforeground='#ffffff',
-            relief='flat', padx=10, pady=2, font=('Segoe UI', 8, 'bold'), cursor='hand2'
-        ).pack(side='right', padx=(0, 6))
-
-        # Компактная матрица слоёв защиты + быстрые инструменты (VPN, Ссылка, Корзина)
-        layers_bar = tk.Frame(self.root, bg=card, padx=10, pady=6, highlightbackground=border, highlightthickness=1)
-        layers_bar.pack(fill='x', padx=14, pady=(0, 8))
-
-        tk.Button(
-            layers_bar, text='Корзина', command=self.show_trash_dialog,
-            bg=btn_alt, fg=muted, activebackground=THEME['btn_hover'], activeforeground='#ffffff',
-            relief='flat', padx=8, pady=2, font=('Segoe UI', 8, 'bold'), cursor='hand2'
-        ).pack(side='right')
-        self.trash_btn = layers_bar.winfo_children()[-1]
-
-        tk.Button(
-            layers_bar, text='Ссылка', command=self.open_external_link_dialog,
-            bg=btn_alt, fg='#60a5fa', activebackground=THEME['btn_hover'], activeforeground='#ffffff',
-            relief='flat', padx=8, pady=2, font=('Segoe UI', 8, 'bold'), cursor='hand2'
-        ).pack(side='right', padx=(0, 5))
-
-        tk.Button(
-            layers_bar, text='VPN', command=self.show_vpn_guard_dialog,
-            bg='#09192e', fg='#38bdf8', activebackground='#0f294a', activeforeground='#7dd3fc',
-            relief='flat', padx=8, pady=2, font=('Segoe UI', 8, 'bold'), cursor='hand2'
-        ).pack(side='right', padx=(0, 5))
-
-        tk.Label(layers_bar, text='Слои:', bg=card, fg=muted, font=('Segoe UI', 8, 'bold')).pack(side='left', padx=(0, 6))
+        # Ряд кликабельных слоёв защиты
+        layer_row = tk.Frame(self.status_card, bg=card)
+        layer_row.pack(fill='x')
+        tk.Label(layer_row, text='ЗАЩИТА', bg=card, fg=muted, font=(f_mono, 8, 'bold'), width=7, anchor='w').pack(side='left')
         for lkey, ltitle, lcmd in (
-            ('webrtc', 'WebRTC', self._explain_static_layers),
-            ('tz', 'Пояс ОС', self._explain_static_layers),
-            ('geoid', 'Регион ОС', self._toggle_geo_sync),
-            ('lang', 'Язык/Гео', self._explain_static_layers),
-            ('ks', 'Kill-Switch', self._toggle_ks_pill),
             ('vpnguard', 'VPN Guard', self.show_vpn_guard_dialog),
+            ('ks', 'Kill-Switch', self._toggle_ks_pill),
             ('aiguard', 'AI Guard', self.show_ai_guard_dialog),
+            ('geoid', 'Регион ОС', self._toggle_geo_sync),
+            ('webrtc', 'WebRTC · Пояс · Язык', self._explain_static_layers),
         ):
-            pl = tk.Label(
-                layers_bar, text=ltitle, bg='#000000', fg=muted,
-                font=('Segoe UI', 8, 'bold'), padx=6, pady=2, cursor='hand2',
-                highlightbackground=border, highlightthickness=1
+            pl = OledDotPill(
+                layer_row, text=ltitle, dot_color=muted,
+                command=lcmd, bg_parent=card, height=25, font=(f_ui, 8, 'bold'), padx=9,
             )
-            pl.pack(side='left', padx=(0, 4))
-            pl.bind('<Button-1>', lambda _e, fn=lcmd: fn())
+            pl.pack(side='left', padx=(0, 6))
             self.layer_badges[lkey] = pl
 
-        mid_ctrl = tk.Frame(self.root, bg=bg)
-        mid_ctrl.pack(fill='x', padx=14, pady=(0, 6))
-
-        tk.Label(mid_ctrl, text='Поиск:', bg=bg, fg=muted, font=('Segoe UI', 10)).pack(side='left')
-        ent = tk.Entry(
-            mid_ctrl, textvariable=self.search_var, bg=card, fg=fg, insertbackground=fg,
-            relief='flat', font=('Segoe UI', 10), highlightbackground=border, highlightcolor=accent, highlightthickness=1
+        # Контекстные баннеры (скрыты по умолчанию, появляются только при событиях)
+        self.alert_frame = tk.Frame(
+            self.root, bg=THEME['badge_bad_bg'], padx=14, pady=8,
+            highlightbackground=OLED_TOKENS['bad_border'], highlightthickness=1,
         )
-        ent.pack(side='left', fill='x', expand=True, padx=(8, 12), ipady=4)
-
-        tk.Label(mid_ctrl, text='Регион:', bg=bg, fg=fg, font=('Segoe UI', 9, 'bold')).pack(side='left')
-        self.region_cb = ttk.Combobox(
-            mid_ctrl, textvariable=self.region_var, state='readonly', width=22,
-            values=[label for _, label in self._region_items], style='Dark.TCombobox', font=('Segoe UI', 9, 'bold')
+        self.alert_lbl = tk.Label(
+            self.alert_frame, text='', bg=THEME['badge_bad_bg'], fg='#fecaca',
+            font=(f_ui, 9, 'bold'), anchor='w', justify='left',
         )
-        self.region_cb.pack(side='left', padx=(6, 0))
-        self.region_cb.bind('<<ComboboxSelected>>', lambda _e: (self.region_cb.selection_clear(), self._on_prefs_changed()))
-
-        opts_row = tk.Frame(self.root, bg=bg)
-        opts_row.pack(fill='x', padx=14, pady=(0, 8))
-
-        tk.Checkbutton(
-            opts_row, text='Kill-Switch: мгновенно закрывать Chrome при смене IP',
-            variable=self.kill_switch_var, command=self._on_prefs_changed,
-            bg=bg, fg=THEME['warn'], selectcolor=card, activebackground=bg, activeforeground=THEME['warn'],
-            font=('Segoe UI', 9, 'bold')
-        ).pack(side='left')
-
-        tk.Checkbutton(
-            opts_row, text='Разблокировать встроенный Gemini в Chrome', variable=self.glic_var, command=self._on_prefs_changed,
-            bg=bg, fg=fg, selectcolor=card, activebackground=bg, activeforeground=fg, font=('Segoe UI', 9)
+        self.alert_lbl.pack(side='left', fill='x', expand=True)
+        OledButton(
+            self.alert_frame, text='Скрыть', command=self._hide_alert_banner,
+            variant='danger', height=24, radius=6, padx=9, font=(f_ui, 8), bg_parent=THEME['badge_bad_bg'],
         ).pack(side='right')
 
-        filter_row = tk.Frame(self.root, bg=bg)
-        filter_row.pack(fill='x', padx=14, pady=(0, 6))
-
-        tk.Label(filter_row, text='Цвет:', bg=bg, fg=muted, font=('Segoe UI', 9)).pack(side='left', padx=(0, 6))
-        btn_all = tk.Button(
-            filter_row, text='Все', command=lambda: self.set_color_filter('all'),
-            bg=accent, fg='#ffffff', relief='flat', padx=8, pady=2, font=('Segoe UI', 8, 'bold')
+        self.chrome_upd_frame = tk.Frame(
+            self.root, bg=THEME['badge_warn_bg'], padx=14, pady=7,
+            highlightbackground=OLED_TOKENS['warn_border'], highlightthickness=1,
         )
-        btn_all.pack(side='left', padx=(0, 4))
+        tk.Label(
+            self.chrome_upd_frame,
+            text='Chrome скачал обновление (new_chrome.exe) — закройте Chrome и откройте профиль через Хаб для безопасного применения.',
+            bg=THEME['badge_warn_bg'], fg='#fde68a', font=(f_ui, 8, 'bold'), anchor='w', justify='left',
+        ).pack(side='left', fill='x', expand=True)
+        OledButton(
+            self.chrome_upd_frame, text='Скрыть', command=self._dismiss_chrome_upd_banner,
+            variant='ghost', height=24, radius=6, padx=9, font=(f_ui, 8), bg_parent=THEME['badge_warn_bg'],
+        ).pack(side='right')
+
+        self.app_upd_frame = tk.Frame(
+            self.root, bg=THEME['badge_good_bg'], padx=14, pady=7,
+            highlightbackground=OLED_TOKENS['good_border'], highlightthickness=1,
+        )
+        self.app_upd_lbl = tk.Label(
+            self.app_upd_frame, text='', bg=THEME['badge_good_bg'], fg='#6ee7b7',
+            font=(f_ui, 9, 'bold'), anchor='w', justify='left',
+        )
+        self.app_upd_lbl.pack(side='left', fill='x', expand=True)
+        OledButton(
+            self.app_upd_frame, text='Позже', command=self._hide_app_upd_banner,
+            variant='ghost', height=24, radius=6, padx=9, font=(f_ui, 8), bg_parent=THEME['badge_good_bg'],
+        ).pack(side='right')
+        OledButton(
+            self.app_upd_frame, text='Обновить', command=lambda: self.update_info and self._show_update_dialog(self.update_info),
+            variant='emerald', height=24, radius=6, padx=11, font=(f_ui, 8, 'bold'), bg_parent=THEME['badge_good_bg'],
+        ).pack(side='right', padx=(0, 6))
+
+        # === ЗОНА 3: Рабочая панель + Минималистичный список профилей + Hero-панель действий ===
+        toolbar = tk.Frame(self.root, bg=bg)
+        toolbar.pack(fill='x', padx=18, pady=(2, 8))
+
+        search_box = tk.Frame(
+            toolbar, bg=card, highlightbackground=border, highlightthickness=1, padx=9, pady=3,
+        )
+        search_box.pack(side='left', fill='x', expand=True, padx=(0, 10))
+        tk.Label(search_box, text='⌕', bg=card, fg=muted, font=(f_ui, 11)).pack(side='left', padx=(0, 5))
+        self._search_placeholder = 'Поиск по email, профилю или заметке...'
+        self._search_has_placeholder = True
+        ent = tk.Entry(
+            search_box, textvariable=self.search_var, bg=card, fg=muted, insertbackground=accent,
+            relief='flat', font=(f_ui, 9), bd=0,
+        )
+        ent.pack(side='left', fill='x', expand=True, ipady=3)
+        ent.insert(0, self._search_placeholder)
+
+        def _on_search_focus_in(_e):
+            search_box.config(highlightbackground=accent)
+            if self._search_has_placeholder:
+                self._search_has_placeholder = False
+                ent.delete(0, tk.END)
+                ent.config(fg=fg)
+
+        def _on_search_focus_out(_e):
+            search_box.config(highlightbackground=border)
+            if not ent.get().strip():
+                self._search_has_placeholder = True
+                ent.config(fg=muted)
+                ent.insert(0, self._search_placeholder)
+
+        ent.bind('<FocusIn>', _on_search_focus_in)
+        ent.bind('<FocusOut>', _on_search_focus_out)
+
+        # Компактные цветные точки фильтра
+        filter_box = tk.Frame(toolbar, bg=card, highlightbackground=border, highlightthickness=1, padx=5, pady=3)
+        filter_box.pack(side='left', padx=(0, 10))
+
+        btn_all = tk.Label(
+            filter_box, text='Все', bg=surface, fg=accent,
+            font=(f_ui, 8, 'bold'), padx=7, pady=2, cursor='hand2',
+        )
+        btn_all.pack(side='left', padx=(0, 2))
+        btn_all.bind('<Button-1>', lambda _e: self.set_color_filter('all'))
         self.color_filter_btns['all'] = btn_all
 
         for ck in PROFILE_COLOR_ORDER[1:]:
             cinfo = PROFILE_COLORS[ck]
-            b = tk.Button(
-                filter_row, text='●', command=lambda k=ck: self.set_color_filter(k),
-                bg=card, fg=cinfo['dot'], activebackground=cinfo['bg'], activeforeground=cinfo['fg'],
-                relief='flat', padx=6, pady=1, font=('Segoe UI', 10, 'bold'), cursor='hand2'
+            b = tk.Label(
+                filter_box, text='●', bg=card, fg=cinfo['dot'],
+                font=(f_ui, 10), padx=4, pady=0, cursor='hand2',
             )
-            b.pack(side='left', padx=(0, 3))
+            b.pack(side='left')
+            b.bind('<Button-1>', lambda _e, k=ck: self.set_color_filter(k))
             self.color_filter_btns[ck] = b
 
-        btn_none = tk.Button(
-            filter_row, text='Без цвета', command=lambda: self.set_color_filter('none'),
-            bg=card, fg=muted, relief='flat', padx=7, pady=2, font=('Segoe UI', 8)
+        btn_none = tk.Label(
+            filter_box, text='○', bg=card, fg=muted,
+            font=(f_ui, 9), padx=5, pady=0, cursor='hand2',
         )
-        btn_none.pack(side='left', padx=(2, 0))
+        btn_none.pack(side='left', padx=(1, 0))
+        btn_none.bind('<Button-1>', lambda _e: self.set_color_filter('none'))
         self.color_filter_btns['none'] = btn_none
 
-        self.count_lbl = tk.Label(filter_row, text='', bg=bg, fg=muted, font=('Segoe UI', 9))
-        self.count_lbl.pack(side='right')
-
-        list_frame = tk.Frame(self.root, bg=card, padx=2, pady=2, highlightbackground=border, highlightthickness=1)
-        list_frame.pack(fill='both', expand=True, padx=14, pady=(0, 10))
-
-        sb = ttk.Scrollbar(list_frame, orient='vertical', style='OLED.Vertical.TScrollbar')
-        sb.pack(side='right', fill='y')
-
-        self.listbox = tk.Listbox(
-            list_frame, bg=card, fg=fg, selectbackground=accent, selectforeground='#ffffff',
-            relief='flat', highlightthickness=0, font=('Consolas', 10), activestyle='none',
-            yscrollcommand=sb.set
+        self.region_cb = ttk.Combobox(
+            toolbar, textvariable=self.region_var, state='readonly', width=18,
+            values=[label for _, label in self._region_items], style='Dark.TCombobox', font=(f_ui, 9),
         )
-        self.listbox.pack(side='left', fill='both', expand=True)
-        sb.config(command=self.listbox.yview)
-        self.listbox.bind('<Double-Button-1>', lambda e: self.launch_selected())
-        self.listbox.bind('<Return>', lambda e: self.launch_selected())
-        self.listbox.bind('<Button-3>', self._on_listbox_right_click)
+        self.region_cb.pack(side='left', padx=(0, 8))
+        self.region_cb.bind('<<ComboboxSelected>>', lambda _e: (self.region_cb.selection_clear(), self._on_prefs_changed()))
 
-        btns = tk.Frame(self.root, bg=bg)
-        btns.pack(fill='x', padx=14, pady=(0, 8))
+        OledButton(
+            toolbar, text='+ Аккаунт', command=self.add_account_dialog,
+            variant='secondary', height=32, radius=8, padx=12, font=(f_ui, 9, 'bold'), bg_parent=bg,
+        ).pack(side='right')
 
-        self.launch_btn = tk.Button(
-            btns, text='Открыть профиль (Авто по VPN)', command=self.launch_selected,
-            bg=accent, fg='#ffffff', activebackground='#0071e3', activeforeground='#ffffff',
-            relief='flat', padx=14, pady=8, font=('Segoe UI', 10, 'bold')
+        # Главный список профилей (Obsidian Canvas Cards)
+        self.listbox = ProfileListView(
+            self.root, fonts=self.fonts, tokens=OLED_TOKENS,
+            on_double_click=lambda _r: self.launch_selected(),
+            on_right_click=self._on_listbox_right_click,
+        )
+        self.listbox.pack(fill='both', expand=True, padx=18, pady=(0, 12))
+
+        # Hero-панель действий: 1 главный sky-акцент + спокойные вторичные кнопки и меню
+        actions = tk.Frame(self.root, bg=bg)
+        actions.pack(fill='x', padx=18, pady=(0, 12))
+
+        self.launch_btn = OledButton(
+            actions, text='▶  Открыть профиль · Авто', command=self.launch_selected,
+            variant='primary', height=38, radius=10, padx=18, font=(f_ui, 10, 'bold'), bg_parent=bg,
         )
         self.launch_btn.pack(side='left')
-        self.iso_btn = tk.Button(
-            btns, text='Чистая сессия (Инкогнито)', command=self.launch_isolated,
-            bg='#1c7c38', fg='#ffffff', activebackground='#249946', activeforeground='#ffffff',
-            relief='flat', padx=14, pady=8, font=('Segoe UI', 10, 'bold')
+
+        self.iso_btn = OledButton(
+            actions, text='Инкогнито', command=self.launch_isolated,
+            variant='emerald', height=38, radius=10, padx=14, font=(f_ui, 9, 'bold'), bg_parent=bg,
         )
         self.iso_btn.pack(side='left', padx=(8, 0))
 
-        tk.Button(
-            btns, text='↻', command=self.reload_profiles,
-            bg=btn_alt, fg=muted, activebackground=THEME['btn_hover'], activeforeground='#ffffff',
-            relief='flat', padx=9, pady=8, font=('Segoe UI', 10, 'bold')
-        ).pack(side='right')
-        tk.Button(
-            btns, text='Метка / Цвет', command=self.edit_profile_meta_dialog,
-            bg=btn_bg, fg=fg, activebackground=THEME['btn_hover'], activeforeground='#ffffff',
-            relief='flat', padx=11, pady=8, font=('Segoe UI', 9, 'bold')
+        self.opts_menu_btn = OledButton(
+            actions, text='Опции ▾', command=self._show_options_menu,
+            variant='ghost', height=36, radius=9, padx=12, font=(f_ui, 9), bg_parent=bg,
+        )
+        self.opts_menu_btn.pack(side='right')
+
+        self.clean_menu_btn = OledButton(
+            actions, text='Сброс следов ▾', command=self._show_clean_menu,
+            variant='ghost', height=36, radius=9, padx=12, font=(f_ui, 9), bg_parent=bg,
+        )
+        self.clean_menu_btn.pack(side='right', padx=(0, 6))
+        self._clean_buttons = [self.clean_menu_btn]
+
+        OledButton(
+            actions, text='Метка', command=self.edit_profile_meta_dialog,
+            variant='secondary', height=36, radius=9, padx=12, font=(f_ui, 9), bg_parent=bg,
         ).pack(side='right', padx=(0, 6))
-        tk.Button(
-            btns, text='+ Добавить аккаунт', command=self.add_account_dialog,
-            bg='#12345c', fg='#ffffff', activebackground='#194880', activeforeground='#ffffff',
-            relief='flat', padx=12, pady=8, font=('Segoe UI', 9, 'bold')
-        ).pack(side='right', padx=(0, 6))
 
-        clean_bar = tk.Frame(self.root, bg=card, padx=12, pady=8, highlightbackground=border, highlightthickness=1)
-        clean_bar.pack(fill='x', padx=14, pady=(0, 8))
+        # === ЗОНА 4: Тихий нижний статус-бар ===
+        tk.Frame(self.root, bg='#141925', height=1).pack(fill='x')
+        bot = tk.Frame(self.root, bg=card, padx=18, pady=7)
+        bot.pack(fill='x')
 
-        tk.Label(
-            clean_bar, text='Сброс следов:', bg=card, fg=muted, font=('Segoe UI', 9, 'bold')
-        ).pack(side='left', padx=(0, 10))
+        self.tz_lbl = tk.Label(bot, text='', bg=card, fg=muted, font=(f_ui, 8), anchor='w')
+        self.tz_lbl.pack(side='left', padx=(0, 8))
 
-        self.clean_soft_one_btn = tk.Button(
-            clean_bar, text='Мягкий: профиль', command=lambda: self.clean_selected('soft'),
-            bg='#091f1b', fg='#5eead4', relief='flat', padx=10, pady=6, font=('Segoe UI', 9)
-        )
-        self.clean_soft_one_btn.pack(side='left')
+        OledButton(
+            bot, text='Вернуть пояс', command=self.restore_home_tz,
+            variant='ghost', height=22, radius=6, padx=8, font=(f_ui, 8), bg_parent=card,
+        ).pack(side='left', padx=(0, 4))
+        OledButton(
+            bot, text='Запомнить', command=self.remember_home_tz,
+            variant='subtle', height=22, radius=6, padx=8, font=(f_ui, 8), bg_parent=card,
+        ).pack(side='left')
 
-        self.clean_soft_all_btn = tk.Button(
-            clean_bar, text='Мягкий: ВСЕ (без разлогина)', command=lambda: self.clean_all_profiles('soft'),
-            bg='#0b2922', fg='#7ee787', relief='flat', padx=10, pady=6, font=('Segoe UI', 9, 'bold')
-        )
-        self.clean_soft_all_btn.pack(side='left', padx=(6, 0))
+        self.count_lbl = tk.Label(bot, text='', bg=card, fg=muted, font=(f_mono, 8), anchor='e')
+        self.count_lbl.pack(side='right')
 
-        self.clean_all_btn = tk.Button(
-            clean_bar, text='Полный: ВСЕ (с разлогином)', command=lambda: self.clean_all_profiles('full'),
-            bg='#3d0c12', fg='#ffb4b4', relief='flat', padx=10, pady=6, font=('Segoe UI', 9, 'bold')
-        )
-        self.clean_all_btn.pack(side='right')
-
-        self.clean_one_btn = tk.Button(
-            clean_bar, text='Полный: профиль', command=lambda: self.clean_selected('full'),
-            bg='#240a0e', fg='#ff8b8b', relief='flat', padx=10, pady=6, font=('Segoe UI', 9)
-        )
-        self.clean_one_btn.pack(side='right', padx=(0, 6))
-
-        self._clean_buttons = [
-            self.clean_soft_one_btn,
-            self.clean_soft_all_btn,
-            self.clean_one_btn,
-            self.clean_all_btn,
-        ]
-
-        bot = tk.Frame(self.root, bg=card, padx=14, pady=8, highlightbackground=border, highlightthickness=1)
-        bot.pack(fill='x', padx=14, pady=(0, 14))
-        tk.Label(
-            bot, text=f'v.{APP_VERSION}', bg=surface, fg=muted,
-            font=('Consolas', 8, 'bold'), padx=6, pady=2
-        ).pack(side='left', padx=(0, 6))
-        self.update_btn = tk.Button(
+        self.update_btn = OledButton(
             bot, text='Обновления', command=lambda: self.check_updates_async(silent=False),
-            bg=btn_alt, fg='#60a5fa', activebackground=THEME['btn_hover'], activeforeground='#ffffff',
-            relief='flat', padx=8, pady=2, font=('Segoe UI', 8, 'bold'), cursor='hand2'
+            variant='subtle', height=22, radius=6, padx=8, font=(f_ui, 8), bg_parent=card,
         )
-        self.update_btn.pack(side='left', padx=(0, 6))
-        tk.Button(
-            bot, text='В трей', command=self.hide_to_tray,
-            bg=btn_alt, fg=muted, activebackground=THEME['btn_hover'], activeforeground='#ffffff',
-            relief='flat', padx=7, pady=2, font=('Segoe UI', 8), cursor='hand2'
-        ).pack(side='left', padx=(0, 10))
-        tk.Button(
-            bot, text='Запомнить родной', command=self.remember_home_tz,
-            bg=btn_alt, fg=muted, activebackground=THEME['btn_hover'], activeforeground='#ffffff',
-            relief='flat', padx=8, pady=3, font=('Segoe UI', 8)
-        ).pack(side='right', padx=(6, 0))
-        tk.Button(
-            bot, text='Вернуть родной пояс', command=self.restore_home_tz,
-            bg=btn_bg, fg=fg, activebackground=THEME['btn_hover'], activeforeground='#ffffff',
-            relief='flat', padx=10, pady=3, font=('Segoe UI', 9)
-        ).pack(side='right')
-        self.tz_lbl = tk.Label(bot, text='', bg=card, fg=muted, font=('Segoe UI', 9), anchor='w')
-        self.tz_lbl.pack(side='left', fill='x', expand=True, padx=(0, 8))
+        self.update_btn.pack(side='right', padx=(0, 10))
+
+    def _popup_under_widget(self, widget, menu):
+        try:
+            x = widget.winfo_rootx()
+            y = widget.winfo_rooty() + widget.winfo_height() + 4
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def _show_clean_menu(self):
+        menu = make_oled_menu(self.root, self.fonts, OLED_TOKENS)
+        menu.add_command(
+            label='Мягкий сброс: выбранный профиль (без разлогина)',
+            foreground=THEME['good'],
+            command=lambda: self.clean_selected('soft'),
+        )
+        menu.add_command(
+            label='Мягкий сброс: ВСЕ профили (без разлогина)',
+            foreground=THEME['good'],
+            command=lambda: self.clean_all_profiles('soft'),
+        )
+        menu.add_separator()
+        menu.add_command(
+            label='Полный сброс: выбранный профиль (с разлогином)',
+            foreground=THEME['bad'],
+            command=lambda: self.clean_selected('full'),
+        )
+        menu.add_command(
+            label='Полный сброс: ВСЕ профили (с разлогином)',
+            foreground=THEME['bad'],
+            command=lambda: self.clean_all_profiles('full'),
+        )
+        self._popup_under_widget(self.clean_menu_btn, menu)
+
+    def _show_options_menu(self):
+        menu = make_oled_menu(self.root, self.fonts, OLED_TOKENS)
+        menu.add_checkbutton(
+            label='Kill-Switch (закрывать Chrome при смене IP)',
+            variable=self.kill_switch_var,
+            command=self._on_prefs_changed,
+            selectcolor=THEME['accent'],
+        )
+        menu.add_checkbutton(
+            label='Разблокировать встроенный Gemini в Chrome (Glic)',
+            variable=self.glic_var,
+            command=self._on_prefs_changed,
+            selectcolor=THEME['accent'],
+        )
+        menu.add_checkbutton(
+            label='Сокетный VPN Guard (0 мс при TUN)',
+            variable=self.vpn_guard_var,
+            command=self._on_prefs_changed,
+            selectcolor=THEME['accent'],
+        )
+        menu.add_checkbutton(
+            label='Синхронизация региона Windows (GeoID)',
+            variable=self.geo_sync_var,
+            command=self._on_prefs_changed,
+            selectcolor=THEME['accent'],
+        )
+        menu.add_separator()
+        menu.add_command(label='Настроить AI Guard (настольные AI)...', command=self.show_ai_guard_dialog)
+        menu.add_command(label='VPN Guard и список VPN-клиентов...', command=self.show_vpn_guard_dialog)
+        menu.add_command(label='Обновить список профилей', command=self.reload_profiles)
+        self._popup_under_widget(self.opts_menu_btn, menu)
 
     def _show_alert_banner(self, text):
         self.alert_lbl.config(text=text)
         if not self.alert_frame.winfo_ismapped():
-            self.alert_frame.pack(fill='x', padx=14, pady=(0, 8), after=self.root.winfo_children()[0])
+            self.alert_frame.pack(fill='x', padx=18, pady=(0, 8), after=self.status_card)
 
     def _hide_alert_banner(self):
         if self.alert_frame.winfo_ismapped():
@@ -2637,7 +2669,7 @@ class HubApp:
     def _show_app_upd_banner(self, latest_ver):
         self.app_upd_lbl.config(text=f'Доступно обновление Чистый хром v.{latest_ver} (у вас v.{APP_VERSION})')
         if not self.app_upd_frame.winfo_ismapped():
-            self.app_upd_frame.pack(fill='x', padx=14, pady=(0, 8), after=self.root.winfo_children()[0])
+            self.app_upd_frame.pack(fill='x', padx=18, pady=(0, 8), after=self.status_card)
 
     def _hide_app_upd_banner(self):
         if self.app_upd_frame.winfo_ismapped():
@@ -2647,7 +2679,7 @@ class HubApp:
         pending = has_pending_chrome_update()
         if pending and not self._chrome_update_dismissed:
             if not self.chrome_upd_frame.winfo_ismapped():
-                self.chrome_upd_frame.pack(fill='x', padx=14, pady=(0, 8), after=self.root.winfo_children()[0])
+                self.chrome_upd_frame.pack(fill='x', padx=18, pady=(0, 8), after=self.status_card)
         elif not pending:
             self._chrome_update_dismissed = False
             if self.chrome_upd_frame.winfo_ismapped():
@@ -2699,13 +2731,13 @@ class HubApp:
         for k, btn in self.color_filter_btns.items():
             active = (k == self.color_filter)
             if k == 'all':
-                btn.config(bg=THEME['accent'] if active else THEME['card'], fg='#ffffff' if active else THEME['muted'])
+                btn.config(bg=THEME['surface'] if active else THEME['card'], fg=THEME['accent'] if active else THEME['muted'])
             elif k == 'none':
-                btn.config(bg=THEME['accent'] if active else THEME['card'], fg='#ffffff' if active else THEME['muted'])
+                btn.config(bg=THEME['surface'] if active else THEME['card'], fg=THEME['fg'] if active else THEME['muted'])
             else:
                 cinfo = PROFILE_COLORS[k]
                 btn.config(
-                    bg=THEME['accent'] if active else THEME['card'],
+                    bg=THEME['surface'] if active else THEME['card'],
                     fg='#ffffff' if active else cinfo['dot'],
                 )
         self.refresh_list()
@@ -2713,7 +2745,8 @@ class HubApp:
     def refresh_list(self, select_dir=None):
         cur_row = self._selected_profile()
         keep_dir = select_dir or (cur_row['dir'] if cur_row else None)
-        q = self.search_var.get().strip().lower()
+        q_raw = '' if getattr(self, '_search_has_placeholder', False) else self.search_var.get()
+        q = q_raw.strip().lower()
         self.filtered = []
         for r in self.profiles:
             meta = self._get_profile_meta(r['dir'])
@@ -2728,52 +2761,32 @@ class HubApp:
                     continue
             self.filtered.append(r)
 
-        self.listbox.delete(0, tk.END)
-        select_idx = 0
-        for idx, r in enumerate(self.filtered):
-            meta = self._get_profile_meta(r['dir'])
-            ck = meta['color']
-            cinfo = PROFILE_COLORS[ck]
-            dot = '●' if ck != 'none' else ' '
-            tag = '[СЕЙФ]' if r.get('is_vault') else r['dir']
-            note_part = f" | [{meta['note']}]" if meta['note'] else ''
-            line = f"{dot} {tag:<11} | {r['email']:<32} | {r['name']:<20}{note_part}"
-            self.listbox.insert(tk.END, line)
-            self.listbox.itemconfig(idx, bg=cinfo['bg'], fg=cinfo['fg'])
-            if keep_dir and r['dir'] == keep_dir:
-                select_idx = idx
-        if self.filtered:
-            self.listbox.selection_set(select_idx)
-            self.listbox.see(select_idx)
+        self.listbox.set_items(self.filtered, self._get_profile_meta, select_dir=keep_dir)
         if hasattr(self, 'count_lbl'):
             self.count_lbl.config(text=f"Профилей: {len(self.filtered)} / {len(self.profiles)}")
 
-    def _on_listbox_right_click(self, event):
-        idx = self.listbox.nearest(event.y)
-        if idx < 0 or idx >= len(self.filtered):
+    def _on_listbox_right_click(self, event, row=None):
+        target = row or self._selected_profile()
+        if not target:
             return
-        self.listbox.selection_clear(0, tk.END)
-        self.listbox.selection_set(idx)
-        row = self.filtered[idx]
-
-        menu = tk.Menu(self.root, tearoff=0, bg=THEME['card'], fg=THEME['fg'], activebackground=THEME['accent'], activeforeground='#ffffff', font=('Segoe UI', 9))
+        menu = make_oled_menu(self.root, self.fonts, OLED_TOKENS)
         for ck in PROFILE_COLOR_ORDER[1:]:
             cinfo = PROFILE_COLORS[ck]
             menu.add_command(
                 label=f"●  {cinfo['name']}",
                 foreground=cinfo['fg'],
-                command=lambda p=row['dir'], k=ck: self._set_profile_meta(p, color=k),
+                command=lambda p=target['dir'], k=ck: self._set_profile_meta(p, color=k),
             )
         menu.add_command(
             label='○  Сбросить цвет',
-            command=lambda p=row['dir']: self._set_profile_meta(p, color='none'),
+            command=lambda p=target['dir']: self._set_profile_meta(p, color='none'),
         )
         menu.add_separator()
-        menu.add_command(label='Изменить метку и заметку...', command=lambda r=row: self.edit_profile_meta_dialog(r))
+        menu.add_command(label='Изменить метку и заметку...', command=lambda r=target: self.edit_profile_meta_dialog(r))
         menu.add_command(label='Открыть профиль', command=self.launch_selected)
-        menu.add_command(label='Открыть ссылку в этом профиле...', command=lambda r=row: self.open_external_link_dialog(target_row=r))
+        menu.add_command(label='Открыть ссылку в этом профиле...', command=lambda r=target: self.open_external_link_dialog(target_row=r))
         menu.add_separator()
-        menu.add_command(label='Удалить в Корзину (30 дней)...', foreground='#ff8b8b', command=lambda r=row: self.delete_selected_to_trash(r))
+        menu.add_command(label='Удалить в Корзину (30 дней)...', foreground=THEME['bad'], command=lambda r=target: self.delete_selected_to_trash(r))
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -3095,39 +3108,37 @@ class HubApp:
     def _refresh_protection_layers(self):
         if not self.layer_badges:
             return
-        good_s = (THEME['badge_good_bg'], THEME['good'], '#165b33')
-        warn_s = (THEME['badge_warn_bg'], THEME['warn'], '#5c3d0c')
-        off_s = ('#050507', THEME['muted'], THEME['border'])
+        good_s = (THEME['good'], '#cbd5e1', '#0d1514', OLED_TOKENS['good_border'])
+        warn_s = (THEME['warn'], '#fde68a', '#161207', OLED_TOKENS['warn_border'])
+        off_s = (THEME['muted'], THEME['muted'], '#0c0f15', THEME['border'])
 
-        def set_pill(key, label, style_tuple):
-            lbl = self.layer_badges.get(key)
-            if lbl:
-                bg_c, fg_c, brd_c = style_tuple
-                lbl.config(text=label, bg=bg_c, fg=fg_c, highlightbackground=brd_c)
+        def set_pill(key, label, st_tuple):
+            pill = self.layer_badges.get(key)
+            if pill:
+                dot_c, fg_c, fill_c, bd_c = st_tuple
+                pill.set_state(text=label, dot_color=dot_c, fg=fg_c, fill=fill_c, border=bd_c)
 
-        set_pill('webrtc', 'WebRTC ✓', good_s)
-        set_pill('tz', 'Пояс ОС ✓', good_s)
-        set_pill('geoid', 'Регион ОС ✓' if self.geo_sync_var.get() else 'Регион ОС ○', good_s if self.geo_sync_var.get() else off_s)
-        set_pill('lang', 'Язык/Гео ✓', good_s)
-        set_pill('ks', 'Kill-Switch ✓' if self.kill_switch_var.get() else 'Kill-Switch ○', good_s if self.kill_switch_var.get() else warn_s)
+        set_pill('webrtc', 'WebRTC · Пояс · Язык', good_s)
+        set_pill('geoid', 'Регион ОС' if self.geo_sync_var.get() else 'Регион ОС · выкл', good_s if self.geo_sync_var.get() else off_s)
+        set_pill('ks', 'Kill-Switch' if self.kill_switch_var.get() else 'Kill-Switch · выкл', good_s if self.kill_switch_var.get() else warn_s)
 
         if self.vpn_guard_var.get():
             if self.vpn_gateway and self.vpn_gateway.is_running:
-                set_pill('vpnguard', 'VPN Guard 0ms ✓', good_s)
+                set_pill('vpnguard', 'VPN Guard 0ms', good_s)
             elif self.active_vpn_adapter:
-                set_pill('vpnguard', 'VPN Guard ✓', good_s)
+                set_pill('vpnguard', 'VPN Guard', good_s)
             else:
-                set_pill('vpnguard', 'VPN Guard (прокси)', warn_s)
+                set_pill('vpnguard', 'VPN Guard · прокси', warn_s)
         else:
-            set_pill('vpnguard', 'VPN Guard ○', off_s)
+            set_pill('vpnguard', 'VPN Guard · выкл', off_s)
 
-        set_pill('aiguard', 'AI Guard ✓' if self.ai_guard.enabled else 'AI Guard ○', good_s if self.ai_guard.enabled else off_s)
+        set_pill('aiguard', 'AI Guard' if self.ai_guard.enabled else 'AI Guard · выкл', good_s if self.ai_guard.enabled else off_s)
 
         if hasattr(self, 'trash_btn'):
             cnt = len(list_trash_items(TRASH_DIR))
             self.trash_btn.config(
                 text=f'Корзина ({cnt})' if cnt else 'Корзина',
-                fg='#fb923c' if cnt else THEME['muted']
+                variant='danger' if cnt else 'ghost',
             )
         if hasattr(self, 'tray'):
             tun_txt = self.active_vpn_adapter['name'] if self.active_vpn_adapter else 'нет TUN'
@@ -3635,12 +3646,12 @@ class HubApp:
         if self._ip_refreshing:
             return
         self._ip_refreshing = True
-        self.vpn_lbl.config(text='Проверка IP, чистоты и доступности нейронок...', fg=THEME['warn'])
-        self.clean_lbl.config(text='Чистота IP: проверяется...', fg=THEME['muted'])
+        self.ip_dot.itemconfig(self._ip_dot_id, fill=THEME['warn'])
+        self.vpn_lbl.config(text='Проверка IP, геолокации Google и нейросетей...', fg=THEME['fg_sec'])
+        self.clean_lbl.config(text='Чистота IP и сплит-роутинг: проверяется...', fg=THEME['muted'])
         self.geo_tz_lbl.config(text='Часовой пояс VPN: определяется...', fg=THEME['muted'])
-        for key, lbl in self.service_badges.items():
-            name = lbl.cget('text').split(':')[0]
-            lbl.config(text=f'{name}: ...', fg=THEME['muted'], bg=THEME['bg'])
+        for key, (title, pill) in self.service_badges.items():
+            pill.set_state(text=f'{title} · …', dot_color=THEME['muted'], fg=THEME['muted'], fill='#0c0f15', border=THEME['border'])
 
         def worker():
             st = check_ip_and_ai_services()
@@ -3654,32 +3665,41 @@ class HubApp:
 
     def _apply_ip_state(self, st):
         self.ip_state = st
-        colors = {'good': THEME['good'], 'warn': THEME['warn'], 'bad': THEME['bad']}
-        badge_bgs = {'good': THEME['badge_good_bg'], 'warn': THEME['badge_warn_bg'], 'bad': THEME['badge_bad_bg']}
+        f_ui = self.fonts['ui']
+        dot_colors = {'good': THEME['good'], 'warn': THEME['warn'], 'bad': THEME['bad']}
+        pill_styles = {
+            'good': ('#e2e8f0', '#0c1514', OLED_TOKENS['good_border']),
+            'warn': ('#fde68a', '#171207', OLED_TOKENS['warn_border']),
+            'bad': ('#fca5a5', '#1c0a0d', OLED_TOKENS['bad_border']),
+        }
 
-        head = f"IP: {st['ip']}  |  {st['ipinfo_country']} — {st['country_name']} ({st['city']})  |  {st['org']}"
+        head = f"{st['ipinfo_country']} — {st['country_name']} ({st['city']})  ·  {st['ip']}  ·  {st['org']}"
         if st['ok'] and st['clean_level'] == 'good':
-            self.vpn_lbl.config(text=head, fg=THEME['good'])
+            self.ip_dot.itemconfig(self._ip_dot_id, fill=THEME['good'])
+            self.vpn_lbl.config(text=head, fg=THEME['fg'])
         elif st['ipinfo_country'] in BLOCKED_AI_COUNTRIES:
-            self.vpn_lbl.config(text='ОПАСНО (БЛОКИРУЕМАЯ СТРАНА — ВКЛЮЧИТЕ VPN): ' + head, fg=THEME['bad'])
+            self.ip_dot.itemconfig(self._ip_dot_id, fill=THEME['bad'])
+            self.vpn_lbl.config(text='БЛОКИРУЕМАЯ СТРАНА (ВКЛЮЧИТЕ VPN) · ' + head, fg=THEME['bad'])
         elif st['any_service_bad'] or st['clean_level'] == 'bad':
-            self.vpn_lbl.config(text='ОПАСНО: ' + head, fg=THEME['bad'])
+            self.ip_dot.itemconfig(self._ip_dot_id, fill=THEME['bad'])
+            self.vpn_lbl.config(text='ОПАСНО · ' + head, fg=THEME['bad'])
         else:
-            self.vpn_lbl.config(text='ВНИМАНИЕ: ' + head, fg=THEME['warn'])
+            self.ip_dot.itemconfig(self._ip_dot_id, fill=THEME['warn'])
+            self.vpn_lbl.config(text=head, fg='#fde68a')
 
         one_cur = st.get('g_one_currency', 'unknown')
         one_txt = f"{st['g_one']} ({one_cur})" if one_cur and one_cur != 'unknown' else st['g_one']
         gt_code = st.get('g_terms_code') or _short_terms_code(st.get('g_terms'))
         split_prefix = 'Сплит · ' if st.get('split_routing') else ''
         summary_line = (
-            f"{split_prefix}База: {st['ipinfo_country']} ({st.get('ip_short_type', '?')})  |  "
-            f"Google Terms: {gt_code}  |  One: {one_txt}  |  YT: {st.get('yt_gl', '?')}  |  "
+            f"{split_prefix}База: {st['ipinfo_country']} ({st.get('ip_short_type', '?')})  ·  "
+            f"Terms: {gt_code}  ·  One: {one_txt}  ·  YT: {st.get('yt_gl', '?')}  ·  "
             f"Search: {st.get('g_search_label', '?')}"
         )
-        clean_fg = THEME['good']
+        clean_fg = THEME['fg_sec']
         if st.get('g_region_level') == 'bad':
             clean_fg = THEME['bad']
-        elif st.get('g_region_level') == 'warn' or st.get('g_search_level') == 'warn' or st['clean_level'] != 'good':
+        elif st.get('g_region_level') == 'warn' or st.get('g_search_level') == 'warn':
             clean_fg = THEME['warn']
         self.clean_lbl.config(text=summary_line, fg=clean_fg)
 
@@ -3689,23 +3709,32 @@ class HubApp:
             self.geo_tz_lbl.config(
                 text=f"⚠ {g_warn}",
                 fg=THEME['bad'] if st.get('g_region_level') == 'bad' else THEME['warn'],
-                font=('Segoe UI', 9, 'bold')
+                font=(f_ui, 8, 'bold'),
             )
         else:
             self.geo_tz_lbl.config(
-                text=f"Чистота: {st['clean_label']}  |  Пояс VPN: {iana_txt} → {st.get('win_tz') or '?'}",
+                text=f"Чистота: {st['clean_label']}  ·  Пояс VPN: {iana_txt} → {st.get('win_tz') or '?'}",
                 fg=THEME['muted'],
-                font=('Segoe UI', 9)
+                font=(f_ui, 8),
             )
 
         for svc in st['services']:
-            lbl = self.service_badges.get(svc['key'])
-            if lbl:
+            entry = self.service_badges.get(svc['key'])
+            if entry:
+                title, pill = entry
                 lv = svc['level']
-                lbl.config(
-                    text=f"{svc['name']}: {svc['short']}",
-                    fg=colors.get(lv, THEME['fg']),
-                    bg=badge_bgs.get(lv, THEME['bg'])
+                fg_c, fill_c, bd_c = pill_styles.get(lv, ('#cbd5e1', '#0e1118', THEME['border']))
+                short_txt = svc['short']
+                if short_txt == 'OK':
+                    lbl_txt = title
+                elif short_txt.startswith('OK (') and short_txt.endswith(')'):
+                    lbl_txt = f"{title} · {short_txt[4:-1]}"
+                else:
+                    lbl_txt = f"{title} · {short_txt}"
+                pill.set_state(
+                    text=lbl_txt,
+                    dot_color=dot_colors.get(lv, THEME['muted']),
+                    fg=fg_c, fill=fill_c, border=bd_c,
                 )
         self._update_region_ui()
 
@@ -4008,8 +4037,7 @@ class HubApp:
         if not info.get('ok'):
             if hasattr(self, 'update_btn'):
                 self.update_btn.config(
-                    text='Обновления', state='normal',
-                    bg=THEME['btn_alt'], fg='#60a5fa'
+                    text='Обновления', state='normal', variant='subtle'
                 )
             if interactive:
                 messagebox.showerror(
@@ -4023,8 +4051,7 @@ class HubApp:
             latest = info.get('latest_version', '?')
             if hasattr(self, 'update_btn'):
                 self.update_btn.config(
-                    text=f'Обновить до v.{latest}', state='normal',
-                    bg='#0b2922', fg='#4ade80'
+                    text=f'Обновить до v.{latest}', state='normal', variant='emerald'
                 )
             self._show_app_upd_banner(latest)
             if interactive:
@@ -4033,8 +4060,7 @@ class HubApp:
             self._hide_app_upd_banner()
             if hasattr(self, 'update_btn'):
                 self.update_btn.config(
-                    text='Обновления', state='normal',
-                    bg=THEME['btn_alt'], fg='#60a5fa'
+                    text='Обновления', state='normal', variant='subtle'
                 )
             if interactive:
                 messagebox.showinfo(
@@ -4666,6 +4692,7 @@ def _parse_cli_open_url(argv=None):
 
 
 if __name__ == '__main__':
+    enable_hidpi()
     pending_url = _parse_cli_open_url()
     root = tk.Tk()
     HubApp(root, pending_url=pending_url)
