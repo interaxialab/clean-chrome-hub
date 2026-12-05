@@ -66,6 +66,78 @@ def quick_check_ip(timeout=2, proxy=''):
     return None, ''
 
 
+QUICK_IP_URLS = (
+    ('https://1.1.1.1/cdn-cgi/trace', True),
+    ('https://www.cloudflare.com/cdn-cgi/trace', True),
+    ('https://icanhazip.com', False),
+    ('https://api.ipify.org', False),
+)
+_TIMING_MARKER = '\n__CC_TIMING__:'
+
+
+def _parse_curl_seconds(val):
+    """'0,0421' / '0.0421' → 0.0421 (десятичная запятая в некоторых локалях curl); мусор → None."""
+    try:
+        return float((val or '').strip().replace(',', '.'))
+    except (TypeError, ValueError):
+        return None
+
+
+def _split_timing(raw):
+    """Отрезает маркер -w от тела: (body, rtt_ms, total_ms).
+
+    rtt = starttransfer − appconnect: запрос после TLS и первый байт ответа — один круг через
+    туннель до узла (ответ /cdn-cgi/trace мгновенный). TCP-рукопожатие (connect − namelookup)
+    не годится: TUN-клиенты VPN (sing-box/Clash и т.п.) завершают TCP локально, и оно ≈ 1 мс."""
+    idx = raw.rfind(_TIMING_MARKER)
+    if idx == -1:
+        return raw, None, None
+    tail = raw[idx + len(_TIMING_MARKER):].strip()
+    body = raw[:idx]
+    parts = tail.split('|')
+    vals = [_parse_curl_seconds(x) for x in parts] + [None] * 3
+    t_tls, t_first, t_total = vals[:3]
+    rtt_ms = None
+    if t_tls is not None and t_first is not None and t_tls > 0:
+        rtt = int(round((t_first - t_tls) * 1000))
+        rtt_ms = rtt if rtt > 0 else None
+    total_ms = int(round(t_total * 1000)) if t_total is not None and t_total > 0 else None
+    return body, rtt_ms, total_ms
+
+
+def quick_check_ip_timed(timeout=2, proxy=''):
+    """Как quick_check_ip, но ещё меряет сеть: (ip, loc, rtt_ms, total_ms).
+
+    rtt_ms — %{time_starttransfer} − %{time_appconnect}: один круг «запрос → первый байт»
+    по уже открытому TLS через туннель, то есть почти пинг до узла Cloudflare.
+    total_ms — вся HTTPS-проверка (запуск curl, TCP, TLS, ответ). Нет тайминга — rtt_ms None."""
+    proxy_args = build_curl_proxy_args(proxy)
+    w_fmt = _TIMING_MARKER + '%{time_appconnect}|%{time_starttransfer}|%{time_total}'
+    for url, is_trace in QUICK_IP_URLS:
+        try:
+            cmd = ['curl.exe', '-s', '--max-time', str(timeout)] + proxy_args + ['-w', w_fmt, url]
+            raw = subprocess.check_output(
+                cmd,
+                stderr=subprocess.DEVNULL, creationflags=0x08000000
+            ).decode('utf-8', 'ignore')
+        except Exception:
+            continue
+        out, rtt_ms, total_ms = _split_timing(raw)
+        out = out.strip()
+        if not out:
+            continue
+        if is_trace:
+            tr = _parse_cf_trace(out)
+            ip_val = tr.get('ip', '')
+            if _valid_ip_str(ip_val):
+                return ip_val, tr.get('loc', '').upper(), rtt_ms, total_ms
+        else:
+            first = out.splitlines()[0].strip()
+            if _valid_ip_str(first):
+                return first, '', rtt_ms, total_ms
+    return None, '', None, None
+
+
 def check_proxy_geo(proxy, timeout=4):
     """Определяет внешний IP и геолокацию через заданный прокси профиля.
 
