@@ -5,7 +5,6 @@
 import ctypes
 import json
 import os
-import random
 import re
 import socket
 import ssl

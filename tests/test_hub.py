@@ -1238,6 +1238,18 @@ class TestP2Hardening(unittest.TestCase):
         compile(ce.WATCHER_SOURCE, 'watcher.py', 'exec')
         self.assertIn("'region':", ce.WATCHER_SOURCE)
 
+    def test_p2_review_thread_safety_and_enter_bindings(self):
+        import inspect
+        src = inspect.getsource(hub.HubApp._on_vpn_tunnel_dropped)
+        body_before_handle = src.split('def handle():', 1)[0]
+        # Фоновый поток шлюза не должен читать Tk-переменные
+        self.assertNotIn('kill_switch_var', body_before_handle)
+        self.assertIn('_kill_switch_on', body_before_handle)
+        # Enter не запускает установку обновления, не копирует отчёт и не дёргает сеть в инфо-окнах
+        self.assertNotIn('<Return>', inspect.getsource(hub.HubApp._show_update_dialog))
+        self.assertNotIn('on_copy_anon()', inspect.getsource(hub.HubApp.show_event_log_dialog).split("'<Return>'", 1)[1])
+        self.assertNotIn('refresh_ip_async', inspect.getsource(hub.HubApp.show_ip_details).split("'<Return>'", 1)[1])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

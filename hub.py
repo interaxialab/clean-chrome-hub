@@ -282,6 +282,11 @@ class HubApp:
 
         self.glic_var = tk.BooleanVar(value=bool(self.cfg.get('glic_enabled', True)))
         self.kill_switch_var = tk.BooleanVar(value=bool(self.cfg.get('kill_switch', True)))
+        # Копия флага для фоновых потоков (шлюз VPN Guard): Tk-переменные читаем только из GUI-потока
+        self._kill_switch_on = bool(self.kill_switch_var.get())
+        self.kill_switch_var.trace_add(
+            'write', lambda *_: setattr(self, '_kill_switch_on', bool(self.kill_switch_var.get()))
+        )
         self.vpn_guard_var = tk.BooleanVar(value=bool(self.cfg.get('vpn_guard', True)))
         self.geo_sync_var = tk.BooleanVar(value=bool(self.cfg.get('sync_win_geoid', True)))
         self.ai_guard_var = tk.BooleanVar(value=bool(self.cfg.get('ai_guard_enabled', False)))
@@ -1437,7 +1442,7 @@ class HubApp:
 
     def _on_vpn_tunnel_dropped(self, _if_index, adapter_name):
         # Вызывается из фонового потока шлюза — kill Chrome и откат пояса делаем вне GUI-потока
-        if self.kill_switch_var.get():
+        if self._kill_switch_on:
             kill_all_chrome_processes()
 
         def handle():
@@ -2177,7 +2182,7 @@ class HubApp:
             variant='ghost', height=32, padx=10, bg_parent=THEME['bg']
         ).pack(side='left', padx=(6, 0))
         OledButton(bar, text='Закрыть', command=win.destroy, variant='ghost', height=32, padx=12, bg_parent=THEME['bg']).pack(side='right')
-        win.bind('<Return>', lambda _e: (win.destroy(), self.refresh_ip_async()))
+        win.bind('<Return>', lambda _e: win.destroy())
         win.bind('<Escape>', lambda _e: win.destroy())
 
     def show_event_log_dialog(self):
@@ -2235,7 +2240,7 @@ class HubApp:
         copy_btn.pack(side='left')
         OledButton(bar, text='Очистить', command=on_clear, variant='danger', height=32, padx=10, bg_parent=THEME['bg']).pack(side='left', padx=(8, 0))
         OledButton(bar, text='Закрыть', command=dlg.destroy, variant='ghost', height=32, padx=12, bg_parent=THEME['bg']).pack(side='right')
-        dlg.bind('<Return>', lambda _e: on_copy_anon())
+        dlg.bind('<Return>', lambda _e: dlg.destroy())
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
     def show_leak_audit_dialog(self):
@@ -2775,7 +2780,6 @@ class HubApp:
             bar, text='Позже', command=dlg.destroy, variant='secondary', height=32, padx=12,
         )
         close_btn.pack(side='right')
-        dlg.bind('<Return>', lambda _e: start_update() if upd_btn._state != 'disabled' else None)
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
     def _confirm_ip_if_bad(self, st=None):
