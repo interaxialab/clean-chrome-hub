@@ -13,7 +13,8 @@
 - `core/privacy_shield.py` — read-only аудит утечек и обратимый HKCU user-щит (без UAC)
 - `core/vault_trash.py`    — изолированные Сейфы и обратимая 30-дневная Корзина
 - `core/backup_manager.py` — 1-клик экспорт/импорт настроек (.json) и бэкап профилей (.zip)
-- `core/ui_oled.py`        — минималистичная дизайн-система Obsidian True OLED (HiDPI)
+- `core/ui_oled.py`        — минималистичная дизайн-система Obsidian True OLED (HiDPI), кольцо защиты и пульс сети
+- `core/ui_seasonal.py`    — новогодняя тема: снег поверх окна (до SEASONAL_THEME_END_DATE)
 """
 
 import ctypes
@@ -126,6 +127,7 @@ from core.constants import (
     PROFILE_TRACE_DIRS,
     PROFILE_TRACE_FILES,
     RECOVERY_PATH,
+    SEASONAL_THEME_END_DATE,
     SHIELD_BACKUP_PATH,
     TELEGRAM_CHAT_URL,
     TELEGRAM_TOPIC_URL,
@@ -154,6 +156,7 @@ from core.ip_checker import (
     check_ip_and_ai_services,
     check_proxy_geo,
     quick_check_ip,
+    quick_check_ip_timed,
 )
 from core.privacy_shield import (
     apply_user_shield,
@@ -166,13 +169,23 @@ from core.privacy_shield import (
 from core.ui_oled import (
     OLED_TAG_COLORS,
     OLED_TOKENS,
+    LatencyHistory,
+    LatencySparkline,
     OledButton,
     OledDotPill,
     ProfileListView,
+    ShieldRing,
     configure_oled_ttk_styles,
     enable_hidpi,
     make_oled_menu,
     resolve_fonts,
+)
+from core.ui_seasonal import (
+    SnowField,
+    SnowOverlay,
+    draw_snowflake,
+    seasonal_theme_available,
+    seasonal_theme_enabled,
 )
 from core.updater import (
     UPDATE_ALLOWED_EXTS,
@@ -296,6 +309,11 @@ class HubApp:
         self.doh_var = tk.BooleanVar(value=bool(self.cfg.get('chrome_doh', True)))
         self.speech_block_var = tk.BooleanVar(value=bool(self.cfg.get('block_speech_api', True)))
         self.autostart_var = tk.BooleanVar(value=bool(get_autostart_status().get('enabled', False)))
+        # Новогодняя тема: переключатель в «Опции ▾», сама гаснет с SEASONAL_THEME_END_DATE
+        self.seasonal_var = tk.BooleanVar(value=seasonal_theme_enabled(self.cfg))
+        self.latency_history = LatencyHistory(maxlen=20)
+        self._layer_levels = {}
+        self.snow = None
         self.search_var = tk.StringVar()
         self.search_var.trace_add('write', lambda *_: self.refresh_list())
 
@@ -333,6 +351,9 @@ class HubApp:
         self.tray.start()
 
         self._build_ui()
+        self.snow = SnowOverlay(self.root, ledge_provider=self._snow_ledges)
+        if self.seasonal_var.get():
+            self.root.after(900, self._apply_seasonal_theme)
         self.refresh_list()
         self.refresh_tz_label()
         self._refresh_protection_layers()
@@ -471,9 +492,10 @@ class HubApp:
 
         brand = tk.Frame(header, bg=bg)
         brand.pack(side='left')
-        b_dot = tk.Canvas(brand, width=10, height=10, bg=bg, highlightthickness=0, bd=0)
-        b_dot.create_oval(1, 1, 9, 9, fill=accent, outline='')
-        b_dot.pack(side='left', padx=(0, 8), pady=(2, 0))
+        # Точка-акцент бренда; в новогодней теме — тонкая sky-снежинка (минимум декора)
+        self.brand_mark = tk.Canvas(brand, width=16, height=16, bg=bg, highlightthickness=0, bd=0)
+        self.brand_mark.pack(side='left', padx=(0, 7), pady=(2, 0))
+        self._draw_brand_mark()
         tk.Label(
             brand, text='Чистый хром', bg=bg, fg=fg,
             font=(f_disp, 13, 'bold'),
@@ -514,46 +536,7 @@ class HubApp:
         )
         self.status_card.pack(fill='x', padx=18, pady=(0, 10))
 
-        net_row = tk.Frame(self.status_card, bg=card)
-        net_row.pack(fill='x')
-
-        self.ip_dot = tk.Canvas(net_row, width=10, height=10, bg=card, highlightthickness=0, bd=0)
-        self._ip_dot_id = self.ip_dot.create_oval(1, 1, 9, 9, fill=THEME['warn'], outline='')
-        self.ip_dot.pack(side='left', padx=(0, 9), pady=(1, 0))
-
-        self.vpn_lbl = tk.Label(
-            net_row, text='Проверка IP, геолокации Google и нейросетей...',
-            bg=card, fg=fg, font=(f_ui, 10, 'bold'), anchor='w',
-        )
-        self.vpn_lbl.pack(side='left', fill='x', expand=True, padx=(0, 10))
-
-        OledButton(
-            net_row, text='Корзина', command=self.show_trash_dialog,
-            variant='ghost', height=26, radius=7, padx=10, font=(f_ui, 8, 'bold'), bg_parent=card,
-        ).pack(side='right')
-        self.trash_btn = net_row.winfo_children()[-1]
-
-        OledButton(
-            net_row, text='Ссылка', command=self.open_external_link_dialog,
-            variant='ghost', height=26, radius=7, padx=10, font=(f_ui, 8, 'bold'), bg_parent=card,
-        ).pack(side='right', padx=(0, 5))
-
-        OledButton(
-            net_row, text='VPN', command=self.show_vpn_guard_dialog,
-            variant='accent_soft', height=26, radius=7, padx=11, font=(f_ui, 8, 'bold'), bg_parent=card,
-        ).pack(side='right', padx=(0, 5))
-
-        self.clean_lbl = tk.Label(
-            self.status_card, text='Анализ чистоты IP, Google Terms, Google One и капчи Search...',
-            bg=card, fg=fg_sec, font=(f_ui, 9), anchor='w',
-        )
-        self.clean_lbl.pack(fill='x', padx=(19, 0), pady=(3, 1))
-
-        self.geo_tz_lbl = tk.Label(
-            self.status_card, text='Определение часового пояса VPN...',
-            bg=card, fg=muted, font=(f_ui, 8), anchor='w',
-        )
-        self.geo_tz_lbl.pack(fill='x', padx=(19, 0), pady=(0, 8))
+        self._build_status_hero(self.status_card)
 
         # Тонкий hairline-разделитель внутри Bento-карточки
         tk.Frame(self.status_card, bg='#141925', height=1).pack(fill='x', pady=(0, 9))
@@ -787,6 +770,102 @@ class HubApp:
         )
         self.update_btn.pack(side='right', padx=(0, 10))
 
+    # --- Новогодняя тема ---
+    def _draw_brand_mark(self):
+        c = self.brand_mark
+        c.delete('all')
+        if self.seasonal_var.get():
+            draw_snowflake(c, 8, 8, 6.5, THEME['accent'], width=1.3)
+        else:
+            c.create_oval(4, 4, 12, 12, fill=THEME['accent'], outline='')
+
+    def _snow_ledges(self):
+        # Снег копится «местами» на верхних краях карточки статуса, списка и главных кнопок
+        return [
+            ('status', self.status_card),
+            ('list', self.listbox),
+            ('launch', self.launch_btn),
+            ('iso', self.iso_btn),
+            ('opts', self.opts_menu_btn),
+        ]
+
+    def _apply_seasonal_theme(self):
+        on = bool(self.seasonal_var.get()) and seasonal_theme_available()
+        if hasattr(self, 'brand_mark'):
+            self._draw_brand_mark()
+        if self.snow is None:
+            return
+        if on and not self.snow.running:
+            self.snow.start()
+        elif not on and self.snow.running:
+            self.snow.stop()
+
+    def _on_seasonal_toggled(self):
+        if seasonal_theme_available():
+            self.cfg['seasonal_theme'] = bool(self.seasonal_var.get())
+            save_app_config(self.cfg)
+        else:
+            self.seasonal_var.set(False)
+        self._apply_seasonal_theme()
+
+    def _build_status_hero(self, parent):
+        """Hero-ряд карточки статуса: Кольцо защиты · строки IP/чистоты/пояса · [кнопки над Пульсом сети].
+
+        Пульс сети стоит в правой колонке под кнопками, а не в одной строке с текстом,
+        чтобы главная строка (страна · IP · провайдер) помещалась целиком и при minsize 880."""
+        card = THEME['card']
+        f_ui = self.fonts['ui']
+        hero = tk.Frame(parent, bg=card)
+        hero.pack(fill='x', pady=(0, 8))
+        self.status_hero = hero
+
+        self.shield_ring = ShieldRing(hero, self.fonts, size=64, bg_parent=card, command=self.show_leak_audit_dialog)
+        self.shield_ring.pack(side='left', padx=(0, 14), anchor='n')
+
+        right_col = tk.Frame(hero, bg=card)
+        right_col.pack(side='right', anchor='n', padx=(10, 0))
+        self.status_right_col = right_col
+        hero_btns = tk.Frame(right_col, bg=card)
+        hero_btns.pack(side='top', anchor='e')
+        OledButton(
+            hero_btns, text='VPN', command=self.show_vpn_guard_dialog,
+            variant='accent_soft', height=26, radius=7, padx=11, font=(f_ui, 8, 'bold'), bg_parent=card,
+        ).pack(side='left', padx=(0, 5))
+        OledButton(
+            hero_btns, text='Ссылка', command=self.open_external_link_dialog,
+            variant='ghost', height=26, radius=7, padx=10, font=(f_ui, 8, 'bold'), bg_parent=card,
+        ).pack(side='left', padx=(0, 5))
+        self.trash_btn = OledButton(
+            hero_btns, text='Корзина', command=self.show_trash_dialog,
+            variant='ghost', height=26, radius=7, padx=10, font=(f_ui, 8, 'bold'), bg_parent=card,
+        )
+        self.trash_btn.pack(side='left')
+
+        self.pulse_spark = LatencySparkline(right_col, self.fonts, width=224, height=42, bg_parent=card)
+        self.pulse_spark.pack(side='top', anchor='e', pady=(6, 0))
+
+        info = tk.Frame(hero, bg=card)
+        info.pack(side='left', fill='x', expand=True)
+
+        self.vpn_lbl = tk.Label(
+            info, text='Проверка IP, геолокации Google и нейросетей...',
+            bg=card, fg=THEME['fg'], font=(f_ui, 10, 'bold'), anchor='w',
+        )
+        self.vpn_lbl.pack(fill='x', pady=(4, 0))
+
+        self.clean_lbl = tk.Label(
+            info, text='Анализ чистоты IP, Google Terms, Google One и капчи Search...',
+            bg=card, fg=THEME['fg_sec'], font=(f_ui, 9), anchor='w',
+        )
+        self.clean_lbl.pack(fill='x', pady=(3, 1))
+
+        self.geo_tz_lbl = tk.Label(
+            info, text='Определение часового пояса VPN...',
+            bg=card, fg=THEME['muted'], font=(f_ui, 8), anchor='w',
+        )
+        self.geo_tz_lbl.pack(fill='x')
+        return hero
+
     def _popup_under_widget(self, widget, menu):
         try:
             x = widget.winfo_rootx()
@@ -864,6 +943,13 @@ class HubApp:
             command=self._on_autostart_toggled,
             selectcolor=THEME['accent'],
         )
+        if seasonal_theme_available():
+            menu.add_checkbutton(
+                label=f"Новогодняя тема — снег (до {SEASONAL_THEME_END_DATE.strftime('%d.%m.%Y')})",
+                variable=self.seasonal_var,
+                command=self._on_seasonal_toggled,
+                selectcolor=THEME['accent'],
+            )
         menu.add_separator()
         menu.add_command(label='Аудит утечек и User-Щит (без UAC)...', command=self.show_leak_audit_dialog)
         menu.add_command(label='Журнал событий и диагностика...', command=self.show_event_log_dialog)
@@ -1319,6 +1405,11 @@ class HubApp:
 
     def exit_app(self):
         try:
+            if self.snow:
+                self.snow.stop()
+        except Exception:
+            pass
+        try:
             self.ai_guard.stop()
         except Exception:
             pass
@@ -1395,6 +1486,9 @@ class HubApp:
         )
 
     def _poll_vpn_adapter(self):
+        if self.seasonal_var.get() and not seasonal_theme_available():
+            self.seasonal_var.set(False)  # 1 марта 2027: тема гаснет сама, без перезапуска
+            self._apply_seasonal_theme()
         self.active_vpn_adapter = get_best_vpn_adapter()
         self._refresh_protection_layers()
         self.root.after(5000, self._poll_vpn_adapter)
@@ -1406,7 +1500,10 @@ class HubApp:
         warn_s = (THEME['warn'], '#fde68a', '#161207', OLED_TOKENS['warn_border'])
         off_s = (THEME['muted'], THEME['muted'], '#0c0f15', THEME['border'])
 
+        level_of = {id(good_s): 'good', id(warn_s): 'warn', id(off_s): 'off'}
+
         def set_pill(key, label, st_tuple):
+            self._layer_levels[key] = level_of.get(id(st_tuple), 'off')
             pill = self.layer_badges.get(key)
             if pill:
                 dot_c, fg_c, fill_c, bd_c = st_tuple
@@ -1427,6 +1524,10 @@ class HubApp:
             set_pill('vpnguard', 'VPN Guard · выкл', off_s)
 
         set_pill('aiguard', 'AI Guard' if self.ai_guard.enabled else 'AI Guard · выкл', good_s if self.ai_guard.enabled else off_s)
+        if hasattr(self, 'shield_ring'):
+            self.shield_ring.set_layers(
+                [self._layer_levels.get(k, 'off') for k in ('vpnguard', 'ks', 'aiguard', 'geoid', 'webrtc')]
+            )
 
         if hasattr(self, 'trash_btn'):
             cnt = len(list_trash_items(TRASH_DIR))
@@ -1945,23 +2046,33 @@ class HubApp:
         def worker():
             if self._ip_refreshing or self._launching:
                 return
-            cur_ip, _ = quick_check_ip(timeout=2)
+            # Пульс сети: RTT = запрос→первый байт по открытому TLS через туннель (почти пинг), а не вся проверка
+            cur_ip, _, rtt_ms, _total_ms = quick_check_ip_timed(timeout=2)
+            self.root.after(0, lambda m=rtt_ms, ip=cur_ip: self._record_pulse(m, ip or ''))
             known_ip = (self.ip_state or {}).get('ip')
             if cur_ip and known_ip and known_ip != '?' and cur_ip != known_ip:
                 self.root.after(0, self.refresh_ip_async)
         threading.Thread(target=worker, daemon=True).start()
         self.root.after(10000, self._background_ip_watch)
 
+    def _record_pulse(self, ms, ip=''):
+        if ip and ms is None:
+            self.latency_history.note_ip(ip)  # IP есть, тайминга нет — это не сбой, точку не ставим
+        else:
+            self.latency_history.add(ms if ip else None, ip)
+        if hasattr(self, 'pulse_spark'):
+            self.pulse_spark.set_history(self.latency_history)
+
     def refresh_ip_async(self, on_done=None):
         if self._ip_refreshing:
             return
         self._ip_refreshing = True
-        self.ip_dot.itemconfig(self._ip_dot_id, fill=THEME['warn'])
+        self.shield_ring.set_center('…', THEME['muted'])
         self.vpn_lbl.config(text='Проверка IP, геолокации Google и нейросетей...', fg=THEME['fg_sec'])
         self.clean_lbl.config(text='Чистота IP и сплит-роутинг: проверяется...', fg=THEME['muted'])
         self.geo_tz_lbl.config(text='Часовой пояс VPN: определяется...', fg=THEME['muted'])
         for key, (title, pill) in self.service_badges.items():
-            pill.set_state(text=f'{title} · …', dot_color=THEME['muted'], fg=THEME['muted'], fill='#0c0f15', border=THEME['border'])
+            pill.set_state(text=f'{title} · …', dot_color=THEME['muted'], fg=THEME['muted'], fill='#0c0f15', border=THEME['border'], meta='')
 
         def worker():
             st = check_ip_and_ai_services()
@@ -1984,17 +2095,18 @@ class HubApp:
         }
 
         head = f"{st['ipinfo_country']} — {st['country_name']} ({st['city']})  ·  {st['ip']}  ·  {st['org']}"
+        ring_cc = (st.get('ipinfo_country') or '?')[:3]
         if st['ok'] and st['clean_level'] == 'good':
-            self.ip_dot.itemconfig(self._ip_dot_id, fill=THEME['good'])
+            self.shield_ring.set_center(ring_cc, THEME['fg'])
             self.vpn_lbl.config(text=head, fg=THEME['fg'])
         elif st['ipinfo_country'] in BLOCKED_AI_COUNTRIES:
-            self.ip_dot.itemconfig(self._ip_dot_id, fill=THEME['bad'])
+            self.shield_ring.set_center(ring_cc, THEME['bad'])
             self.vpn_lbl.config(text='БЛОКИРУЕМАЯ СТРАНА (ВКЛЮЧИТЕ VPN) · ' + head, fg=THEME['bad'])
         elif st['any_service_bad'] or st['clean_level'] == 'bad':
-            self.ip_dot.itemconfig(self._ip_dot_id, fill=THEME['bad'])
+            self.shield_ring.set_center(ring_cc, THEME['bad'])
             self.vpn_lbl.config(text='ОПАСНО · ' + head, fg=THEME['bad'])
         else:
-            self.ip_dot.itemconfig(self._ip_dot_id, fill=THEME['warn'])
+            self.shield_ring.set_center(ring_cc, THEME['warn'])
             self.vpn_lbl.config(text=head, fg='#fde68a')
 
         one_cur = st.get('g_one_currency', 'unknown')
@@ -2041,10 +2153,12 @@ class HubApp:
                     lbl_txt = f"{title} · {short_txt[4:-1]}"
                 else:
                     lbl_txt = f"{title} · {short_txt}"
+                ttfb = svc.get('ttfb_ms')
                 pill.set_state(
                     text=lbl_txt,
                     dot_color=dot_colors.get(lv, THEME['muted']),
                     fg=fg_c, fill=fill_c, border=bd_c,
+                    meta=f'{int(ttfb)}мс' if isinstance(ttfb, (int, float)) and ttfb > 0 else '',
                 )
         self._update_region_ui()
         self.refresh_list()
@@ -2404,6 +2518,8 @@ class HubApp:
             self.glic_var.set(bool(self.cfg.get('glic_enabled', True)))
             self.doh_var.set(bool(self.cfg.get('chrome_doh', True)))
             self.speech_block_var.set(bool(self.cfg.get('block_speech_api', True)))
+            self.seasonal_var.set(seasonal_theme_enabled(self.cfg))
+            self._apply_seasonal_theme()
             self.reload_profiles()
             self._refresh_protection_layers()
             messagebox.showinfo('Импорт завершён', 'Настройки, цветовые метки, заметки и привязки стран успешно импортированы.')
