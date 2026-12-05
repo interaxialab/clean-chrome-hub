@@ -26,7 +26,7 @@
 │   ├── event_log.py        # Кольцевой JSONL журнал событий + anonymize_text + анонимный отчёт для чата/Issues
 │   ├── ui_oled.py          # Obsidian True OLED дизайн-система: токены, HiDPI, OledButton (Tab/Enter/Space), OledDotPill, ProfileListView
 │   ├── win_system.py       # Windows GeoID, timezone_recovery.json, нативный Win32TrayIcon (Shell_NotifyIconW)
-│   ├── win_net.py          # Win32 TUN/VPN адаптеры, поиск VPN-клиентов, сокетный VPNGatewayServer (IP_UNICAST_IF, keep-alive DoHSession / resolve_via_doh / close_doh_sessions, постоянный gateway_port)
+│   ├── win_net.py          # Win32 TUN/VPN адаптеры, поиск VPN-клиентов, сокетный VPNGatewayServer (IP_UNICAST_IF, пул DoHSession (2 на сервер) / resolve_via_doh / close_doh_sessions, постоянный gateway_port)
 │   ├── win_proc.py         # Нативный Win32 поиск chrome.exe (< 10 мс без PowerShell), SingleInstanceGuard + IPC
 │   ├── ai_guard.py         # Win32 CreateToolhelp32Snapshot сторож настольных AI-программ
 │   ├── privacy_shield.py   # Read-only аудит утечек (IPv6, DNS egress, профиль, ОС) + обратимый HKCU user-щит (без UAC)

@@ -28,10 +28,10 @@ python build_release.py
 |---|---|
 | Добавить страну, язык, часовой пояс или сменить репозиторий форка | `core/constants.py` |
 | Поменять цвета, радиусы, шрифты, кнопки или карточки профилей | `core/ui_oled.py` |
-| Добавить проверку нового AI-сервиса или сменить URL проверки IP | `core/ip_checker.py` |
+| Добавить проверку нового AI-сервиса, сменить URL проверки IP или fallback смещения (`check_proxy_geo`) | `core/ip_checker.py` |
 | Добавить флаг запуска Chrome или изменить патчинг `Preferences` / `Local State` | `core/chrome_engine.py` |
 | Настроить список приложений `AI Guard` или защищённые процессы | `core/ai_guard.py` |
-| Настроить сокетный `VPN Guard` (keep-alive `DoHSession`, постоянный `gateway_port`) или детектор VPN-клиентов | `core/win_net.py` |
+| Настроить сокетный `VPN Guard` (пул `DoHSession` 2 на сервер, постоянный `gateway_port`) или детектор VPN-клиентов | `core/win_net.py` |
 | Изменить read-only аудит утечек или HKCU user-щит | `core/privacy_shield.py` |
 | Доработать Сейфы, 30-дневную Корзину или DPAPI `.zip`/`.json` бэкапы | `core/vault_trash.py`, `core/backup_manager.py` |
 | Изменить журнал событий или анонимизацию отчётов | `core/event_log.py` |
