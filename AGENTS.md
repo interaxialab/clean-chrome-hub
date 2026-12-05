@@ -19,12 +19,13 @@
 ├── hub.py                  # Главный UI-контроллер (HubApp), меню, диалоги + реэкспорт из core/
 ├── core/
 │   ├── __init__.py
-│   ├── constants.py        # APP_VERSION='1.4.2', пути, COUNTRY_PROFILES, IANA_TO_WINDOWS_TZ, THEME, GITHUB_REPO
+│   ├── constants.py        # APP_VERSION='1.4.2', SEASONAL_THEME_END_DATE (2027-03-01), пути, COUNTRY_PROFILES, IANA_TO_WINDOWS_TZ, THEME, GITHUB_REPO
 │   ├── chrome_engine.py    # Поиск Chrome, 3x WebRTC/DoH/TTS харденинг, патчинг, профили, normalize_proxy_url, proxy_dns_leak_warning, launch_conflict, resolve_launch_region, collect_tz_status_snapshot, WATCHER_SOURCE
 │   ├── ip_checker.py       # Параллельная проверка IP, check_proxy_geo (регион прокси профиля), чистоты, Google Terms/One/валюты/YT/Search CAPTCHA и 6 AI (TTFB)
 │   ├── updater.py          # Защищённый автообновлятор GitHub Releases (SHA-256, Zip-Slip/Bomb, backup_prev откат)
 │   ├── event_log.py        # Кольцевой JSONL журнал событий + anonymize_text + анонимный отчёт для чата/Issues
-│   ├── ui_oled.py          # Obsidian True OLED дизайн-система: токены, HiDPI, OledButton (Tab/Enter/Space), OledDotPill, ProfileListView
+│   ├── ui_oled.py          # Obsidian True OLED дизайн-система: токены, HiDPI, OledButton (Tab/Enter/Space), OledDotPill, ProfileListView, ShieldRing (кольцо 5 слоёв защиты), LatencySparkline (пульс сети)
+│   ├── ui_seasonal.py      # Новогодняя тема: SnowOverlay (снег поверх окна, сугробы, смахивание мышью, ≤24 FPS), гаснет сама с SEASONAL_THEME_END_DATE
 │   ├── win_system.py       # Windows GeoID, timezone_recovery.json, нативный Win32TrayIcon (Shell_NotifyIconW)
 │   ├── win_net.py          # Win32 TUN/VPN адаптеры, поиск VPN-клиентов, сокетный VPNGatewayServer (IP_UNICAST_IF, пул DoHSession (2 на сервер) / resolve_via_doh / close_doh_sessions, постоянный gateway_port)
 │   ├── win_proc.py         # Нативный Win32 поиск chrome.exe (< 10 мс без PowerShell), SingleInstanceGuard + IPC
@@ -49,7 +50,7 @@
 
 - `USER_DATA_DIR`: `%LOCALAPPDATA%\Google\Chrome\User Data`
 - `ISO_DIR`: `%LOCALAPPDATA%\Google\Chrome\AI_Isolated_Session`
-- `CONFIG_DIR`: `%LOCALAPPDATA%\CleanChromeHub\` (`config.json` включая `gateway_port` 1024–65535, `timezone_recovery.json`, `shield_backup.json`, `events.log`, `vaults\`, `trash\`, `backup_prev\`)
+- `CONFIG_DIR`: `%LOCALAPPDATA%\CleanChromeHub\` (`config.json` включая `gateway_port` 1024–65535 и `seasonal_theme`, `timezone_recovery.json`, `shield_backup.json`, `events.log`, `vaults\`, `trash\`, `backup_prev\`)
 - `WATCH_PY`: `%TEMP%\clean_chrome_watch.py` + lock-файлы `clean_chrome_tz_all.pid` (основной Chrome) и **уникальный на каждый Сейф/изолированную сессию** `clean_chrome_tz_pid_<token>_<id>.pid` (`make_pid_lock_path`); старый общий `clean_chrome_tz_pid.pid` только читается для совместимости. В lock пишутся `proxy` и `region` — Хаб проверяет оба через `launch_conflict` (fail-closed) и не открывает профиль в уже запущенном Chrome с чужим прокси или регионом. Kill-Switch в watcher проверяет IP через тот же `proxy`.
 
 ---
