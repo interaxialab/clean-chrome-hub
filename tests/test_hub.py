@@ -1664,6 +1664,63 @@ class TestP2Hardening(unittest.TestCase):
             win_net.clear_doh_cache()
             win_net.close_doh_sessions()
 
+    # --- D2: fallback utc_offset в check_proxy_geo через ip-api (только при неизвестной зоне и стране)
+    def test_d2_proxy_geo_offset_fallback(self):
+        from unittest import mock
+        from core import chrome_engine as ce, ip_checker
+
+        # 1. Зона и страна известны -> ровно 2 вызова (trace + ipinfo), ip-api НЕ вызывается
+        trace_jp = b'ip=203.0.113.10\nloc=JP\n'
+        ipinfo_jp = b'{"ip":"203.0.113.10","country":"JP","city":"Tokyo","timezone":"Asia/Tokyo"}'
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=[trace_jp, ipinfo_jp]) as m_co:
+            geo_jp = ip_checker.check_proxy_geo('socks5://127.0.0.1:10808', timeout=3)
+        self.assertIsNotNone(geo_jp)
+        self.assertEqual(m_co.call_count, 2)
+        for call in m_co.call_args_list:
+            cmd = call[0][0]
+            self.assertIn('--socks5-hostname', cmd)
+            self.assertNotIn('ip-api.com', ' '.join(cmd))
+
+        # 2. Неизвестная зона и страна -> 3-й вызов к ip-api через тот же прокси;
+        #    resolve_launch_region подбирает Windows-зону по utc_offset
+        trace_uy = b'ip=203.0.113.77\nloc=UY\n'
+        ipinfo_uy = b'{"ip":"203.0.113.77","country":"UY","city":"Montevideo","timezone":""}'
+        ipapi_uy = b'{"status":"success","countryCode":"UY","timezone":"America/Montevideo","offset":-10800}'
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=[trace_uy, ipinfo_uy, ipapi_uy]) as m_co:
+            geo_uy = ip_checker.check_proxy_geo('http://127.0.0.1:7890', timeout=3)
+        self.assertIsNotNone(geo_uy)
+        self.assertEqual(m_co.call_count, 3)
+        self.assertEqual(geo_uy['country'], 'UY')
+        self.assertEqual(geo_uy['utc_offset'], -10800)
+        self.assertEqual(geo_uy['iana_tz'], 'America/Montevideo')
+        for call in m_co.call_args_list:
+            cmd = call[0][0]
+            self.assertIn('-x', cmd)
+            self.assertEqual(cmd[cmd.index('-x') + 1], 'http://127.0.0.1:7890')
+        self.assertIn('ip-api.com', m_co.call_args_list[2][0][0][-1])
+
+        fake_tzs = ({'Montevideo Standard Time', 'UTC'}, {-180: 'Montevideo Standard Time', 0: 'UTC'})
+        with mock.patch.object(ce, 'list_windows_timezones', return_value=fake_tzs):
+            reg_uy, fb_uy = ce.resolve_launch_region('AUTO', ip_state=None, proxy_geo=geo_uy)
+        self.assertFalse(fb_uy)
+        self.assertEqual(reg_uy['country'], 'UY')
+        self.assertEqual(reg_uy['win_tz'], 'Montevideo Standard Time')
+
+        # 3. ip-api вернул мусор или упал -> результат не None, utc_offset is None
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=[trace_uy, ipinfo_uy, b'<html>err</html>']) as m_co:
+            geo_bad = ip_checker.check_proxy_geo('socks5://127.0.0.1:10808', timeout=3)
+        self.assertIsNotNone(geo_bad)
+        self.assertIsNone(geo_bad['utc_offset'])
+        self.assertEqual(m_co.call_count, 3)
+        for call in m_co.call_args_list:
+            self.assertIn('--socks5-hostname', call[0][0])
+
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=[trace_uy, ipinfo_uy, OSError('timeout')]) as m_co:
+            geo_err = ip_checker.check_proxy_geo('socks5://127.0.0.1:10808', timeout=3)
+        self.assertIsNotNone(geo_err)
+        self.assertIsNone(geo_err['utc_offset'])
+        self.assertEqual(m_co.call_count, 3)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

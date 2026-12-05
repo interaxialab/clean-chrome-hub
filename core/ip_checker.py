@@ -13,6 +13,7 @@ from core.constants import (
     BLOCKED_TERMS_KEYWORDS,
     COUNTRY_PROFILES,
     EEA_RESTRICTED_COUNTRIES,
+    IANA_TO_WINDOWS_TZ,
     KNOWN_CURRENCIES,
 )
 
@@ -68,7 +69,8 @@ def quick_check_ip(timeout=2, proxy=''):
 def check_proxy_geo(proxy, timeout=4):
     """Определяет внешний IP и геолокацию через заданный прокси профиля.
 
-    Использует только уже применяемые в Хабе сервисы: Cloudflare trace и ipinfo.io/json.
+    Использует только уже применяемые в Хабе сервисы: Cloudflare trace, ipinfo.io/json
+    и при неизвестных IANA-зоне и стране — ip-api.com для подбора utc_offset.
     Возвращает {'ip', 'country', 'iana_tz', 'utc_offset', 'city'} или None при сбое/мусоре."""
     proxy_args = build_curl_proxy_args(proxy)
     if not proxy_args:
@@ -104,10 +106,38 @@ def check_proxy_geo(proxy, timeout=4):
                     country = info_cc
                 iana_tz = str(info.get('timezone') or '').strip()
                 city = str(info.get('city') or '').strip()
-                if isinstance(info.get('offset'), (int, float)):
-                    utc_offset = info.get('offset')
+                off_val = info.get('offset')
+                if isinstance(off_val, (int, float)) and not isinstance(off_val, bool):
+                    utc_offset = off_val
     except Exception:
         pass
+
+    # Резервный запрос смещения только если IANA-зоны нет в IANA_TO_WINDOWS_TZ и страны нет в COUNTRY_PROFILES
+    if utc_offset is None and iana_tz not in IANA_TO_WINDOWS_TZ and country not in COUNTRY_PROFILES:
+        try:
+            ipapi_cmd = [
+                'curl.exe', '-s', '--max-time', str(timeout),
+            ] + proxy_args + [
+                'http://ip-api.com/json/?fields=status,countryCode,timezone,offset',
+            ]
+            ipapi_raw = subprocess.check_output(
+                ipapi_cmd,
+                stderr=subprocess.DEVNULL, creationflags=0x08000000,
+            ).decode('utf-8', 'ignore').strip()
+            if ipapi_raw.startswith('{'):
+                ia = json.loads(ipapi_raw)
+                if isinstance(ia, dict) and ia.get('status') == 'success':
+                    off_val = ia.get('offset')
+                    if isinstance(off_val, (int, float)) and not isinstance(off_val, bool):
+                        utc_offset = off_val
+                    if not iana_tz and ia.get('timezone'):
+                        iana_tz = str(ia.get('timezone') or '').strip()
+                    if (len(country) != 2 or not country.isalpha() or country == 'XX') and ia.get('countryCode'):
+                        ia_cc = str(ia.get('countryCode') or '').strip().upper()
+                        if len(ia_cc) == 2 and ia_cc.isalpha():
+                            country = ia_cc
+        except Exception:
+            pass
 
     if len(country) != 2 or not country.isalpha() or country == 'XX':
         return None
