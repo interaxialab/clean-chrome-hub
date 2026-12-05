@@ -1,6 +1,6 @@
 # План и ТЗ для Claude Code: «Чистый хром» v1.5 (Roadmap & Engineering Spec)
 
-Этот документ содержит полное техническое задание на следующую итерацию развития проекта **«Чистый хром»** (9 задач в 4 фазах). Задачи спроектированы с учётом всех архитектурных и защитных инвариантов из `AGENTS.md`.
+Этот документ содержит полное техническое задание на следующую итерацию развития проекта **«Чистый хром»** (6 фаз: архитектура, прокси с авторизацией, ежедневный UX, масштабирование, анти-слив харденинг `L1`–`L7` и изолированный «РФ-контур мимо VPN» `RU-1`–`RU-4`). Задачи спроектированы с учётом всех архитектурных и защитных инвариантов из `AGENTS.md`.
 
 ---
 
@@ -174,6 +174,127 @@
    - запуск `python -W default tests\test_hub.py` и `python build_release.py`;
    - публикация GitHub Release с артефактами `CleanChrome_v*_Setup.zip`, `CleanChrome_v*_Setup.exe` и SHA-256 контрольными суммами в теле релиза (в формате, который сразу понимает `core/updater.py:check_github_update`!).
 2. Добавить в `tests/test_hub.py` тест совместимости формата SHA-256 из `release.yml` с парсером `core/updater.py`.
+
+---
+
+## Фаза 5. Углублённая защита от утечек (`L1`–`L7`)
+
+### L1. Защита «0 мс» для VPN в режиме System Proxy (без TUN)
+**Проблема.** В режиме «Системный прокси» (v2rayN, Hiddify, Clash, Nekoray без TUN) `VPNGatewayServer` не поднимается, и Chrome читает прокси из `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`. При закрытии/падении VPN-клиента тот ставит `ProxyEnable = 0`, и открытый Chrome **в ту же миллисекунду молча переходит на прямой домашний IP**, пока Kill-Switch спит 2–4 с.
+
+**Что сделать:**
+1. В `core/win_net.py` добавить `read_windows_system_proxy() -> str` (чтение `ProxyEnable` и `ProxyServer` из `HKCU\...\Internet Settings`, парсинг форматов `127.0.0.1:10808`, `http=127.0.0.1:7890;https=...`, `socks=127.0.0.1:1080`).
+2. Если у профиля нет собственного `proxy_url`, нет активного TUN-адаптера, но включён системный прокси Windows — передавать его в Chrome **явно** через `--proxy-server=...` (пиннинг прокси на всю сессию браузера). Тогда при выключении v2rayN/Hiddify порт закроется и Chrome выдаст `ERR_PROXY_CONNECTION_FAILED` (**0 мс утечки, fail-closed без отката на DIRECT**).
+3. Дополнительно подписать фоновый сторож на `RegNotifyChangeKeyValue` по `Internet Settings` для мгновенного оповещения пользователя в UI/трее.
+4. **Тест:** `test_l1_system_proxy_parsing_and_pinning` (все форматы `ProxyServer`, `ProxyEnable=0/1`).
+
+---
+
+### L2. Контроль утечки IPv6 мимо IPv4-туннеля на главном экране (Dual-Stack Happy Eyeballs)
+**Проблема.** Если провайдер выдаёт реальный IPv6, а VPN маршрутизирует только IPv4 (`0.0.0.0/0`), главная проверка по IPv4 показывает `NL`/`JP`, но открытый без прокси Chrome по Happy Eyeballs за 25 мс уходит на `google.com` и `gemini.google.com` с реального российского IPv6.
+
+**Что сделать:**
+1. В `core/ip_checker.py` (`check_ip_and_ai_services`) добавить быстрый параллельный `curl.exe -6 -s --max-time 2 https://[2606:4700:4700::1111]/cdn-cgi/trace` (или эквивалент без новых доменов).
+2. Если обнаружен внешний IPv6 и его страна входит в `BLOCKED_AI_COUNTRIES` или не совпадает со страной IPv4 (`ipv6_leak = True`):
+   - помечать `overall_ok = False`, выводить явное предупреждение на главном экране и в `_confirm_ip_if_bad`;
+   - при включённом `VPNGatewayServer` или прокси профиля (`--proxy-server=http://127.0.0.1:...`) отмечать, что локальный IPv4-шлюз перекрывает утечку IPv6 для Chrome, а при запуске напрямую — рекомендовать включить `VPN Guard`.
+3. **Тест:** `test_l2_dual_stack_ipv6_leak_detection` (мок IPv4=NL + IPv6=RU → `ipv6_leak=True`, `ok=False`; нет IPv6 → `ipv6_leak=False`).
+
+---
+
+### L3. Жёсткий запрет локального DNS в Chrome при работе через прокси (`--host-resolver-rules`)
+**Проблема.** Даже при `--proxy-server=...` отдельные внутренние подсистемы Chromium (предзагрузка, проверка компонентов, старт до инициализации DoH) могут обратиться к системному резолверу ОС.
+
+**Что сделать:**
+1. В `build_chrome_hardening_args` / формировании флагов прокси: когда активен прокси (`socks5://` или `http://` с удалённым/шлюзовым резолвингом), добавлять `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE ::1, EXCLUDE localhost`.
+2. Проверить совместимость с `dns_over_https` в `Local State`: при активном `--host-resolver-rules` и прокси не создавать цикл резолвинга шаблона `cloudflare-dns.com` (либо добавлять хост DoH-шаблона в `EXCLUDE`, если трафик к нему всё равно идёт через `--proxy-server`, либо переводить встроенный DoH в `automatic`, т.к. наш шлюз `VPNGatewayServer` уже сам резолвит через `DoHSession` внутри туннеля!). Тщательно проверить этот момент перед включением.
+3. **Тест:** `test_l3_host_resolver_rules_with_proxy`.
+
+---
+
+### L4. Мгновенный событийный Kill-Switch (< 5 мс) и заморозка сетевого процесса Chrome
+**Проблема.** Опрос IP раз в 2 с + `taskkill` (200–400 мс) оставляют окно, в которое сетевой подпроцесс Chrome успевает дослать пакеты при внезапном падении не-TUN соединения.
+
+**Что сделать:**
+1. В `WATCHER_SOURCE` добавить фоновый слушатель `iphlpapi.NotifyAddrChange` / `NotifyRouteChange` (приватный `WinDLL('iphlpapi')` с `OVERLAPPED` + `CreateEventW`), который мгновенно будит `kill_switch_loop()` при любом изменении IP-адресов или таблицы маршрутизации Windows, не дожидаясь истечения 2-секундного таймера.
+2. Перед вызовом `taskkill` в экстренном Kill-Switch быстро находить процесс `--utility-sub-type=network.mojom.NetworkService` (и корневые браузерные PID) и первыми вызывать для них `TerminateProcess` (или `ntdll.NtSuspendProcess`), обрубая сокеты Chrome за < 1 мс.
+3. **Тест:** проверка компиляции `WATCHER_SOURCE` и модульный тест поиска/приоритета `NetworkService` на моках PEB/командных строк.
+
+---
+
+### L5. Защита шлюзов от DNS Rebinding и сканирования локальной сети (`ipaddress.is_global`)
+**Проблема.** В `VPNGatewayServer._connect_via_vpn` сейчас проверяется только `dest_ip.startswith('127.')`, но не блокируются `0.0.0.0`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `100.64.0.0/10` (CGNAT) и multicast. Через DNS-rebinding сайт мог бы прощупать домашний роутер `192.168.1.1` или соседние локальные сервисы.
+
+**Что сделать:**
+1. Вынести функцию `is_public_unicast_ip(ip_str) -> bool` на базе стандартного модуля `ipaddress` (`ip.is_global and not ip.is_multicast and not ip.is_Loopback ...`).
+2. Применять её во всех исходящих коннекторах (`VPNGatewayServer._connect_via_vpn` и `LocalAuthProxyForwarder`).
+3. **Тест:** `test_l5_gateway_blocks_private_linklocal_cgnat_and_loopback_ips`.
+
+---
+
+### L6. Аудит и очистка регионального бренд-кода установки Chrome (`RLZ` / `brand`)
+**Проблема.** Установщик Chrome, скачанный когда-то без VPN с регионального сайта Google, прописывает промо-код бренда в `Local State` (`brand` / `rlz_ping_delay`) и `HKCU\Software\Google\Common\Rlz`, который отправляется в `X-Rlz-String`.
+
+**Что сделать:**
+1. В `core/privacy_shield.py` (`run_leak_audit`) добавить read-only проверку наличия `HKCU\Software\Google\Common\Rlz` и ключей `brand` в `Local State`.
+2. В `apply_user_shield` / `restore_user_shield` добавить обратимое резервное копирование и очистку `HKCU\Software\Google\Common\Rlz` (строго HKCU, без UAC, с полным восстановлением при откате щита), а в `harden_user_data` — очистку регионального `brand` в изолированных профилях/Сейфах.
+3. **Тест:** `test_l6_rlz_audit_and_reversible_shield` на моках `winreg`.
+
+---
+
+### L7. Очистка новых трекинг-хранилищ Chrome 130+ (`Shared Dictionary`, `Privacy Sandbox`)
+**Что сделать:**
+1. В `patch_prefs_dict` отключать локальные рекламные/антифрод API `privacy_sandbox` (`m1.topics_enabled = False`, `m1.fledge_enabled = False`, `m1.ad_measurement_enabled = False`).
+2. В `PROFILE_SOFT_DIRS` (`core/constants.py`) добавить `'Shared Dictionary'` (кэш словарей сжатия Chrome, способный работать как кросс-сессионный идентификатор; его удаление **не** разлогинивает из аккаунтов).
+3. **Тест:** `test_l7_privacy_sandbox_prefs_and_shared_dictionary_soft_clean`.
+
+---
+
+## Фаза 6. Изолированный «РФ-контур мимо VPN» (банки, Госуслуги, маркетплейсы без выключения VPN и без видимости для Google)
+
+### Архитектурный разбор (ПОЧЕМУ НЕЛЬЗЯ делать `--proxy-bypass-list=*.ru` в AI-профиле!)
+Наивный обход прокси по маске `*.ru;*.рф` внутри обычного/AI-профиля Chrome **категорически запрещён** по трём причинам:
+1. **Маяк утечки реального IP на любом сайте:** любая зарубежная страница, открытая в AI-профиле, может вставить скрытый `<img src="https://any-domain.ru/1.png">` — Chrome обойдёт прокси и мгновенно засветит домашний IP пользователя с привязкой к текущей веб-сессии.
+2. **Слив истории РФ-сайтов напрямую в Google:** в профиле с Google-аккаунтом Chrome Sync, SafeBrowsing, GTM/Google Analytics/reCAPTCHA на российских сайтах (Ozon, Avito, Habr, HH и др.) сразу связывают посещение `.ru`-ресурсов с иностранным Google-профилем и куками.
+3. **Бан со стороны самих банков/Госуслуг:** в AI-профиле выставлены иностранный язык (`en-US`/`ja-JP`), иностранный часовой пояс и отключены привычные параметры — антифрод банков воспринимает это как взлом.
+
+### Правильное решение: Двухконтурная архитектура («Чистый AI-контур» + «Прямой РФ-контур»)
+
+#### RU-1. Локальный шлюз прямого выхода через физический адаптер провайдера (`DirectNICGateway`)
+**Что сделать (`core/win_net.py`):**
+1. Добавить `get_best_physical_adapter()`: находит активный физический Ethernet/Wi-Fi адаптер (`not is_vpn`, есть IPv4-адрес и локальный шлюз провайдера, например `192.168.x.1`), даже когда поверх системы поднят TUN-интерфейс VPN с маршрутом `0.0.0.0/1`.
+2. Реализовать `DirectNICGateway` на `127.0.0.1:<port>` (`SO_EXCLUSIVEADDRUSE`):
+   - Привязывает исходящие TCP-сокеты через `setsockopt(IPPROTO_IP, IP_UNICAST_IF, phys_if_index)` напрямую к физическому адаптеру провайдера **в обход TUN-интерфейса VPN** (без прав администратора и без изменения таблиц маршрутизации Windows!).
+   - Резолвит домены строго через DNS на этом же физическом адаптере (`IP_UNICAST_IF` к DNS шлюза роутера / `77.88.8.8`), чтобы российские CDN (Сбер, Госуслуги, Кинопоиск, ВК, Ozon) отдавали ближайшие российские узлы, а не зарубежные.
+   - Блокирует приватные/loopback IP (`is_public_unicast_ip` из `L5`).
+   - Добавить самопроверку `probe_direct_nic(timeout=2.5)`: проверяет, пропускает ли VPN-клиент пакеты с физического `if_index` (если в стороннем VPN-клиенте включён жёсткий ядерный WFP Kill-Switch, блокирующий физическую карту — честно сообщает пользователю и подсказывает настройку).
+   - Если же VPN работает в режиме **System Proxy** (без TUN) — прямой выход работает ещё проще через `--no-proxy-server`!
+
+#### RU-2. Отдельный «РФ-контур» (`%LOCALAPPDATA%\CleanChromeHub\ru_contour`) — невидимый для Google
+**Что сделать (`core/chrome_engine.py`, `core/vault_trash.py`, `hub.py`):**
+1. Создать специальный изолированный профиль-контур со своим собственным `--user-data-dir=%LOCALAPPDATA%\CleanChromeHub\ru_contour` (полностью вне `Google\Chrome\User Data` и вне AI-Сейфов — общих кук, кэшей, `Local State` и истории с Google-профилями **ноль**).
+2. При запуске РФ-контура **вырезать все фоновые обращения Chrome к Google**, чтобы браузер не стучал об открытых `.ru`-сайтах:
+   - флаги: `--disable-sync`, `--disable-background-networking`, `--disable-domain-reliability`, `--disable-client-side-phishing-detection`, `--no-pings`, `--metrics-recording-only`, `--no-first-run`, `--no-default-browser-check`;
+   - в `ru_contour/Default/Preferences`: `safebrowsing.enabled = False`, `safebrowsing.enhanced = False`, `url_keyed_anonymized_data_collection.enabled = False`, `signin.allowed = False` (запрет случайного входа в Google-аккаунт внутри РФ-контура!), `intl.accept_languages = 'ru-RU,ru'`;
+   - язык интерфейса и заголовков: `--lang=ru`, `--accept-lang=ru-RU,ru`.
+3. **Часовой пояс без поломки открытых AI-профилей:**
+   - Передавать процессу РФ-контура переменную окружения `TZ=<home_iana_tz>` (например, `Asia/Vladivostok` или `Europe/Moscow`, вычисленную из `home_tz` по обратной карте `WINDOWS_TO_IANA_TZ`), чтобы V8/ICU внутри процесса РФ-контура видел родной российский часовой пояс **даже тогда, когда параллельно открыт AI-профиль под Токио/США**! (Проверить поведение `env['TZ']` в Chromium на Windows; если ни один AI-профиль не открыт — системный пояс ОС и так родной.)
+4. Опционально (если реализован `V15-8`): позволить выбрать для РФ-контура другой установленный в системе браузер (например, Edge или Яндекс.Браузер), чтобы бинарник `chrome.exe` вообще не касался российских сайтов.
+
+#### RU-3. Защита AI-профилей от случайного открытия `.ru` / `.рф` ссылок (Перехватчик в шлюзе)
+**Что сделать (`core/win_net.py`, `hub.py`):**
+1. Добавить переключатель в `Опции ▾` (по умолчанию **включён**): **«Не пускать `.ru / .рф` сайты внутрь AI-профилей»** (`block_ru_in_ai_profiles: True`).
+2. В `VPNGatewayServer` (и `LocalAuthProxyForwarder`): если запрос идёт к домену из зоны `.ru`, `.su`, `.рф` (`xn--p1ai`) или базовому списку чисто российских порталов (`gosuslugi.ru`, `nalog.ru`, `mos.ru`, `sberbank.ru`, `tbank.ru`, `vtb.ru`, `alfabank.ru`, `ozon.ru`, `wildberries.ru`, `avito.ru`, `vk.com`, `yandex.ru`, `kinopoisk.ru`):
+   - для `GET http://...` — возвращать аккуратную локальную HTML-заглушку Obsidian OLED («Домен заблокирован в AI-профиле для защиты аккаунта») без единого пакета в сеть;
+   - для `CONNECT host:443` — закрывать соединение с кодом `403 Blocked by Clean Chrome AI Contour` (запрос **не уходит** ни в VPN, ни к провайдеру, куки и Google не видят перехода) и писать событие в Хаб (с предложением/кнопкой в трее открыть этот домен в РФ-контуре, без сохранения полного URL на диск!).
+
+#### RU-4. Точка входа в UI без перегруза главного окна
+- Не добавлять лишних кнопок в нижнюю панель, чтобы не ломать минимализм: добавить запуск **«Открыть РФ-контур (мимо VPN, без Google)»** в меню `Опции ▾`, в ПКМ-меню трея (`Win32TrayIcon`) и как специальную закреплённую карточку/строку `[РФ-КОНТУР]` в списке (опционально скрываемую в `Опции ▾`).
+
+**Тесты по Фазе 6 (`tests/test_hub.py`):**
+- `test_ru1_best_physical_adapter_and_direct_gateway_routing`: выбор физического адаптера при активном TUN, блокировка приватных IP.
+- `test_ru2_ru_contour_prefs_and_telemetry_strip`: проверка `signin.allowed == False`, `safebrowsing.enabled == False`, флагов `--disable-sync`, `--lang=ru` и обратной карты `WINDOWS_TO_IANA_TZ` для `env['TZ']`.
+- `test_ru3_ai_gateway_blocks_ru_domains_before_network`: проверка блокировки `.ru`, `.рф` (`xn--p1ai`), `gosuslugi.ru`, `vk.com` в `VPNGatewayServer` (0 вызовов `resolve_via_doh`, мгновенный `403`), и пропуска обычных зарубежных доменов (`google.com`, `claude.ai`) и несовпадающих суффиксов (`peru.com`, `guru.com` НЕ должны блокироваться!).
 
 ---
 
