@@ -153,8 +153,12 @@ from core.ip_checker import (
     _parse_youtube_gl,
     _short_terms_code,
     _valid_ip_str,
+    analyze_geo_consensus,
     check_ip_and_ai_services,
     check_proxy_geo,
+    detect_provider_heuristic,
+    mask_ip_address,
+    parse_cf_warp,
     quick_check_ip,
     quick_check_ip_timed,
 )
@@ -308,6 +312,7 @@ class HubApp:
         self.ai_guard_var = tk.BooleanVar(value=bool(self.cfg.get('ai_guard_enabled', False)))
         self.doh_var = tk.BooleanVar(value=bool(self.cfg.get('chrome_doh', True)))
         self.speech_block_var = tk.BooleanVar(value=bool(self.cfg.get('block_speech_api', True)))
+        self.mask_ip_var = tk.BooleanVar(value=bool(self.cfg.get('mask_ip_ui', False)))
         self.autostart_var = tk.BooleanVar(value=bool(get_autostart_status().get('enabled', False)))
         # Новогодняя тема: переключатель в «Опции ▾», сама гаснет с SEASONAL_THEME_END_DATE
         self.seasonal_var = tk.BooleanVar(value=seasonal_theme_enabled(self.cfg))
@@ -435,10 +440,13 @@ class HubApp:
         self.cfg['glic_enabled'] = bool(self.glic_var.get())
         self.cfg['chrome_doh'] = bool(self.doh_var.get())
         self.cfg['block_speech_api'] = bool(self.speech_block_var.get())
+        self.cfg['mask_ip_ui'] = bool(self.mask_ip_var.get())
         self.cfg['region_mode'] = self._selected_region_mode()
         save_app_config(self.cfg)
         self._update_region_ui()
         self._refresh_protection_layers()
+        if self.ip_state:
+            self._apply_ip_state(self.ip_state)
 
     def _on_autostart_toggled(self):
         want = bool(self.autostart_var.get())
@@ -934,6 +942,12 @@ class HubApp:
         menu.add_checkbutton(
             label='Синхронизация региона Windows (GeoID)',
             variable=self.geo_sync_var,
+            command=self._on_prefs_changed,
+            selectcolor=THEME['accent'],
+        )
+        menu.add_checkbutton(
+            label='Скрывать IP в интерфейсе (для скриншотов)',
+            variable=self.mask_ip_var,
             command=self._on_prefs_changed,
             selectcolor=THEME['accent'],
         )
@@ -2094,7 +2108,8 @@ class HubApp:
             'bad': ('#fca5a5', '#1c0a0d', OLED_TOKENS['bad_border']),
         }
 
-        head = f"{st['ipinfo_country']} — {st['country_name']} ({st['city']})  ·  {st['ip']}  ·  {st['org']}"
+        disp_ip = self._disp_ip(st['ip'])
+        head = f"{st['ipinfo_country']} — {st['country_name']} ({st['city']})  ·  {disp_ip}  ·  {st['org']}"
         ring_cc = (st.get('ipinfo_country') or '?')[:3]
         if st['ok'] and st['clean_level'] == 'good':
             self.shield_ring.set_center(ring_cc, THEME['fg'])
@@ -2112,16 +2127,23 @@ class HubApp:
         one_cur = st.get('g_one_currency', 'unknown')
         one_txt = f"{st['g_one']} ({one_cur})" if one_cur and one_cur != 'unknown' else st['g_one']
         gt_code = st.get('g_terms_code') or _short_terms_code(st.get('g_terms'))
-        split_prefix = 'Сплит · ' if st.get('split_routing') else ''
+        prefixes = []
+        if st.get('split_routing'):
+            prefixes.append('Сплит')
+        if st.get('cf_warp'):
+            prefixes.append('WARP')
+        if st.get('geo_country_mismatch'):
+            prefixes.append('Расхождение гео')
+        prefix_str = (' · '.join(prefixes) + ' · ') if prefixes else ''
         summary_line = (
-            f"{split_prefix}База: {st['ipinfo_country']} ({st.get('ip_short_type', '?')})  ·  "
+            f"{prefix_str}База: {st['ipinfo_country']} ({st.get('ip_short_type', '?')})  ·  "
             f"Terms: {gt_code}  ·  One: {one_txt}  ·  YT: {st.get('yt_gl', '?')}  ·  "
             f"Search: {st.get('g_search_label', '?')}"
         )
         clean_fg = THEME['fg_sec']
         if st.get('g_region_level') == 'bad':
             clean_fg = THEME['bad']
-        elif st.get('g_region_level') == 'warn' or st.get('g_search_level') == 'warn':
+        elif st.get('g_region_level') == 'warn' or st.get('g_search_level') == 'warn' or st.get('geo_country_mismatch'):
             clean_fg = THEME['warn']
         self.clean_lbl.config(text=summary_line, fg=clean_fg)
 
@@ -2131,6 +2153,12 @@ class HubApp:
             self.geo_tz_lbl.config(
                 text=f"⚠ {g_warn}",
                 fg=THEME['bad'] if st.get('g_region_level') == 'bad' else THEME['warn'],
+                font=(f_ui, 8, 'bold'),
+            )
+        elif st.get('geo_country_mismatch') and st.get('geo_mismatch_summary'):
+            self.geo_tz_lbl.config(
+                text=f"⚠ Расхождение гео-баз ({st['geo_mismatch_summary']})  ·  Пояс VPN: {iana_txt} → {st.get('win_tz') or '?'}",
+                fg=THEME['warn'],
                 font=(f_ui, 8, 'bold'),
             )
         else:
@@ -2187,15 +2215,18 @@ class HubApp:
         gem_val = f"HTTP {st.get('g_gemini_status', 0)}"
         ais_val = f"HTTP {st.get('g_aistudio_status', 0)}"
 
+        disp_ip = self._disp_ip(st['ip'])
+        warp_note = f"ВКЛ ({st.get('cf_warp_raw')})" if st.get('cf_warp') else 'выкл'
         lines = [
             f'=== ЧИСТЫЙ ХРОМ v.{APP_VERSION} — СВОДКА ПО IP, GOOGLE И AI ===',
             f"Google Chrome:       v.{chrome_ver}{chrome_upd_note}",
-            f"Внешний IPv4:        {st['ip']}",
-            f"База (ipinfo):       {base_cc} — {st['country_name']} ({st['city']})",
+            f"Внешний IPv4:        {disp_ip}",
+            f"База (консенсус):    {base_cc} — {st['country_name']} ({st['city']})",
             f"ASN / Организация:   {st.get('asn', '?')} | {st.get('org_name', st.get('org', '?'))}",
             f"Тип IP и чистота:    {icons.get(st['clean_level'], '')} {st['clean_label']}",
             f"  proxycheck.io:     риск={st['pc_risk']}/100, proxy={st['pc_proxy']}, тип={st['pc_type']}",
             f"  ipquery.io:        риск={st['iq_risk']}/100, флаги={', '.join(st['flags'])}",
+            f"Cloudflare WARP:     {warp_note}",
             f"Часовой пояс VPN:    {st.get('iana_tz') or '?'} → Windows: {st.get('win_tz') or '?'}",
             f"Целевой регион:      {reg['country']} ({reg['name']}), языки: {reg['accept_lang']}" + (' [fallback]' if is_fb else ''),
             f"Сплит-роутинг:       {split_note} | Kill-Switch: {'ВКЛ' if self.kill_switch_var.get() else 'выкл'}",
@@ -2216,6 +2247,15 @@ class HubApp:
         warnings = []
         if st.get('g_region_warning'):
             warnings.append(f"• {st['g_region_warning']}")
+        if st.get('geo_mismatch') and st.get('geo_mismatch_summary'):
+            warnings.append(
+                f"• Расхождение гео-баз ({st['geo_mismatch_summary']}): у подсети устаревшая/спорная геолокация — "
+                f"сервисы могут видеть разные страны."
+            )
+        if st.get('cf_warp'):
+            warnings.append('• Активен Cloudflare WARP (warp=on/plus): возможны сплит-роутинг и частые капчи.')
+        if st.get('hosting_hint') or st.get('vpn_hint'):
+            warnings.append('• Тип сети определён эвристикой по названию провайдера (*), т.к. API чистоты не вернули явных флагов (возможен лимит HTTP 429).')
         if st.get('split_routing'):
             warnings.append(
                 f"• Обнаружен сплит-роутинг: базовый IP = {base_cc} ({st.get('ip_short_type', '?')}), "
@@ -2430,7 +2470,7 @@ class HubApp:
                         f"app_locale / spellcheck: {pr_i['app_locale']}  |  {', '.join(pr_i['spellcheck']) or '—'}",
                         '',
                         '=== СЕТЬ (IPv6 и DNS EGRESS) ===',
-                        f"Внешний IPv6:            {'[РИСК] ' + v6['ip'] + ' (' + v6['country'] + ', ' + v6['org'] + ')' if v6['exposed'] else '[OK] Не светится'}",
+                        f"Внешний IPv6:            {'[РИСК] ' + self._disp_ip(v6['ip']) + ' (' + v6['country'] + ', ' + v6['org'] + ')' if v6['exposed'] else '[OK] Не светится'}",
                         f"Системные DNS (Win):     {', '.join(res['dns_servers']) or 'не определены'}",
                         f"DNS egress (Google TXT): {', '.join(e['egress_ip'] + ' via ' + e['server'] for e in egress) or 'нет ответа / перекрыто DoH'}",
                         '',
@@ -2899,6 +2939,15 @@ class HubApp:
         close_btn.pack(side='right')
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
+    def _disp_ip(self, ip):
+        """IP для показа в окнах Хаба: маскируется, если включено «Скрывать IP в интерфейсе»."""
+        ip = ip or '?'
+        try:
+            masked = bool(self.mask_ip_var.get())
+        except Exception:
+            masked = False
+        return mask_ip_address(ip) if masked else ip
+
     def _confirm_ip_if_bad(self, st=None, proxy_geo=None):
         state = st if st is not None else self.ip_state
         proxy_blocked = bool(proxy_geo and (proxy_geo.get('country') or '').upper() in BLOCKED_AI_COUNTRIES)
@@ -2907,7 +2956,7 @@ class HubApp:
             p_name = get_country_display_name(p_cc)
             p_city = (proxy_geo.get('city') or '').strip()
             city_part = f", {p_city}" if p_city else ''
-            proxy_line = f"IP прокси профиля: {proxy_geo.get('ip', '?')} ({p_cc} — {p_name}{city_part})"
+            proxy_line = f"IP прокси профиля: {self._disp_ip(proxy_geo.get('ip'))} ({p_cc} — {p_name}{city_part})"
             if proxy_blocked:
                 return messagebox.askyesno(
                     'Проверка прокси профиля',
@@ -2924,7 +2973,7 @@ class HubApp:
                 return messagebox.askyesno(
                     'Проверка прокси и системной сети',
                     f"Запуск идёт через прокси профиля:\n{proxy_line}\n\n"
-                    f"Справка по системной сети ({state['ip']} — {state['ipinfo_country']}):\n"
+                    f"Справка по системной сети ({self._disp_ip(state['ip'])} — {state['ipinfo_country']}):\n"
                     f"{svc_lines}\n\n"
                     f"Продолжить запуск через прокси профиля?"
                 )
@@ -2939,7 +2988,7 @@ class HubApp:
             return messagebox.askyesno(
                 'Проверка IP и нейронок',
                 f"Сейчас есть замечания по IP или доступности нейронок:\n\n"
-                f"IP: {state['ip']} ({state['ipinfo_country']} — {state['country_name']}, {state['city']})\n"
+                f"IP: {self._disp_ip(state['ip'])} ({state['ipinfo_country']} — {state['country_name']}, {state['city']})\n"
                 f"Чистота IP: {state['clean_label']}\n"
                 f"Google Terms: {state['g_terms']} | One: {one_txt} | YT: {state.get('yt_gl', '?')} | Search: {state.get('g_search_label', '?')}\n"
                 f"{warn_line}\n"

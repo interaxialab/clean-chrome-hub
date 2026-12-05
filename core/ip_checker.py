@@ -23,6 +23,117 @@ def _valid_ip_str(val):
     return bool(s and ('.' in s or ':' in s) and re.match(r'^[\da-fA-F\.:]+$', s))
 
 
+_HOSTING_HINT_RE = re.compile(
+    r'\b(?:hosting|cloud|data\s?cent(?:er|re)|server(?:s)?|vps|amazon|aws|google\s+cloud|'
+    r'microsoft|azure|digitalocean|ovh|hetzner|vultr|linode|akamai|oracle|contabo|'
+    r'choopa|m247|leaseweb|colo(?:cation)?|quadranet|datacamp|aeza|selectel|timeweb|'
+    r'scaleway|kamatera|upcloud|hostinger|ionos|aruba|rackspace)\b',
+    re.IGNORECASE,
+)
+_VPN_HINT_RE = re.compile(
+    r'\b(?:vpn|proxy|mullvad|nordvpn|protonvpn|surfshark|expressvpn|windscribe|privadovpn|cyberghost)\b',
+    re.IGNORECASE,
+)
+
+
+def detect_provider_heuristic(org_text):
+    """Эвристика по названию провайдера/ASN на случай, если API чистоты упёрлись в HTTP 429."""
+    txt = (org_text or '').strip()
+    if not txt or txt == '?':
+        return {'hosting_hint': False, 'vpn_hint': False}
+    return {
+        'hosting_hint': bool(_HOSTING_HINT_RE.search(txt)),
+        'vpn_hint': bool(_VPN_HINT_RE.search(txt)),
+    }
+
+
+# Старые и новые имена одного пояса в разных GeoIP-базах — это не расхождение
+_TZ_ALIASES = {
+    'Europe/Kiev': 'Europe/Kyiv',
+    'Asia/Calcutta': 'Asia/Kolkata',
+    'Asia/Saigon': 'Asia/Ho_Chi_Minh',
+    'Asia/Katmandu': 'Asia/Kathmandu',
+    'Asia/Rangoon': 'Asia/Yangon',
+    'America/Buenos_Aires': 'America/Argentina/Buenos_Aires',
+    'Atlantic/Faeroe': 'Atlantic/Faroe',
+    'Europe/Nicosia': 'Asia/Nicosia',
+    'US/Eastern': 'America/New_York',
+    'US/Central': 'America/Chicago',
+    'US/Mountain': 'America/Denver',
+    'US/Pacific': 'America/Los_Angeles',
+}
+
+
+def analyze_geo_consensus(sources):
+    """Сверяет страну и IANA-пояс между независимыми GeoIP-источниками.
+
+    sources: dict {name: {'country': 'DE', 'tz': 'Europe/Berlin'}}.
+    Возвращает консенсус по стране (большинство >=2, иначе первый валидный) и флаги расхождения."""
+    countries_by_source = {}
+    tzs_by_source = {}
+    counts = {}
+    ordered_cc = []
+    for name, item in (sources or {}).items():
+        if not isinstance(item, dict):
+            continue
+        cc = (item.get('country') or '').strip().upper()
+        if len(cc) == 2 and cc.isalpha() and cc != 'XX':
+            countries_by_source[name] = cc
+            counts[cc] = counts.get(cc, 0) + 1
+            ordered_cc.append(cc)
+        tz = (item.get('tz') or '').strip()
+        tz = _TZ_ALIASES.get(tz, tz)
+        if tz:
+            tzs_by_source[name] = tz
+
+    country = '?'
+    if counts:
+        # Предпочитаем большинство (>=2 источника); при равенстве — порядок приоритета источников
+        best_cc, best_n = max(counts.items(), key=lambda kv: kv[1])
+        country = best_cc if best_n >= 2 else ordered_cc[0]
+
+    distinct_cc = sorted(set(countries_by_source.values()))
+    distinct_tz = sorted(set(tzs_by_source.values()))
+    country_mismatch = len(distinct_cc) > 1
+    tz_mismatch = len(distinct_tz) > 1
+    parts = []
+    if country_mismatch:
+        parts.append('страны: ' + ', '.join(f'{k}={v}' for k, v in countries_by_source.items()))
+    if tz_mismatch:
+        parts.append('пояса: ' + ', '.join(f'{k}={v}' for k, v in tzs_by_source.items()))
+    return {
+        'country': country,
+        'countries_by_source': countries_by_source,
+        'tzs_by_source': tzs_by_source,
+        'country_mismatch': country_mismatch,
+        'tz_mismatch': tz_mismatch,
+        'mismatch': country_mismatch or tz_mismatch,
+        'mismatch_summary': '; '.join(parts),
+    }
+
+
+def parse_cf_warp(cf_trace):
+    """Извлекает статус Cloudflare WARP из ответа /cdn-cgi/trace -> (is_warp, warp_raw)."""
+    raw = (cf_trace.get('warp') or '').strip().lower() if isinstance(cf_trace, dict) else ''
+    return (raw in ('on', 'plus'), raw)
+
+
+def mask_ip_address(ip_str):
+    """Маскирует IPv4/IPv6 для безопасных скриншотов интерфейса (203.0.113.45 -> 203.0.*.*)."""
+    s = (ip_str or '').strip()
+    if not s or not _valid_ip_str(s):
+        return s
+    if '.' in s and ':' not in s:
+        octets = s.split('.')
+        if len(octets) == 4:
+            return f'{octets[0]}.{octets[1]}.*.*'
+    if ':' in s:
+        parts = [p for p in s.split(':') if p]
+        head = ':'.join(parts[:2]) if len(parts) >= 2 else (parts[0] if parts else '')
+        return f'{head}:*:*' if head else '*:*:*'
+    return s
+
+
 def build_curl_proxy_args(proxy=''):
     """Формирует аргументы прокси для curl.exe (--socks5-hostname для socks5://, -x для остальных)."""
     px = (proxy or '').strip().rstrip('/')
@@ -550,13 +661,14 @@ def check_ip_and_ai_services():
         r_px_trace = f_px_trace.result()
         r_ms_api = f_ms_api.result()
 
-    country = (
-        info.get('country')
-        or iq.get('location', {}).get('country_code')
-        or ia.get('countryCode')
-        or cf_tr.get('loc')
-        or '?'
-    ).upper()
+    geo_consensus = analyze_geo_consensus({
+        'ipinfo': {'country': info.get('country'), 'tz': info.get('timezone')},
+        'ipquery': {'country': iq.get('location', {}).get('country_code'), 'tz': iq.get('location', {}).get('timezone')},
+        'ip-api': {'country': ia.get('countryCode'), 'tz': ia.get('timezone')},
+        'cloudflare': {'country': cf_tr.get('loc'), 'tz': ''},
+    })
+    country = geo_consensus['country']
+    cf_warp, cf_warp_raw = parse_cf_warp(cf_tr)
     city = info.get('city') or iq.get('location', {}).get('city') or ia.get('city') or '?'
     org_full = info.get('org') or (
         f"{iq.get('isp', {}).get('asn', '')} {iq.get('isp', {}).get('org', '')}".strip()
@@ -576,6 +688,13 @@ def check_ip_and_ai_services():
     is_dc = bool(iq_risk.get('is_datacenter')) or bool(ia.get('hosting')) or ('host' in str(pc_data.get('type', '')).lower())
     is_mobile = bool(iq_risk.get('is_mobile')) or bool(ia.get('mobile'))
 
+    # Эвристика по названию провайдера — только если ни один сервис чистоты не дал флагов
+    # (лимит HTTP 429 / сбой). Явный ответ API она не перекрывает: иначе ложный warn у ISP со словом cloud/server.
+    risk_apis_answered = bool(pc_data) or bool(iq_risk)  # профильные сервисы риска (proxycheck.io, ipquery.io)
+    provider_hint = detect_provider_heuristic(f"{org_full} {org_name} {ia.get('isp', '')} {pc_data.get('provider', '')}")
+    hosting_hint = bool(provider_hint['hosting_hint'] and not is_dc and not is_mobile and not risk_apis_answered)
+    vpn_hint = bool(provider_hint['vpn_hint'] and not is_vpn and not risk_apis_answered)
+
     scores = []
     if isinstance(pc_data.get('risk'), (int, float)):
         scores.append(int(pc_data['risk']))
@@ -588,20 +707,56 @@ def check_ip_and_ai_services():
         flags.append('Tor')
     if is_vpn:
         flags.append('VPN')
+    elif vpn_hint:
+        flags.append('VPN*')
     if is_proxy:
         flags.append('Proxy')
     if is_dc:
         flags.append('Datacenter/Hosting')
+    elif hosting_hint:
+        flags.append('Hosting*')
     if is_mobile:
         flags.append('Mobile')
+    if cf_warp:
+        flags.append('WARP')
     if not flags and ip != '?':
         flags.append('Residential')
-    ip_type = 'Datacenter/Hosting' if is_dc else ('Tor' if is_tor else ('VPN' if is_vpn else ('Proxy' if is_proxy else ('Mobile' if is_mobile else ('Residential' if ip != '?' else '?')))))
-    ip_short_type = 'VPS' if is_dc else ('VPN' if is_vpn else ('Proxy' if is_proxy else ('Tor' if is_tor else ('Mobile' if is_mobile else 'Res'))))
+    ip_type = (
+        'Datacenter/Hosting' if is_dc else (
+            'Tor' if is_tor else (
+                'VPN' if is_vpn else (
+                    'Proxy' if is_proxy else (
+                        'Mobile' if is_mobile else (
+                            'VPN (по провайдеру)*' if vpn_hint else (
+                                'Hosting (по провайдеру)*' if hosting_hint else (
+                                    'Residential' if ip != '?' else '?'
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    ip_short_type = (
+        'VPS' if is_dc else (
+            'VPN' if is_vpn else (
+                'Proxy' if is_proxy else (
+                    'Tor' if is_tor else (
+                        'Mobile' if is_mobile else (
+                            'VPN*' if vpn_hint else (
+                                'VPS*' if hosting_hint else 'Res'
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 
     if ip == '?' or country in BLOCKED_AI_COUNTRIES or is_tor or (risk_score is not None and risk_score >= 67):
         clean_level = 'bad'
-    elif is_vpn or is_proxy or is_dc or (risk_score is not None and risk_score >= 33):
+    elif is_vpn or is_proxy or is_dc or vpn_hint or hosting_hint or (risk_score is not None and risk_score >= 33):
         clean_level = 'warn'
     else:
         clean_level = 'good'
@@ -846,6 +1001,14 @@ def check_ip_and_ai_services():
         'g_region_level': g_reg_level,
         'g_region_warning': g_reg_warning,
         'split_routing': split_routing,
+        'geo_mismatch': geo_consensus['mismatch'],
+        'geo_country_mismatch': geo_consensus['country_mismatch'],
+        'geo_mismatch_summary': geo_consensus['mismatch_summary'],
+        'geo_sources': geo_consensus['countries_by_source'],
+        'cf_warp': cf_warp,
+        'cf_warp_raw': cf_warp_raw,
+        'hosting_hint': hosting_hint,
+        'vpn_hint': vpn_hint,
         'clean_level': clean_level,
         'clean_label': clean_label,
         'risk_score': risk_score,

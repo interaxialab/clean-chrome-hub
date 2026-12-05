@@ -21,7 +21,7 @@
 │   ├── __init__.py
 │   ├── constants.py        # APP_VERSION='1.4.2', SEASONAL_THEME_END_DATE (2027-03-01), пути, COUNTRY_PROFILES, IANA_TO_WINDOWS_TZ, THEME, GITHUB_REPO
 │   ├── chrome_engine.py    # Поиск Chrome, 3x WebRTC/DoH/TTS харденинг, патчинг, профили, normalize_proxy_url, proxy_dns_leak_warning, launch_conflict, resolve_launch_region, collect_tz_status_snapshot, WATCHER_SOURCE
-│   ├── ip_checker.py       # Параллельная проверка IP, check_proxy_geo (регион прокси профиля), чистоты, Google Terms/One/валюты/YT/Search CAPTCHA и 6 AI (TTFB)
+│   ├── ip_checker.py       # Параллельная проверка IP, check_proxy_geo, консенсус гео-баз (analyze_geo_consensus), эвристика провайдера, WARP, mask_ip_address, Google Terms/One/валюты/YT/Search CAPTCHA и 6 AI (TTFB)
 │   ├── updater.py          # Защищённый автообновлятор GitHub Releases (SHA-256, Zip-Slip/Bomb, backup_prev откат)
 │   ├── event_log.py        # Кольцевой JSONL журнал событий + anonymize_text + анонимный отчёт для чата/Issues
 │   ├── ui_oled.py          # Obsidian True OLED дизайн-система: токены, HiDPI, OledButton (Tab/Enter/Space), OledDotPill, ProfileListView, ShieldRing (кольцо 5 слоёв защиты), LatencySparkline (пульс сети)
@@ -50,7 +50,7 @@
 
 - `USER_DATA_DIR`: `%LOCALAPPDATA%\Google\Chrome\User Data`
 - `ISO_DIR`: `%LOCALAPPDATA%\Google\Chrome\AI_Isolated_Session`
-- `CONFIG_DIR`: `%LOCALAPPDATA%\CleanChromeHub\` (`config.json` включая `gateway_port` 1024–65535 и `seasonal_theme`, `timezone_recovery.json`, `shield_backup.json`, `events.log`, `vaults\`, `trash\`, `backup_prev\`)
+- `CONFIG_DIR`: `%LOCALAPPDATA%\CleanChromeHub\` (`config.json` включая `gateway_port` 1024–65535, `seasonal_theme` и `mask_ip_ui`, `timezone_recovery.json`, `shield_backup.json`, `events.log`, `vaults\`, `trash\`, `backup_prev\`)
 - `WATCH_PY`: `%TEMP%\clean_chrome_watch.py` + lock-файлы `clean_chrome_tz_all.pid` (основной Chrome) и **уникальный на каждый Сейф/изолированную сессию** `clean_chrome_tz_pid_<token>_<id>.pid` (`make_pid_lock_path`); старый общий `clean_chrome_tz_pid.pid` только читается для совместимости. В lock пишутся `proxy` и `region` — Хаб проверяет оба через `launch_conflict` (fail-closed) и не открывает профиль в уже запущенном Chrome с чужим прокси или регионом. Kill-Switch в watcher проверяет IP через тот же `proxy`.
 
 ---
