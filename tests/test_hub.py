@@ -1506,6 +1506,164 @@ class TestP2Hardening(unittest.TestCase):
             win_net.clear_doh_cache()
             win_net.close_doh_sessions()
 
+    # --- D1: пул DoH-сессий (2 на сервер) и повтор только на старом соединении
+    def test_d1_doh_pool_no_head_of_line_blocking(self):
+        import socket
+        import time
+        from unittest import mock
+        from core import win_net
+
+        class FakeRaw:
+            def __init__(self, counter):
+                self.counter = counter
+                self.closed = False
+
+            def settimeout(self, _t):
+                pass
+
+            def setsockopt(self, *_a):
+                pass
+
+            def connect(self, _addr):
+                self.counter['connect'] += 1
+
+            def close(self):
+                self.closed = True
+
+        class FakeTLS:
+            def __init__(self, raw, script, counter):
+                self.raw = raw
+                self.script = list(script)
+                self.counter = counter
+                self.closed = False
+
+            def settimeout(self, _t):
+                pass
+
+            def sendall(self, _data):
+                self.counter['sendall'] += 1
+
+            def recv(self, _n):
+                item = self.script.pop(0)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+            def close(self):
+                self.closed = True
+                self.raw.close()
+
+        win_net.clear_doh_cache()
+        win_net.close_doh_sessions()
+        try:
+            # 1. Свежее соединение получает socket.timeout -> ровно 1 попытка (без повтора)
+            cnt1 = {'connect': 0, 'sendall': 0}
+            raw1 = FakeRaw(cnt1)
+            tls1 = FakeTLS(raw1, [socket.timeout('timed out')], cnt1)
+            sess1 = win_net.DoHSession(if_index=7, server_ip='1.1.1.1')
+            with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                 mock.patch.object(win_net.socket, 'socket', return_value=raw1), \
+                 mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', return_value=tls1):
+                with self.assertRaises(socket.timeout):
+                    sess1.post(b'\x00\x01q', timeout=0.5)
+            self.assertEqual(cnt1['connect'], 1)
+            self.assertEqual(cnt1['sendall'], 1)
+            self.assertTrue(tls1.closed)
+
+            # 2. Протухшее keep-alive соединение -> вторая попытка срабатывает и возвращает ответ
+            cnt2 = {'connect': 0, 'sendall': 0}
+            scripts2 = [
+                [b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK', ConnectionResetError('peer closed')],
+                [b'HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nOK2'],
+            ]
+            tls_list2 = []
+
+            def _mk_raw2(*_a, **_kw):
+                return FakeRaw(cnt2)
+
+            def _mk_tls2(raw, server_hostname=None):
+                t = FakeTLS(raw, scripts2.pop(0), cnt2)
+                tls_list2.append(t)
+                return t
+
+            sess2 = win_net.DoHSession(if_index=7, server_ip='1.1.1.1')
+            try:
+                with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                     mock.patch.object(win_net.socket, 'socket', side_effect=_mk_raw2), \
+                     mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', side_effect=_mk_tls2):
+                    self.assertEqual(sess2.post(b'q1'), b'OK')
+                    self.assertEqual(sess2.post(b'q2'), b'OK2')
+                self.assertEqual(cnt2['connect'], 2)
+                self.assertEqual(cnt2['sendall'], 3)
+                self.assertTrue(tls_list2[0].closed)
+            finally:
+                sess2.close()
+            self.assertTrue(tls_list2[1].closed)
+
+            # 3. Первая сессия занята -> запрос лениво создаёт вторую и не ждёт;
+            #    обе заняты -> ConnectionError('DoH session busy') за <= timeout
+            cnt3 = {'connect': 0, 'sendall': 0}
+            created_tls3 = []
+
+            def _mk_raw3(*_a, **_kw):
+                return FakeRaw(cnt3)
+
+            def _mk_tls3(raw, server_hostname=None):
+                t = FakeTLS(raw, [b'HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nRES'], cnt3)
+                created_tls3.append(t)
+                return t
+
+            with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                 mock.patch.object(win_net.socket, 'socket', side_effect=_mk_raw3), \
+                 mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', side_effect=_mk_tls3):
+                # Прогреваем 1-ю сессию на if_index=7
+                self.assertEqual(win_net._doh_post_via_interface('1.1.1.1', b'q1', 7, timeout=0.5), b'RES')
+                pool7 = win_net._DOH_SESSIONS[(7, '1.1.1.1')]
+                self.assertEqual(len(pool7), 1)
+
+                # Занимаем 1-ю сессию -> запрос идёт во 2-ю без ожидания
+                pool7[0]._lock.acquire()
+                try:
+                    t0 = time.monotonic()
+                    self.assertEqual(win_net._doh_post_via_interface('1.1.1.1', b'q2', 7, timeout=0.5), b'RES')
+                    self.assertLess(time.monotonic() - t0, 0.25)
+                    self.assertEqual(len(pool7), 2)
+
+                    # Занимаем и 2-ю сессию -> ConnectionError не позже timeout
+                    pool7[1]._lock.acquire()
+                    try:
+                        t1 = time.monotonic()
+                        with self.assertRaises(ConnectionError) as ctx:
+                            win_net._doh_post_via_interface('1.1.1.1', b'q3', 7, timeout=0.15)
+                        elapsed = time.monotonic() - t1
+                        self.assertIn('busy', str(ctx.exception).lower())
+                        self.assertLess(elapsed, 0.8)
+                    finally:
+                        pool7[1]._lock.release()
+                finally:
+                    pool7[0]._lock.release()
+
+            # 4. close_doh_sessions(if_index=7) закрывает обе сессии if_index=7, не трогая if_index=9
+            with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=9), \
+                 mock.patch.object(win_net.socket, 'socket', side_effect=_mk_raw3), \
+                 mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', side_effect=_mk_tls3):
+                self.assertEqual(win_net._doh_post_via_interface('1.1.1.1', b'q9', 9, timeout=0.5), b'RES')
+
+            self.assertEqual(len(created_tls3), 3)
+            win_net.close_doh_sessions(if_index=7)
+            self.assertTrue(created_tls3[0].closed)
+            self.assertTrue(created_tls3[1].closed)
+            self.assertFalse(created_tls3[2].closed)
+            self.assertNotIn((7, '1.1.1.1'), win_net._DOH_SESSIONS)
+            self.assertIn((9, '1.1.1.1'), win_net._DOH_SESSIONS)
+
+            win_net.close_doh_sessions()
+            self.assertTrue(created_tls3[2].closed)
+            self.assertEqual(len(win_net._DOH_SESSIONS), 0)
+        finally:
+            win_net.clear_doh_cache()
+            win_net.close_doh_sessions()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

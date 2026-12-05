@@ -260,6 +260,7 @@ _DOH_CACHE_MAX = 512
 _DOH_MAX_BODY = 65536
 _DOH_MAX_HEADER = 16384
 _DOH_IDLE_TIMEOUT = 30.0
+_DOH_SESSIONS_PER_SERVER = 2
 _DOH_SESSIONS = {}
 _DOH_SESSIONS_LOCK = threading.Lock()
 _DOH_SSL_CTX = ssl.create_default_context()
@@ -371,15 +372,27 @@ class DoHSession:
                     pass
 
     def close(self):
-        with self._lock:
-            self._close_locked()
+        if self._lock.acquire(blocking=False):
+            try:
+                self._close_locked()
+            finally:
+                self._lock.release()
+            return
+        # Если другой поток занят в recv() — закрываем сокеты без блокировки, чтобы прервать ожидание
+        for s in (self._tls_sock, self._raw_sock):
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
 
     def _ensure_connected_locked(self, timeout):
+        """Открывает TLS-соединение при необходимости. Возвращает True, если переиспользовано старое."""
         now = time.monotonic()
         if self._tls_sock is not None and self._last_used and (now - self._last_used) > self.idle_timeout:
             self._close_locked()
         if self._tls_sock is not None:
-            return
+            return True
         raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         tls_sock = None
         try:
@@ -393,6 +406,7 @@ class DoHSession:
             self._tls_sock = tls_sock
             self._buf.clear()
             self._last_used = time.monotonic()
+            return False
         except Exception:
             for s in (tls_sock, raw_sock):
                 if s is not None:
@@ -497,7 +511,7 @@ class DoHSession:
         self._buf.clear()
         return body, True
 
-    def post(self, wire_query, timeout=4):
+    def _post_locked(self, wire_query, timeout=4):
         req = (
             f'POST /dns-query HTTP/1.1\r\n'
             f'Host: {_DOH_SERVER_HOSTNAME}\r\n'
@@ -507,64 +521,92 @@ class DoHSession:
             f'Connection: keep-alive\r\n\r\n'
         ).encode('ascii') + wire_query
 
-        with self._lock:
-            best = get_best_interface_for_ip(self.server_ip)
-            if best is not None and best != self.if_index:
+        best = get_best_interface_for_ip(self.server_ip)
+        if best is not None and best != self.if_index:
+            self._close_locked()
+            raise ConnectionError(f'DoH route mismatch: {best} != {self.if_index}')
+
+        last_err = None
+        for attempt in range(2):
+            reused = False
+            try:
+                reused = self._ensure_connected_locked(timeout)
+                self._tls_sock.settimeout(timeout)
+                self._tls_sock.sendall(req)
+                body, conn_close = self._read_response_locked()
+                self._last_used = time.monotonic()
+                if conn_close:
+                    self._close_locked()
+                return body
+            except ValueError:
                 self._close_locked()
-                raise ConnectionError(f'DoH route mismatch: {best} != {self.if_index}')
+                raise
+            except Exception as e:
+                last_err = e
+                self._close_locked()
+                # Повтор нужен только если первая попытка шла по старому keep-alive соединению
+                if attempt == 0 and reused:
+                    continue
+                raise
+        raise last_err or ConnectionError('DoH request failed')
 
-            last_err = None
-            for attempt in range(2):
-                try:
-                    self._ensure_connected_locked(timeout)
-                    self._tls_sock.settimeout(timeout)
-                    self._tls_sock.sendall(req)
-                    body, conn_close = self._read_response_locked()
-                    self._last_used = time.monotonic()
-                    if conn_close:
-                        self._close_locked()
-                    return body
-                except ValueError:
-                    self._close_locked()
-                    raise
-                except Exception as e:
-                    last_err = e
-                    self._close_locked()
-                    if attempt == 0:
-                        continue
-                    raise
-            raise last_err or ConnectionError('DoH request failed')
+    def post(self, wire_query, timeout=4):
+        with self._lock:
+            return self._post_locked(wire_query, timeout=timeout)
 
 
-def _get_doh_session(if_index, server_ip):
+def _acquire_doh_session(if_index, server_ip, timeout=4):
+    """Захватывает свободную DoHSession из пула (до _DOH_SESSIONS_PER_SERVER на сервер).
+
+    Возвращает сессию с уже захваченным _lock; вторую сессию создаёт лениво при занятой первой.
+    Если все сессии заняты — ждёт первую до timeout секунд, иначе бросает ConnectionError."""
     key = (int(if_index), str(server_ip))
     with _DOH_SESSIONS_LOCK:
-        sess = _DOH_SESSIONS.get(key)
-        if sess is None:
+        pool = _DOH_SESSIONS.get(key)
+        if not pool:
             sess = DoHSession(if_index=key[0], server_ip=key[1])
-            _DOH_SESSIONS[key] = sess
-        return sess
+            sess._lock.acquire()
+            _DOH_SESSIONS[key] = [sess]
+            return sess
+        for sess in pool:
+            if sess._lock.acquire(blocking=False):
+                return sess
+        if len(pool) < _DOH_SESSIONS_PER_SERVER:
+            sess = DoHSession(if_index=key[0], server_ip=key[1])
+            sess._lock.acquire()
+            pool.append(sess)
+            return sess
+        wait_sess = pool[0]
+
+    if wait_sess._lock.acquire(timeout=max(0.01, float(timeout))):
+        return wait_sess
+    raise ConnectionError('DoH session busy')
 
 
 def close_doh_sessions(if_index=None):
-    """Закрывает все активные DoH keep-alive сессии (или только для указанного if_index)."""
+    """Закрывает все активные DoH keep-alive сессии пула (или только для указанного if_index)."""
     with _DOH_SESSIONS_LOCK:
         if if_index is None:
-            targets = list(_DOH_SESSIONS.values())
+            pools = list(_DOH_SESSIONS.values())
             _DOH_SESSIONS.clear()
         else:
             idx = int(if_index)
             keys = [k for k in _DOH_SESSIONS if k[0] == idx]
-            targets = [_DOH_SESSIONS.pop(k) for k in keys]
-    for sess in targets:
-        try:
-            sess.close()
-        except Exception:
-            pass
+            pools = [_DOH_SESSIONS.pop(k) for k in keys]
+    for pool in pools:
+        for sess in pool:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
 
 def _doh_post_via_interface(doh_ip, wire_query, if_index, timeout=4):
-    return _get_doh_session(if_index, doh_ip).post(wire_query, timeout=timeout)
+    sess = _acquire_doh_session(if_index, doh_ip, timeout=timeout)
+    try:
+        return sess._post_locked(wire_query, timeout=timeout)
+    finally:
+        sess._lock.release()
 
 
 def resolve_via_doh(host, if_index, timeout=4):
