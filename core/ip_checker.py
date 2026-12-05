@@ -269,6 +269,28 @@ def quick_check_ip_timed(timeout=2, proxy=''):
     return None, '', None, None
 
 
+def summarize_proxy_probe(geo, elapsed_ms=None, mask=False):
+    """V15-3: короткая строка результата кнопки «Проверить» прокси профиля -> (текст, уровень).
+
+    geo — ответ check_proxy_geo (или None). Уровень: 'good' | 'warn' | 'bad'."""
+    if not isinstance(geo, dict) or not geo.get('ip'):
+        return '✕ Прокси не отвечает (нет соединения, неверный адрес/порт или логин)', 'bad'
+    ip = mask_ip_address(geo['ip']) if mask else geo['ip']
+    cc = (geo.get('country') or '').strip().upper() or '?'
+    parts = [ip, cc]
+    city = (geo.get('city') or '').strip()
+    if city:
+        parts.append(city[:40])
+    if isinstance(elapsed_ms, (int, float)) and elapsed_ms >= 0:
+        parts.append(f'{int(elapsed_ms)} мс')
+    body = '  ·  '.join(parts)
+    if cc in BLOCKED_AI_COUNTRIES:
+        return f'⚠ {body}  ·  регион заблокирован для AI', 'bad'
+    if cc == '?':
+        return f'⚠ {body}  ·  страна не определена', 'warn'
+    return f'✓ {body}', 'good'
+
+
 def check_proxy_geo(proxy, timeout=4):
     """Определяет внешний IP и геолокацию через заданный прокси профиля.
 

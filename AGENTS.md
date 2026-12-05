@@ -21,12 +21,12 @@
 │   ├── __init__.py
 │   ├── constants.py        # APP_VERSION='1.4.2', SEASONAL_THEME_END_DATE (2027-03-01), пути, COUNTRY_PROFILES, IANA_TO_WINDOWS_TZ, THEME, GITHUB_REPO
 │   ├── chrome_engine.py    # Поиск Chrome, 3x WebRTC/DoH/TTS харденинг, патчинг, профили, normalize_proxy_url, proxy_dns_leak_warning, launch_conflict, resolve_launch_region, collect_tz_status_snapshot, WATCHER_SOURCE
-│   ├── ip_checker.py       # Параллельная проверка IP, check_proxy_geo, консенсус гео-баз (analyze_geo_consensus), эвристика провайдера, WARP, утечка IPv6 (analyze_ipv6_exposure), mask_ip_address, Google Terms/One/валюты/YT/Search CAPTCHA и 6 AI (TTFB)
+│   ├── ip_checker.py       # Параллельная проверка IP, check_proxy_geo, консенсус гео-баз (analyze_geo_consensus), эвристика провайдера, WARP, утечка IPv6 (analyze_ipv6_exposure), mask_ip_address, summarize_proxy_probe (кнопка «Проверить» прокси), Google Terms/One/валюты/YT/Search CAPTCHA и 6 AI (TTFB)
 │   ├── updater.py          # Защищённый автообновлятор GitHub Releases (SHA-256, Zip-Slip/Bomb, backup_prev откат)
 │   ├── event_log.py        # Кольцевой JSONL журнал событий + anonymize_text + анонимный отчёт для чата/Issues
 │   ├── ui_oled.py          # Obsidian True OLED дизайн-система: токены, HiDPI, OledButton (Tab/Enter/Space), OledDotPill, ProfileListView, ShieldRing (кольцо 5 слоёв защиты), LatencySparkline (пульс сети)
 │   ├── ui_seasonal.py      # Новогодняя тема: SnowOverlay (снег поверх окна, сугробы, смахивание мышью, ≤24 FPS), гаснет сама с SEASONAL_THEME_END_DATE
-│   ├── win_system.py       # Windows GeoID, timezone_recovery.json, нативный Win32TrayIcon (Shell_NotifyIconW)
+│   ├── win_system.py       # Windows GeoID, timezone_recovery.json, нативный Win32TrayIcon (Shell_NotifyIconW, notify() — уведомления NIF_INFO; в меню быстрый запуск до 5 закреплённых профилей: profile_meta[...]['pinned'])
 │   ├── win_net.py          # Win32 TUN/VPN адаптеры, поиск VPN-клиентов, сокетный VPNGatewayServer (IP_UNICAST_IF, только публичные адреса is_public_unicast_ip, пул DoHSession (2 на сервер) / resolve_via_doh / close_doh_sessions, постоянный gateway_port)
 │   ├── win_proc.py         # Нативный Win32 поиск chrome.exe (< 10 мс без PowerShell), SingleInstanceGuard + IPC
 │   ├── ai_guard.py         # Win32 CreateToolhelp32Snapshot сторож настольных AI-программ

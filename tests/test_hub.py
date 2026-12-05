@@ -2026,6 +2026,114 @@ class TestP2Hardening(unittest.TestCase):
         self.assertFalse(st['geo_country_mismatch'])
 
 
+class TestV15UxPack(unittest.TestCase):
+    """v1.5: V15-4 (уведомления трея, быстрый запуск), V15-7 (закреплённые профили), V15-3 (проверка прокси)."""
+
+    def test_v15_4_tray_notify_clips_and_fails_closed(self):
+        import ctypes
+        from unittest import mock
+        from core import win_system
+
+        self.assertEqual(win_system.clip_tray_text('abc', 63), 'abc')
+        long_t = win_system.clip_tray_text('x' * 300, 255)
+        self.assertEqual(len(long_t), 255)
+        self.assertTrue(long_t.endswith('…'))
+        self.assertEqual(win_system.clip_tray_text(None, 10), '')
+
+        tray = win_system.Win32TrayIcon(None, 't', lambda: [], None)
+        self.assertFalse(tray.notify('T', 'M'))  # трей не запущен — без исключений
+
+        # Запущенный трей: проверяем структуру вызова без реального всплывающего окна
+        captured = {}
+
+        def _fake_notify(msg, nid_ref):
+            nid = ctypes.cast(nid_ref, ctypes.POINTER(win_system.NOTIFYICONDATAW)).contents
+            captured.update(msg=msg, flags=nid.uFlags, title=nid.szInfoTitle, info=nid.szInfo, lvl=nid.dwInfoFlags)
+            return 1
+
+        shell = mock.Mock()
+        shell.Shell_NotifyIconW.side_effect = _fake_notify
+        tray._running = True
+        tray._hwnd = 1
+        tray._apis = (mock.Mock(), mock.Mock(), shell)
+        with mock.patch.object(win_system.ctypes, 'byref', side_effect=lambda o: ctypes.pointer(o)):
+            self.assertTrue(tray.notify('Заголовок' * 20, 'Текст', 'bad'))
+        self.assertEqual(captured['msg'], win_system.NIM_MODIFY)
+        self.assertEqual(captured['flags'], win_system.NIF_INFO)
+        self.assertLessEqual(len(captured['title']), 63)
+        self.assertEqual(captured['info'], 'Текст')
+        self.assertEqual(captured['lvl'], win_system.NIIF_ERROR)
+
+    def test_v15_7_pinned_meta_sort_and_tray_menu(self):
+        from unittest import mock
+        import hub
+
+        app = hub.HubApp.__new__(hub.HubApp)
+        app.cfg = {'profile_meta': {'Profile 2': {'color': 'none', 'note': '', 'pinned': True},
+                                    'Profile 3': {'color': 'none', 'note': '', 'pinned': 'yes'}}}
+        app.profiles = [{'dir': d, 'email': f'{d}@x', 'name': d} for d in ('Default', 'Profile 1', 'Profile 2', 'Profile 3')]
+        self.assertTrue(app._get_profile_meta('Profile 2')['pinned'])
+        self.assertFalse(app._get_profile_meta('Profile 3')['pinned'])  # только строгий True
+        self.assertFalse(app._get_profile_meta('Default')['pinned'])
+
+        with mock.patch.object(hub, 'save_app_config'), mock.patch.object(hub.HubApp, 'refresh_list'):
+            app._set_profile_meta('Profile 1', pinned=True)
+            self.assertEqual(app.cfg['profile_meta']['Profile 1'], {'color': 'none', 'note': '', 'pinned': True})
+            app._set_profile_meta('Profile 1', pinned=False)
+            self.assertNotIn('Profile 1', app.cfg['profile_meta'])  # пустая мета удаляется
+            app._set_profile_meta('Profile 2', note='work')
+            self.assertTrue(app.cfg['profile_meta']['Profile 2']['pinned'])  # прочие поля pin не сбрасывают
+
+        self.assertEqual([r['dir'] for r in app._pinned_profiles()], ['Profile 2'])
+
+        # Сортировка списка: закреплённые наверху, порядок остальных сохранён
+        app._search_has_placeholder = True
+        app.search_var = mock.Mock()
+        app.color_filter = 'all'
+        app.ip_state = {}
+        app.listbox = mock.Mock()
+        app._selected_profile = lambda: None
+        app.refresh_list()
+        self.assertEqual([r['dir'] for r in app.filtered], ['Profile 2', 'Default', 'Profile 1', 'Profile 3'])
+
+        # Меню трея: пункт быстрого запуска закреплённого профиля
+        app.ai_guard = mock.Mock(enabled=False)
+        app.root = mock.Mock()
+        labels = [it[0] for it in app._tray_menu_items() if it]
+        self.assertIn('▶  Profile 2@x', labels)
+
+        # Экспорт -> импорт настроек сохраняет pinned
+        import tempfile
+        import shutil
+        from core import backup_manager
+        tmp = tempfile.mkdtemp()
+        try:
+            dst = os.path.join(tmp, 'cfg.json')
+            backup_manager.export_settings_json({'profile_meta': {'Profile 5': {'color': 'red', 'note': '', 'pinned': True}}}, dst)
+            res = backup_manager.import_settings_json(dst, {'profile_meta': {}}, merge=True)
+            self.assertTrue(res['profile_meta']['Profile 5']['pinned'])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_v15_3_proxy_probe_summary(self):
+        from core import ip_checker
+
+        txt, lvl = ip_checker.summarize_proxy_probe(None, 120)
+        self.assertEqual(lvl, 'bad')
+        txt, lvl = ip_checker.summarize_proxy_probe({'ip': '203.0.113.7', 'country': 'JP', 'city': 'Tokyo'}, 812.4)
+        self.assertEqual(lvl, 'good')
+        self.assertIn('203.0.113.7', txt)
+        self.assertIn('JP', txt)
+        self.assertIn('812 мс', txt)
+        txt, lvl = ip_checker.summarize_proxy_probe({'ip': '203.0.113.7', 'country': 'JP'}, 50, mask=True)
+        self.assertNotIn('203.0.113.7', txt)
+        txt, lvl = ip_checker.summarize_proxy_probe({'ip': '203.0.113.7', 'country': 'RU'}, 50)
+        self.assertEqual(lvl, 'bad')
+        txt, lvl = ip_checker.summarize_proxy_probe({'ip': '203.0.113.7', 'country': ''}, None)
+        self.assertEqual(lvl, 'warn')
+        self.assertNotIn('мс', txt)
+
+
 class TestV15SecurityPack(unittest.TestCase):
     """v1.5: L5 (шлюз без частных адресов), L7 (Privacy Sandbox, Shared Dictionary), L2 (утечка IPv6), V15-9 (release.yml)."""
 
