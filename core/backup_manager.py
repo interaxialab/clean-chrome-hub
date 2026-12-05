@@ -1,18 +1,117 @@
 """1-клик экспорт/импорт настроек (.json) и компактный бэкап/перенос профилей и Сейфов (.zip)
 с пропуском тяжёлых кэшей и защитой от Zip-Slip."""
 
+import ctypes
 import json
 import os
 import shutil
+import sys
 import time
 import uuid
 import zipfile
+from ctypes import wintypes
 
 from core.chrome_engine import sanitize_app_config
 from core.constants import APP_VERSION
 from core.vault_trash import is_symlink_or_junction, load_vault_index, save_vault_index
 
 BACKUP_META_FILENAME = 'hub_backup_meta.json'
+DPAPI_SUFFIX = '.dpapi'
+CRYPTPROTECT_UI_FORBIDDEN = 0x01
+
+SENSITIVE_BACKUP_PATHS = frozenset({
+    'cookies',
+    'login data',
+    'login data for account',
+    'web data',
+    'network/cookies',
+})
+
+
+if sys.platform == 'win32':
+    class _DATA_BLOB(ctypes.Structure):
+        _fields_ = [
+            ('cbData', wintypes.DWORD),
+            ('pbData', ctypes.POINTER(ctypes.c_ubyte)),
+        ]
+
+
+def _init_dpapi():
+    if sys.platform != 'win32':
+        return None, None
+    c32 = ctypes.WinDLL('crypt32', use_last_error=True)
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    p_blob = ctypes.POINTER(_DATA_BLOB)
+    c32.CryptProtectData.argtypes = [
+        p_blob, wintypes.LPCWSTR, p_blob, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, p_blob,
+    ]
+    c32.CryptProtectData.restype = wintypes.BOOL
+    c32.CryptUnprotectData.argtypes = [
+        p_blob, ctypes.c_void_p, p_blob, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, p_blob,
+    ]
+    c32.CryptUnprotectData.restype = wintypes.BOOL
+    k32.LocalFree.argtypes = [ctypes.c_void_p]
+    k32.LocalFree.restype = ctypes.c_void_p
+    return c32, k32
+
+
+_CRYPT32, _DPAPI_K32 = _init_dpapi()
+
+
+def dpapi_protect(data):
+    """Шифрует байты через Windows DPAPI (ключ привязан к текущему пользователю Windows)."""
+    raw = bytes(data)
+    if sys.platform != 'win32' or _CRYPT32 is None or _DPAPI_K32 is None:
+        raise RuntimeError('DPAPI-шифрование доступно только в Windows.')
+    buf = (ctypes.c_ubyte * max(1, len(raw))).from_buffer_copy(raw if raw else b'\x00')
+    in_blob = _DATA_BLOB(len(raw), buf)
+    out_blob = _DATA_BLOB()
+    ok = _CRYPT32.CryptProtectData(
+        ctypes.byref(in_blob), None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out_blob),
+    )
+    if not ok:
+        err = ctypes.get_last_error()
+        raise RuntimeError(f'Ошибка DPAPI CryptProtectData (код {err}).')
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        if out_blob.pbData:
+            _DPAPI_K32.LocalFree(out_blob.pbData)
+
+
+def dpapi_unprotect(data):
+    """Расшифровывает байты DPAPI, зашифрованные текущим пользователем Windows."""
+    raw = bytes(data)
+    if sys.platform != 'win32' or _CRYPT32 is None or _DPAPI_K32 is None:
+        raise RuntimeError('DPAPI-расшифровка доступна только в Windows.')
+    if not raw:
+        raise RuntimeError('Пустые зашифрованные данные DPAPI.')
+    buf = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+    in_blob = _DATA_BLOB(len(raw), buf)
+    out_blob = _DATA_BLOB()
+    ok = _CRYPT32.CryptUnprotectData(
+        ctypes.byref(in_blob), None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out_blob),
+    )
+    if not ok:
+        raise RuntimeError(
+            'Не удалось расшифровать защищённый файл бэкапа (DPAPI): '
+            'бэкап сделан другим пользователем Windows или архив повреждён.'
+        )
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        if out_blob.pbData:
+            _DPAPI_K32.LocalFree(out_blob.pbData)
+
+
+def _is_sensitive_backup_rel(rel_inside_profile_data):
+    norm = (rel_inside_profile_data or '').replace('\\', '/').lstrip('/').lower()
+    if norm in SENSITIVE_BACKUP_PATHS:
+        return True
+    parts = norm.split('/', 1)
+    if len(parts) == 2 and parts[1] in SENSITIVE_BACKUP_PATHS:
+        return True
+    return False
 
 SKIP_DIR_NAMES = frozenset({
     'cache', 'code cache', 'gpucache', 'grshadercache', 'shadercache',
@@ -72,8 +171,9 @@ def import_settings_json(src_path, current_cfg, merge=True):
     return sanitize_app_config(result, current_cfg)
 
 
-def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_dir='', app_version=APP_VERSION):
-    """Архивирует обычный профиль Chrome или Сейф в компактный .zip без тяжёлых кэшей."""
+def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_dir='', app_version=APP_VERSION, encrypt=True):
+    """Архивирует обычный профиль Chrome или Сейф в компактный .zip без тяжёлых кэшей.
+    При encrypt=True чувствительные файлы (Cookies, Login Data, Web Data) шифруются через DPAPI."""
     is_vault = bool(profile_row.get('is_vault'))
     if is_vault:
         src_dir = profile_row.get('user_data_dir') or ''
@@ -84,6 +184,7 @@ def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_
     if not src_dir or not os.path.isdir(src_dir):
         raise FileNotFoundError(f'Папка профиля не найдена: {src_dir}')
 
+    do_encrypt = bool(encrypt) and (sys.platform == 'win32')
     meta_payload = {
         'format': 'clean_chrome_profile_backup_v1',
         'app_version': app_version,
@@ -92,6 +193,7 @@ def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_
         'display_name': profile_row.get('name') or profile_row['dir'],
         'email': profile_row.get('email') or '',
         'was_vault': is_vault,
+        'encrypted': do_encrypt,
         'profile_meta': dict(profile_meta or {}),
     }
 
@@ -99,6 +201,7 @@ def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_
     tmp_zip = dest_zip + '.tmp'
     files_added = 0
     files_skipped = 0
+    files_encrypted = 0
 
     try:
         with zipfile.ZipFile(tmp_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
@@ -119,7 +222,14 @@ def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_
                     arc_rel = rel_p if is_vault else os.path.join('Default', rel_p)
                     arc_name = os.path.join('profile_data', arc_rel).replace('\\', '/')
                     try:
-                        zf.write(full_p, arc_name)
+                        if do_encrypt and _is_sensitive_backup_rel(arc_rel):
+                            with open(full_p, 'rb') as sf:
+                                raw_bytes = sf.read()
+                            enc_bytes = dpapi_protect(raw_bytes)
+                            zf.writestr(arc_name + DPAPI_SUFFIX, enc_bytes)
+                            files_encrypted += 1
+                        else:
+                            zf.write(full_p, arc_name)
                         files_added += 1
                     except OSError:
                         files_skipped += 1
@@ -135,6 +245,8 @@ def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_
     return {
         'files_added': files_added,
         'files_skipped': files_skipped,
+        'files_encrypted': files_encrypted,
+        'encrypted': do_encrypt,
         'size_mb': os.path.getsize(dest_zip) / (1024 * 1024),
     }
 
@@ -184,12 +296,23 @@ def restore_profile_from_zip(zip_path, vaults_root):
                     rel = n
                 if not rel or rel.startswith('/') or '..' in rel.split('/'):
                     continue
-                target_path = os.path.realpath(os.path.join(dest_real, rel))
+                is_dpapi = rel.lower().endswith(DPAPI_SUFFIX)
+                out_rel = rel[:-len(DPAPI_SUFFIX)] if is_dpapi else rel
+                if not out_rel or out_rel.startswith('/') or '..' in out_rel.split('/'):
+                    continue
+                target_path = os.path.realpath(os.path.join(dest_real, out_rel))
                 if os.path.commonpath([dest_real, target_path]) != dest_real:
                     continue
                 os.makedirs(os.path.dirname(target_path), exist_ok=True)
-                with zf.open(info, 'r') as src_f, open(target_path, 'wb') as out_f:
-                    shutil.copyfileobj(src_f, out_f)
+                if is_dpapi:
+                    with zf.open(info, 'r') as src_f:
+                        enc_data = src_f.read()
+                    plain_data = dpapi_unprotect(enc_data)
+                    with open(target_path, 'wb') as out_f:
+                        out_f.write(plain_data)
+                else:
+                    with zf.open(info, 'r') as src_f, open(target_path, 'wb') as out_f:
+                        shutil.copyfileobj(src_f, out_f)
                 extracted += 1
     except Exception:
         shutil.rmtree(dest_dir, ignore_errors=True)

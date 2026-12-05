@@ -1018,6 +1018,68 @@ class TestP2Hardening(unittest.TestCase):
         finally:
             gw2.stop()
 
+    # --- P2-3: DPAPI шифрование ZIP-бэкапов профиля
+    def test_p2_3_dpapi_backup_encryption_and_restore(self):
+        import sys
+        if sys.platform != 'win32':
+            self.skipTest('DPAPI доступен только в Windows')
+        from core import backup_manager
+
+        secret_cookie = b'SUPER_SECRET_SESSION_COOKIE_1234567890'
+        secret_login = b'SQLITE_LOGIN_DATA_SECRET_TOKEN_XYZ'
+
+        enc = backup_manager.dpapi_protect(secret_cookie)
+        self.assertNotIn(secret_cookie, enc)
+        self.assertEqual(backup_manager.dpapi_unprotect(enc), secret_cookie)
+        self.assertEqual(backup_manager.dpapi_unprotect(backup_manager.dpapi_protect(b'')), b'')
+        with self.assertRaises(RuntimeError) as ctx:
+            backup_manager.dpapi_unprotect(b'corrupted_dpapi_blob')
+        self.assertIn('другим пользователем Windows', str(ctx.exception))
+
+        # Создаём профиль с чувствительными файлами и делаем зашифрованный бэкап
+        pdir = os.path.join(self.tmp, 'Profile 9')
+        os.makedirs(os.path.join(pdir, 'Network'), exist_ok=True)
+        with open(os.path.join(pdir, 'Cookies'), 'wb') as f:
+            f.write(secret_cookie)
+        with open(os.path.join(pdir, 'Network', 'Cookies'), 'wb') as f:
+            f.write(secret_cookie)
+        with open(os.path.join(pdir, 'Login Data'), 'wb') as f:
+            f.write(secret_login)
+        with open(os.path.join(pdir, 'Bookmarks'), 'wb') as f:
+            f.write(b'{"roots":{}}')
+
+        zip_p = os.path.join(self.tmp, 'enc_backup.zip')
+        res = backup_manager.backup_profile_to_zip(
+            {'dir': 'Profile 9', 'name': 'SecProf', 'email': 'sec@example.com'},
+            {'color': 'blue', 'note': 'DPAPI'},
+            zip_p, chrome_user_data_dir=self.tmp, encrypt=True,
+        )
+        self.assertTrue(res['encrypted'])
+        self.assertEqual(res['files_encrypted'], 3)
+
+        with zipfile.ZipFile(zip_p, 'r') as zf:
+            names = zf.namelist()
+            meta = json.loads(zf.read(backup_manager.BACKUP_META_FILENAME).decode('utf-8'))
+            self.assertTrue(meta['encrypted'])
+            self.assertIn('profile_data/Default/Cookies.dpapi', names)
+            self.assertIn('profile_data/Default/Network/Cookies.dpapi', names)
+            self.assertIn('profile_data/Default/Login Data.dpapi', names)
+            self.assertNotIn('profile_data/Default/Cookies', names)
+            self.assertNotIn(secret_cookie, zf.read('profile_data/Default/Cookies.dpapi'))
+            self.assertNotIn(secret_login, zf.read('profile_data/Default/Login Data.dpapi'))
+
+        # Прозрачное восстановление расшифровывает файлы на исходные имена
+        vaults_root = os.path.join(self.tmp, 'restored_enc')
+        restored = backup_manager.restore_profile_from_zip(zip_p, vaults_root)
+        def_dir = os.path.join(restored['user_data_dir'], 'Default')
+        with open(os.path.join(def_dir, 'Cookies'), 'rb') as f:
+            self.assertEqual(f.read(), secret_cookie)
+        with open(os.path.join(def_dir, 'Network', 'Cookies'), 'rb') as f:
+            self.assertEqual(f.read(), secret_cookie)
+        with open(os.path.join(def_dir, 'Login Data'), 'rb') as f:
+            self.assertEqual(f.read(), secret_login)
+        self.assertFalse(os.path.exists(os.path.join(def_dir, 'Cookies.dpapi')))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

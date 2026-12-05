@@ -2374,27 +2374,74 @@ class HubApp:
         if not target:
             messagebox.showinfo('Нет профиля', 'Выберите профиль или Сейф в списке.')
             return
-        safe_name = re.sub(r'[^A-Za-z0-9_-]+', '_', target.get('vault_id') or target['dir']).strip('_') or 'profile'
-        dest = filedialog.asksaveasfilename(
-            parent=self.root,
-            title=f"Бэкап профиля {target['dir']}",
-            defaultextension='.zip',
-            initialfile=f'backup_{safe_name}_{time.strftime("%Y%m%d")}.zip',
-            filetypes=[('ZIP архивы', '*.zip')],
-        )
-        if not dest:
-            return
-        meta = self._get_profile_meta(target['dir'])
-        try:
-            res = backup_profile_to_zip(target, meta, dest, chrome_user_data_dir=USER_DATA_DIR, app_version=APP_VERSION)
-            messagebox.showinfo(
-                'Бэкап создан',
-                f"Профиль «{target['name']}» сохранён в архив:\n{dest}\n\n"
-                f"Файлов: {res['files_added']} (пропущено кэшей/lock: {res['files_skipped']})\n"
-                f"Размер: {res['size_mb']:.2f} МБ",
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title(f"Бэкап профиля — {target['dir']}")
+        dlg.geometry('520x235')
+        dlg.minsize(460, 215)
+        dlg.configure(bg=THEME['bg'])
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_oled_titlebar(dlg)
+
+        tk.Label(
+            dlg, text=f"Архивировать профиль «{target['name']}» ({target['email']})",
+            bg=THEME['bg'], fg=THEME['accent'], font=(self.fonts['ui'], 10, 'bold'), anchor='w'
+        ).pack(fill='x', padx=16, pady=(14, 6))
+        tk.Label(
+            dlg,
+            text='Тяжёлые кэши (Cache, Code Cache, GPUCache) пропускаются автоматически.\n'
+                 'Закладки, куки, пароли, настройки и метки сохраняются.',
+            bg=THEME['bg'], fg=THEME['muted'], font=(self.fonts['ui'], 8), anchor='w', justify='left'
+        ).pack(fill='x', padx=16, pady=(0, 10))
+
+        encrypt_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            dlg,
+            text='Зашифровать (только для этого пользователя Windows)',
+            variable=encrypt_var, bg=THEME['bg'], fg=THEME['good'], selectcolor=THEME['card'],
+            activebackground=THEME['bg'], activeforeground='#ffffff',
+            font=(self.fonts['ui'], 9, 'bold'), anchor='w',
+        ).pack(fill='x', padx=16, pady=(0, 14))
+
+        bar = tk.Frame(dlg, bg=THEME['bg'])
+        bar.pack(fill='x', padx=16, pady=(0, 14))
+
+        def on_backup():
+            do_enc = bool(encrypt_var.get())
+            dlg.destroy()
+            safe_name = re.sub(r'[^A-Za-z0-9_-]+', '_', target.get('vault_id') or target['dir']).strip('_') or 'profile'
+            dest = filedialog.asksaveasfilename(
+                parent=self.root,
+                title=f"Бэкап профиля {target['dir']}",
+                defaultextension='.zip',
+                initialfile=f'backup_{safe_name}_{time.strftime("%Y%m%d")}.zip',
+                filetypes=[('ZIP архивы', '*.zip')],
             )
-        except Exception as e:
-            messagebox.showerror('Ошибка бэкапа', str(e))
+            if not dest:
+                return
+            meta = self._get_profile_meta(target['dir'])
+            try:
+                res = backup_profile_to_zip(
+                    target, meta, dest,
+                    chrome_user_data_dir=USER_DATA_DIR,
+                    app_version=APP_VERSION,
+                    encrypt=do_enc,
+                )
+                enc_note = f"\nЗашифровано (DPAPI): {res.get('files_encrypted', 0)} чувств. файлов" if res.get('encrypted') else '\nШифрование: выключено'
+                messagebox.showinfo(
+                    'Бэкап создан',
+                    f"Профиль «{target['name']}» сохранён в архив:\n{dest}\n\n"
+                    f"Файлов: {res['files_added']} (пропущено кэшей/lock: {res['files_skipped']})"
+                    f"{enc_note}\nРазмер: {res['size_mb']:.2f} МБ",
+                )
+            except Exception as e:
+                messagebox.showerror('Ошибка бэкапа', str(e))
+
+        OledButton(bar, text='Сохранить ZIP-бэкап...', command=on_backup, variant='primary', height=32, padx=14, bg_parent=THEME['bg']).pack(side='left')
+        OledButton(bar, text='Отмена', command=dlg.destroy, variant='ghost', height=32, padx=14, bg_parent=THEME['bg']).pack(side='right')
+        dlg.bind('<Escape>', lambda _e: dlg.destroy())
+        dlg.bind('<Return>', lambda _e: on_backup())
 
     def restore_profile_zip_dialog(self):
         src = filedialog.askopenfilename(
