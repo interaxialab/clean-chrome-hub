@@ -356,6 +356,7 @@ class DoHSession:
         self._tls_sock = None
         self._buf = bytearray()
         self._last_used = 0.0
+        self._closed = False
 
     def _close_locked(self):
         tls = self._tls_sock
@@ -372,6 +373,9 @@ class DoHSession:
                     pass
 
     def close(self):
+        # Закрытая сессия больше не переподключается: иначе запрос, шедший в момент
+        # close_doh_sessions(), открыл бы новое соединение вне пула, которое никто не закроет
+        self._closed = True
         if self._lock.acquire(blocking=False):
             try:
                 self._close_locked()
@@ -388,6 +392,9 @@ class DoHSession:
 
     def _ensure_connected_locked(self, timeout):
         """Открывает TLS-соединение при необходимости. Возвращает True, если переиспользовано старое."""
+        if self._closed:
+            self._close_locked()
+            raise ConnectionError('DoH session closed')
         now = time.monotonic()
         if self._tls_sock is not None and self._last_used and (now - self._last_used) > self.idle_timeout:
             self._close_locked()

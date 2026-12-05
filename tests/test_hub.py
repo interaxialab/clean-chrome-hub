@@ -1665,6 +1665,29 @@ class TestP2Hardening(unittest.TestCase):
             win_net.close_doh_sessions()
 
     # --- D2: fallback utc_offset в check_proxy_geo через ip-api (только при неизвестной зоне и стране)
+    def test_d1_closed_doh_session_never_reconnects(self):
+        from unittest import mock
+        from core import win_net
+
+        with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7),                 mock.patch.object(win_net.socket, 'socket') as sock_ctor:
+            # Закрыта, пока свободна
+            idle = win_net.DoHSession(if_index=7, server_ip='1.1.1.1')
+            idle.close()
+            with self.assertRaises(ConnectionError):
+                idle.post(b'q', timeout=0.2)
+
+            # Закрыта, пока другой поток держит её (ветка close() без блокировки)
+            busy = win_net.DoHSession(if_index=7, server_ip='1.0.0.1')
+            busy._lock.acquire()
+            try:
+                busy.close()
+            finally:
+                busy._lock.release()
+            with self.assertRaises(ConnectionError):
+                busy.post(b'q', timeout=0.2)
+
+            sock_ctor.assert_not_called()
+
     def test_d2_proxy_geo_offset_fallback(self):
         from unittest import mock
         from core import chrome_engine as ce, ip_checker
