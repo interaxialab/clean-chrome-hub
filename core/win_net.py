@@ -489,20 +489,40 @@ class VPNGatewayServer:
     def is_running(self):
         return self._srv is not None and not self._stop.is_set() and self._tunnel_alive
 
-    def start(self):
-        if self._srv is not None:
-            return self.port
-        if not is_adapter_up(self.if_index):
-            raise RuntimeError(f'VPN-адаптер ({self.adapter_name}) не активен.')
+    def _make_listen_socket(self):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         # На Windows SO_REUSEADDR позволяет другому процессу перехватить тот же порт;
         # SO_EXCLUSIVEADDRUSE гарантирует, что трафик Chrome получит только этот шлюз.
         excl = getattr(socket, 'SO_EXCLUSIVEADDRUSE', None)
         if sys.platform == 'win32' and excl is not None:
             srv.setsockopt(socket.SOL_SOCKET, excl, 1)
-        srv.bind(('127.0.0.1', 0))
-        srv.listen(128)
-        srv.settimeout(0.5)
+        return srv
+
+    def start(self, preferred_port=0):
+        if self._srv is not None:
+            return self.port
+        if not is_adapter_up(self.if_index):
+            raise RuntimeError(f'VPN-адаптер ({self.adapter_name}) не активен.')
+        want_port = int(preferred_port) if isinstance(preferred_port, int) and not isinstance(preferred_port, bool) and 1024 <= preferred_port <= 65535 else 0
+        srv = self._make_listen_socket()
+        try:
+            if want_port:
+                try:
+                    srv.bind(('127.0.0.1', want_port))
+                except OSError:
+                    srv.close()
+                    srv = self._make_listen_socket()
+                    srv.bind(('127.0.0.1', 0))
+            else:
+                srv.bind(('127.0.0.1', 0))
+            srv.listen(128)
+            srv.settimeout(0.5)
+        except Exception:
+            try:
+                srv.close()
+            except Exception:
+                pass
+            raise
         self.port = srv.getsockname()[1]
         self._srv = srv
         self._stop.clear()

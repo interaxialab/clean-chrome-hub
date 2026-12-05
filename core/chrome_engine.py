@@ -566,6 +566,15 @@ def sanitize_app_config(cfg, defaults=None):
         except (TypeError, ValueError):
             geo = None
     out['home_geoid'] = geo if isinstance(geo, int) and 0 < geo < 1_000_000 else None
+    gw_port = out.get('gateway_port', 0)
+    if isinstance(gw_port, bool):
+        gw_port = 0
+    elif not isinstance(gw_port, int):
+        try:
+            gw_port = int(str(gw_port).strip())
+        except (TypeError, ValueError):
+            gw_port = 0
+    out['gateway_port'] = gw_port if 1024 <= gw_port <= 65535 else 0
     rm = out.get('region_mode')
     if not isinstance(rm, str) or not (rm == 'AUTO' or (len(rm) == 2 and rm.isalpha())):
         out['region_mode'] = 'AUTO'
@@ -586,6 +595,7 @@ def load_app_config(config_path=CONFIG_PATH):
         'sync_win_geoid': True,
         'kill_switch': True,
         'vpn_guard': True,
+        'gateway_port': 0,
         'ai_guard_enabled': False,
         'ai_guard_apps': dict(DEFAULT_AI_GUARD_APPS),
         'region_mode': 'AUTO',

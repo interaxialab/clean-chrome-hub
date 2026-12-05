@@ -982,6 +982,42 @@ class TestP2Hardening(unittest.TestCase):
             with self.assertRaises(ConnectionError):
                 gw._connect_via_vpn('blocked.example', 443)
 
+    # --- P2-2: постоянный порт VPN-шлюза + sanitize gateway_port
+    def test_p2_2_gateway_persistent_port_and_config_sanitization(self):
+        from core import chrome_engine, win_net
+
+        self.assertEqual(chrome_engine.sanitize_app_config({'gateway_port': 49152})['gateway_port'], 49152)
+        self.assertEqual(chrome_engine.sanitize_app_config({'gateway_port': '50123'})['gateway_port'], 50123)
+        self.assertEqual(chrome_engine.sanitize_app_config({'gateway_port': 80})['gateway_port'], 0)
+        self.assertEqual(chrome_engine.sanitize_app_config({'gateway_port': 70000})['gateway_port'], 0)
+        self.assertEqual(chrome_engine.sanitize_app_config({'gateway_port': True})['gateway_port'], 0)
+        self.assertEqual(chrome_engine.sanitize_app_config({'gateway_port': 'abc'})['gateway_port'], 0)
+
+        adapters = win_net.list_active_adapters()
+        if not adapters:
+            self.skipTest('Нет активного адаптера для старта шлюза')
+        if_idx = adapters[0]['if_index']
+        gw1 = win_net.VPNGatewayServer(if_index=if_idx, adapter_name='Persist1')
+        p1 = gw1.start()
+        gw1.stop()
+        if gw1._accept_thread:
+            gw1._accept_thread.join(2)
+
+        gw2 = win_net.VPNGatewayServer(if_index=if_idx, adapter_name='Persist2')
+        try:
+            p2 = gw2.start(preferred_port=p1)
+            self.assertEqual(p2, p1)
+            # Если порт уже занят, новый шлюз обязан откатиться на случайный свободный порт
+            gw3 = win_net.VPNGatewayServer(if_index=if_idx, adapter_name='PersistFallback')
+            try:
+                p3 = gw3.start(preferred_port=p1)
+                self.assertNotEqual(p3, p1)
+                self.assertGreaterEqual(p3, 1024)
+            finally:
+                gw3.stop()
+        finally:
+            gw2.stop()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

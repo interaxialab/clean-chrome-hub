@@ -1454,7 +1454,10 @@ class HubApp:
             on_tunnel_drop=self._on_vpn_tunnel_dropped,
         )
         try:
-            gw.start()
+            gw.start(preferred_port=self.cfg.get('gateway_port', 0))
+            if gw.port and gw.port != self.cfg.get('gateway_port'):
+                self.cfg['gateway_port'] = gw.port
+                save_app_config(self.cfg)
             self.vpn_gateway = gw
             self._refresh_protection_layers()
             return gw
