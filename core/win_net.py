@@ -343,27 +343,6 @@ def clear_doh_cache():
         _DOH_CACHE.clear()
 
 
-def _decode_chunked_body(raw_body):
-    out = bytearray()
-    pos = 0
-    n = len(raw_body)
-    while pos < n:
-        crlf = raw_body.find(b'\r\n', pos)
-        if crlf == -1:
-            break
-        size_hex = raw_body[pos:crlf].split(b';', 1)[0].strip()
-        try:
-            chunk_len = int(size_hex, 16)
-        except ValueError:
-            break
-        pos = crlf + 2
-        if chunk_len == 0:
-            break
-        out.extend(raw_body[pos:pos + chunk_len])
-        pos += chunk_len + 2
-    return bytes(out)
-
-
 class DoHSession:
     """Постоянное TLS keep-alive соединение к DoH-серверу (RFC 8484), привязанное к VPN-интерфейсу."""
 
