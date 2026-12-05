@@ -160,7 +160,19 @@ def _valid_ip(val):
     s = (val or '').strip()
     return bool(s and ('.' in s or ':' in s) and IP_RE.match(s))
 
-def quick_check_ip(timeout=2):
+def _build_proxy_args(proxy=''):
+    px = (proxy or '').strip().rstrip('/')
+    if not px:
+        return []
+    low = px.lower()
+    if low.startswith('socks5h://'):
+        return ['--socks5-hostname', px[len('socks5h://'):]]
+    if low.startswith('socks5://'):
+        return ['--socks5-hostname', px[len('socks5://'):]]
+    return ['-x', px]
+
+def quick_check_ip(timeout=2, proxy=''):
+    proxy_args = _build_proxy_args(proxy)
     for url, is_trace in (
         ('https://1.1.1.1/cdn-cgi/trace', True),
         ('https://www.cloudflare.com/cdn-cgi/trace', True),
@@ -168,8 +180,9 @@ def quick_check_ip(timeout=2):
         ('https://api.ipify.org', False),
     ):
         try:
+            cmd = ['curl.exe', '-s', '--max-time', str(timeout)] + proxy_args + [url]
             out = subprocess.check_output(
-                ['curl.exe', '-s', '--max-time', str(timeout), url],
+                cmd,
                 stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW
             ).decode('utf-8', 'ignore').strip()
         except Exception:
@@ -268,6 +281,7 @@ chrome_exe = job['chrome_exe']
 clean_dir = job.get('clean_dir', '')
 watch_dir_token = job.get('watch_dir_token') or 'AI_Isolated_Session'
 chrome_args = job.get('chrome_args', [])
+proxy = (job.get('proxy') or '').strip()
 kill_switch = bool(job.get('kill_switch', True))
 expected_ip = (job.get('expected_ip') or '').strip()
 expected_country = (job.get('expected_country') or '').strip().upper()
@@ -319,7 +333,7 @@ def kill_switch_loop():
         return
     wait_sec = poll_interval
     while not stop_event.wait(wait_sec):
-        cur_ip, cur_loc = quick_check_ip(timeout=2)
+        cur_ip, cur_loc = quick_check_ip(timeout=2, proxy=proxy)
         if not cur_ip:
             # Сеть временно пропала / VPN переподключается — проверяем чаще
             wait_sec = 0.5

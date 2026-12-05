@@ -1846,7 +1846,8 @@ class HubApp:
                 return
             row = all_profs[idx]
             dlg.destroy()
-            self._prepare_fresh_ip_then(lambda st, cur_ip: self._do_launch_selected(row, st, cur_ip, start_url=u))
+            px = self._resolve_profile_proxy_for_check(row)
+            self._prepare_fresh_ip_then(lambda st, cur_ip: self._do_launch_selected(row, st, cur_ip, start_url=u), proxy=px)
 
         OledButton(
             bar, text='Открыть в выбранном профиле', command=on_go, variant='primary', height=32, padx=12,
@@ -2837,22 +2838,36 @@ class HubApp:
         self.launch_btn.config(state=st)
         self.iso_btn.config(state=st)
 
-    def _prepare_fresh_ip_then(self, callback):
+    def _resolve_profile_proxy_for_check(self, row):
+        if row:
+            prof_meta = self._get_profile_meta(row['dir'])
+            try:
+                custom = normalize_proxy_url(prof_meta.get('proxy_url'))
+            except ValueError:
+                custom = ''
+            if custom:
+                return custom
+        if self.vpn_guard_var.get() and self.vpn_gateway and self.vpn_gateway.is_running:
+            return self.vpn_gateway.proxy_url
+        return ''
+
+    def _prepare_fresh_ip_then(self, callback, proxy=''):
         if self._launching:
             return
         self._launching = True
         self._set_launch_buttons_state(False)
+        px = (proxy or '').strip()
 
         def worker():
-            cur_ip, _ = quick_check_ip(timeout=2)
+            cur_ip, _ = quick_check_ip(timeout=2, proxy=px)
             need_full = (
                 self.ip_state is None
                 or not self.ip_state.get('ip')
                 or self.ip_state.get('ip') == '?'
-                or (cur_ip and cur_ip != self.ip_state.get('ip'))
+                or (not px and cur_ip and cur_ip != self.ip_state.get('ip'))
             )
             fresh_st = check_ip_and_ai_services() if need_full else self.ip_state
-            effective_ip = cur_ip or (fresh_st.get('ip') if fresh_st else '')
+            effective_ip = cur_ip if px else (cur_ip or (fresh_st.get('ip') if fresh_st else ''))
 
             def finish():
                 self._launching = False
@@ -2912,7 +2927,8 @@ class HubApp:
         row = self._selected_profile()
         if not row:
             return
-        self._prepare_fresh_ip_then(lambda st, cur_ip: self._do_launch_selected(row, st, cur_ip))
+        px = self._resolve_profile_proxy_for_check(row)
+        self._prepare_fresh_ip_then(lambda st, cur_ip: self._do_launch_selected(row, st, cur_ip), proxy=px)
 
     def _apply_region_os_state(self, reg):
         orig_tz = self._get_home_tz()
@@ -3126,7 +3142,8 @@ class HubApp:
         )
 
     def launch_isolated(self):
-        self._prepare_fresh_ip_then(lambda st, cur_ip: self._do_launch_isolated(st, cur_ip))
+        px = self._resolve_profile_proxy_for_check(None)
+        self._prepare_fresh_ip_then(lambda st, cur_ip: self._do_launch_isolated(st, cur_ip), proxy=px)
 
     def _do_launch_isolated(self, st, cur_ip):
         if not self._confirm_ip_if_bad(st):

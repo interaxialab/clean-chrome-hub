@@ -1153,6 +1153,44 @@ class TestP2Hardening(unittest.TestCase):
         finally:
             root.destroy()
 
+    # --- P2-6: quick_check_ip и watcher с прокси профиля
+    def test_p2_6_quick_check_ip_proxy_flags(self):
+        from unittest import mock
+        from core import ip_checker, chrome_engine
+
+        trace_resp = b'fl=1\nip=198.51.100.77\nloc=DE\n'
+
+        # 1) HTTP proxy -> -x
+        with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=trace_resp) as m_co:
+            ip, loc = ip_checker.quick_check_ip(timeout=3, proxy='http://127.0.0.1:7890')
+        self.assertEqual((ip, loc), ('198.51.100.77', 'DE'))
+        cmd = m_co.call_args[0][0]
+        self.assertIn('-x', cmd)
+        self.assertEqual(cmd[cmd.index('-x') + 1], 'http://127.0.0.1:7890')
+        self.assertNotIn('--socks5-hostname', cmd)
+
+        # 2) SOCKS5 proxy -> --socks5-hostname host:port
+        with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=trace_resp) as m_co:
+            ip2, loc2 = ip_checker.quick_check_ip(timeout=3, proxy='socks5://127.0.0.1:10808')
+        self.assertEqual((ip2, loc2), ('198.51.100.77', 'DE'))
+        cmd2 = m_co.call_args[0][0]
+        self.assertIn('--socks5-hostname', cmd2)
+        self.assertEqual(cmd2[cmd2.index('--socks5-hostname') + 1], '127.0.0.1:10808')
+        self.assertNotIn('-x', cmd2)
+
+        # 3) Пустой прокси -> без -x и --socks5-hostname
+        with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=trace_resp) as m_co:
+            ip3, _ = ip_checker.quick_check_ip(timeout=2, proxy='')
+        self.assertEqual(ip3, '198.51.100.77')
+        cmd3 = m_co.call_args[0][0]
+        self.assertNotIn('-x', cmd3)
+        self.assertNotIn('--socks5-hostname', cmd3)
+
+        # 4) WATCHER_SOURCE использует proxy в quick_check_ip
+        compile(chrome_engine.WATCHER_SOURCE, 'watcher.py', 'exec')
+        self.assertIn('quick_check_ip(timeout=2, proxy=proxy)', chrome_engine.WATCHER_SOURCE)
+        self.assertIn('--socks5-hostname', chrome_engine.WATCHER_SOURCE)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
