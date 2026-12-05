@@ -19,14 +19,15 @@
 ├── hub.py                  # Главный UI-контроллер (HubApp), меню, диалоги + реэкспорт из core/
 ├── core/
 │   ├── __init__.py
-│   ├── constants.py        # APP_VERSION='1.4.2', пути, COUNTRY_PROFILES, IANA_TO_WINDOWS_TZ, THEME, GITHUB_REPO
-│   ├── chrome_engine.py    # Поиск Chrome, 3x WebRTC/DoH/TTS харденинг, патчинг, профили, normalize_proxy_url, proxy_dns_leak_warning, launch_conflict, resolve_launch_region, collect_tz_status_snapshot, WATCHER_SOURCE
-│   ├── ip_checker.py       # Параллельная проверка IP, check_proxy_geo (регион прокси профиля), чистоты, Google Terms/One/валюты/YT/Search CAPTCHA и 6 AI (TTFB)
+│   ├── constants.py        # APP_VERSION='1.4.2', SEASONAL_THEME_END_DATE (2027-03-01), пути, COUNTRY_PROFILES, IANA_TO_WINDOWS_TZ, THEME, GITHUB_REPO
+│   ├── chrome_engine.py    # Поиск Chrome, 3x WebRTC/DoH/TTS харденинг, патчинг, профили, normalize_proxy_url, build_proxy_launch_args (L3: --host-resolver-rules MAP * ~NOTFOUND с EXCLUDE хоста прокси — без него Chrome теряет сеть), parse_windows_proxy_settings (L1), proxy_dns_leak_warning, launch_conflict, resolve_launch_region, collect_tz_status_snapshot, WATCHER_SOURCE
+│   ├── ip_checker.py       # Параллельная проверка IP, check_proxy_geo, консенсус гео-баз (analyze_geo_consensus), эвристика провайдера, WARP, утечка IPv6 (analyze_ipv6_exposure), mask_ip_address, summarize_proxy_probe (кнопка «Проверить» прокси), Google Terms/One/валюты/YT/Search CAPTCHA и 6 AI (TTFB)
 │   ├── updater.py          # Защищённый автообновлятор GitHub Releases (SHA-256, Zip-Slip/Bomb, backup_prev откат)
 │   ├── event_log.py        # Кольцевой JSONL журнал событий + anonymize_text + анонимный отчёт для чата/Issues
-│   ├── ui_oled.py          # Obsidian True OLED дизайн-система: токены, HiDPI, OledButton (Tab/Enter/Space), OledDotPill, ProfileListView
-│   ├── win_system.py       # Windows GeoID, timezone_recovery.json, нативный Win32TrayIcon (Shell_NotifyIconW)
-│   ├── win_net.py          # Win32 TUN/VPN адаптеры, поиск VPN-клиентов, сокетный VPNGatewayServer (IP_UNICAST_IF, пул DoHSession (2 на сервер) / resolve_via_doh / close_doh_sessions, постоянный gateway_port)
+│   ├── ui_oled.py          # Obsidian True OLED дизайн-система: токены, HiDPI, OledButton (Tab/Enter/Space), OledDotPill, ProfileListView, ShieldRing (кольцо 5 слоёв защиты), LatencySparkline (пульс сети)
+│   ├── ui_seasonal.py      # Новогодняя тема: SnowOverlay (снег поверх окна, сугробы, смахивание мышью, ≤24 FPS), гаснет сама с SEASONAL_THEME_END_DATE
+│   ├── win_system.py       # Windows GeoID, timezone_recovery.json, нативный Win32TrayIcon (Shell_NotifyIconW, notify() — уведомления NIF_INFO; в меню быстрый запуск до 5 закреплённых профилей: profile_meta[...]['pinned'])
+│   ├── win_net.py          # Win32 TUN/VPN адаптеры, поиск VPN-клиентов, сокетный VPNGatewayServer (IP_UNICAST_IF, только публичные адреса is_public_unicast_ip, пул DoHSession (2 на сервер) / resolve_via_doh / close_doh_sessions, постоянный gateway_port, read_windows_system_proxy — только чтение HKCU: без TUN системный прокси закрепляется в --proxy-server)
 │   ├── win_proc.py         # Нативный Win32 поиск chrome.exe (< 10 мс без PowerShell), SingleInstanceGuard + IPC
 │   ├── ai_guard.py         # Win32 CreateToolhelp32Snapshot сторож настольных AI-программ
 │   ├── privacy_shield.py   # Read-only аудит утечек (IPv6, DNS egress, профиль, ОС) + обратимый HKCU user-щит (без UAC)
@@ -37,7 +38,7 @@
 ├── CONTRIBUTING.md         # Рецепты кастомизации для пользователей и ИИ-агентов
 ├── docs/ROADMAP_V1_5.md    # Подробное ТЗ на следующую итерацию v1.5 (задачи V15-1..V15-9)
 ├── .cursorrules / CLAUDE.md
-├── .github/workflows/ci.yml # GitHub Actions CI на windows-latest
+├── .github/workflows/      # ci.yml — тесты и сборка на каждом PR; release.yml — релиз по тегу vX.Y.Z
 ├── build_release.py        # Автоматически пакует hub.py + все core/*.py в ZIP и iexpress EXE
 ├── installer/install.ps1   # Универсальный установщик (UTF-8 BOM, автоподхватывает все core/*.py)
 ├── installer/uninstall.ps1 # Деинсталлятор (UTF-8 BOM)
@@ -50,7 +51,7 @@
 
 - `USER_DATA_DIR`: `%LOCALAPPDATA%\Google\Chrome\User Data`
 - `ISO_DIR`: `%LOCALAPPDATA%\Google\Chrome\AI_Isolated_Session`
-- `CONFIG_DIR`: `%LOCALAPPDATA%\CleanChromeHub\` (`config.json` включая `gateway_port` 1024–65535, `timezone_recovery.json`, `shield_backup.json`, `events.log`, `vaults\`, `trash\`, `backup_prev\`)
+- `CONFIG_DIR`: `%LOCALAPPDATA%\CleanChromeHub\` (`config.json` включая `gateway_port` 1024–65535, `seasonal_theme` и `mask_ip_ui`, `timezone_recovery.json`, `shield_backup.json`, `events.log`, `vaults\`, `trash\`, `backup_prev\`)
 - `WATCH_PY`: `%TEMP%\clean_chrome_watch.py` + lock-файлы `clean_chrome_tz_all.pid` (основной Chrome) и **уникальный на каждый Сейф/изолированную сессию** `clean_chrome_tz_pid_<token>_<id>.pid` (`make_pid_lock_path`); старый общий `clean_chrome_tz_pid.pid` только читается для совместимости. В lock пишутся `proxy` и `region` — Хаб проверяет оба через `launch_conflict` (fail-closed) и не открывает профиль в уже запущенном Chrome с чужим прокси или регионом. Kill-Switch в watcher проверяет IP через тот же `proxy`.
 
 ---
@@ -66,7 +67,7 @@
 7. **Неприкосновенные данные Chrome:** никогда не удалять `Bookmarks`, `AccountBookmarks`, `Login Data`, `Login Data For Account`, `Web Data`, `History`, `Extensions`, `Sessions`.
 8. **Обязательное подтверждение опасных действий** (модальное окно с галочкой — сброс следов, удаление в Корзину).
 9. **Приватность:** никаких имён пользователей, email, IP, кук, токенов или паролей в репозитории и тестах.
-10. **Синхронность версий:** при релизе обновлять одновременно `core/constants.py` (`APP_VERSION`) и `VERSION`, затем запускать `python build_release.py`.
+10. **Синхронность версий:** при релизе обновлять одновременно `core/constants.py` (`APP_VERSION`) и `VERSION`, затем запускать `python build_release.py`. Релиз публикует `release.yml` по тегу `vX.Y.Z` (тег обязан совпадать с `VERSION`).
 
 ---
 

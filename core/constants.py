@@ -1,6 +1,7 @@
 """Центральные константы, пути, профили стран, маппинг часовых поясов и настройки темы.
 Редактируйте этот файл, чтобы добавить новые страны, домены, пути или поменять репозиторий форка."""
 
+import datetime
 import os
 import tempfile
 
@@ -9,6 +10,8 @@ from core.ui_oled import OLED_TAG_COLORS, OLED_TOKENS
 APP_VERSION = '1.4.2'
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ICON_PATH = os.path.join(APP_DIR, 'icon.ico')
+# Новогодняя тема (снег поверх окна) автоматически выключается с этой локальной даты включительно
+SEASONAL_THEME_END_DATE = datetime.date(2027, 3, 1)
 GITHUB_REPO = os.environ.get('CLEAN_CHROME_GITHUB_REPO', 'interaxialab/clean-chrome-hub')
 GITHUB_LATEST_RELEASE_API = f'https://api.github.com/repos/{GITHUB_REPO}/releases/latest'
 TELEGRAM_CHAT_URL = 'https://t.me/+73KogL_TiNg0NTYy'
@@ -276,6 +279,7 @@ PROFILE_SOFT_DIRS = (
     'GPUCache',
     'Cache',
     'Code Cache',
+    'Shared Dictionary',
 )
 
 PROFILE_TRACE_FILES = (

@@ -1878,6 +1878,855 @@ class TestP2Hardening(unittest.TestCase):
             win_net.clear_doh_cache()
             win_net.close_doh_sessions()
 
+    def test_ip_diagnostics_heuristic_consensus_warp_and_mask(self):
+        from unittest import mock
+        from core import chrome_engine as ce, ip_checker
+
+        # 1. Эвристика по названию провайдера/ASN (на случай HTTP 429 у API чистоты)
+        self.assertEqual(
+            ip_checker.detect_provider_heuristic('AS24940 Hetzner Online GmbH'),
+            {'hosting_hint': True, 'vpn_hint': False},
+        )
+        self.assertEqual(
+            ip_checker.detect_provider_heuristic('AS14061 DigitalOcean, LLC'),
+            {'hosting_hint': True, 'vpn_hint': False},
+        )
+        self.assertEqual(
+            ip_checker.detect_provider_heuristic('Mullvad VPN AB'),
+            {'hosting_hint': False, 'vpn_hint': True},
+        )
+        self.assertEqual(
+            ip_checker.detect_provider_heuristic('AS4713 NTT Communications'),
+            {'hosting_hint': False, 'vpn_hint': False},
+        )
+        self.assertEqual(
+            ip_checker.detect_provider_heuristic('?'),
+            {'hosting_hint': False, 'vpn_hint': False},
+        )
+
+        # 2. Консенсус по стране (majority vote >=2) и детектор расхождения гео-баз
+        cons = ip_checker.analyze_geo_consensus({
+            'ipinfo': {'country': 'DE', 'tz': 'Europe/Berlin'},
+            'ipquery': {'country': 'NL', 'tz': 'Europe/Amsterdam'},
+            'ip-api': {'country': 'NL', 'tz': 'Europe/Amsterdam'},
+            'cloudflare': {'country': 'NL', 'tz': ''},
+        })
+        self.assertEqual(cons['country'], 'NL')
+        self.assertTrue(cons['country_mismatch'])
+        self.assertTrue(cons['tz_mismatch'])
+        self.assertTrue(cons['mismatch'])
+        self.assertIn('ipinfo=DE', cons['mismatch_summary'])
+        self.assertIn('ip-api=NL', cons['mismatch_summary'])
+
+        unanimous = ip_checker.analyze_geo_consensus({
+            'ipinfo': {'country': 'JP', 'tz': 'Asia/Tokyo'},
+            'ip-api': {'country': 'JP', 'tz': 'Asia/Tokyo'},
+            'cloudflare': {'country': 'JP', 'tz': ''},
+        })
+        self.assertEqual(unanimous['country'], 'JP')
+        self.assertFalse(unanimous['mismatch'])
+        self.assertEqual(unanimous['mismatch_summary'], '')
+
+        empty = ip_checker.analyze_geo_consensus({})
+        self.assertEqual(empty['country'], '?')
+        self.assertFalse(empty['mismatch'])
+
+        # 3. Статус Cloudflare WARP из /cdn-cgi/trace
+        self.assertEqual(ip_checker.parse_cf_warp({'warp': 'on'}), (True, 'on'))
+        self.assertEqual(ip_checker.parse_cf_warp({'warp': 'plus'}), (True, 'plus'))
+        self.assertEqual(ip_checker.parse_cf_warp({'warp': 'off'}), (False, 'off'))
+        self.assertEqual(ip_checker.parse_cf_warp({}), (False, ''))
+
+        # 4. Маскировка IP для скриншотов и санитизация mask_ip_ui в конфиге
+        self.assertEqual(ip_checker.mask_ip_address('203.0.113.45'), '203.0.*.*')
+        self.assertEqual(ip_checker.mask_ip_address('2001:db8:85a3::8a2e'), '2001:db8:*:*')
+        self.assertEqual(ip_checker.mask_ip_address('?'), '?')
+        self.assertEqual(ip_checker.mask_ip_address(''), '')
+        self.assertIs(ce.sanitize_app_config({'mask_ip_ui': 'true'})['mask_ip_ui'], True)
+        self.assertIs(ce.sanitize_app_config({'mask_ip_ui': 'false'})['mask_ip_ui'], False)
+
+        # 5. Интеграция в check_ip_and_ai_services (моки _curl_request, 0 сетевых вызовов):
+        #    proxycheck и ipquery в 429 -> эвристика Hetzner срабатывает (VPS*, clean_level='warn'),
+        #    консенсус выбирает NL, geo_mismatch=True, cf_warp=True
+        def _fake_curl(url, *_a, **_kw):
+            base = {'status': 200, 'headers': {}, 'locations': [], 'body': '', 'ttfb_ms': 40, 'error': ''}
+            if 'ipinfo.io' in url:
+                return dict(base, body='{"ip":"203.0.113.45","country":"DE","city":"Frankfurt","org":"AS24940 Hetzner Online GmbH","timezone":"Europe/Berlin"}')
+            if 'ipquery.io' in url:
+                return dict(base, status=429, body='rate limited')
+            if 'ip-api.com' in url:
+                return dict(base, body='{"status":"success","countryCode":"NL","city":"Amsterdam","timezone":"Europe/Amsterdam","offset":3600,"hosting":false,"proxy":false,"mobile":false}')
+            if '1.1.1.1/cdn-cgi/trace' in url:
+                return dict(base, body='ip=203.0.113.45\nloc=NL\nwarp=on\n')
+            if 'proxycheck.io' in url:
+                return dict(base, status=429, body='rate limited')
+            if 'policies.google.com' in url:
+                return dict(base, body='Country version: Netherlands')
+            if 'one.google.com' in url:
+                return dict(base, body='country="NL" ["EUR", 1999]')
+            if 'youtube.com' in url:
+                return dict(base, body='"GL":"NL"')
+            if '/cdn-cgi/trace' in url:
+                return dict(base, body='ip=203.0.113.45\nloc=NL\ncolo=AMS\n')
+            return base
+
+        with mock.patch.object(ip_checker, '_curl_request', side_effect=_fake_curl):
+            st = ip_checker.check_ip_and_ai_services()
+        self.assertEqual(st['ipinfo_country'], 'NL')
+        self.assertTrue(st['geo_mismatch'])
+        self.assertIn('ipinfo=DE', st['geo_mismatch_summary'])
+        self.assertTrue(st['cf_warp'])
+        self.assertEqual(st['cf_warp_raw'], 'on')
+        self.assertTrue(st['hosting_hint'])
+        self.assertEqual(st['ip_short_type'], 'VPS*')
+        self.assertEqual(st['clean_level'], 'warn')
+        self.assertIn('Hosting*', st['flags'])
+        self.assertIn('WARP', st['flags'])
+
+
+
+    def test_ip_diagnostics_review_fixes(self):
+        from unittest import mock
+        from core import ip_checker
+
+        # Синонимы одного пояса в разных базах — не расхождение; разные страны — расхождение стран
+        same = ip_checker.analyze_geo_consensus({
+            'ipinfo': {'country': 'UA', 'tz': 'Europe/Kyiv'},
+            'ip-api': {'country': 'UA', 'tz': 'Europe/Kiev'},
+        })
+        self.assertFalse(same['tz_mismatch'])
+        self.assertFalse(same['mismatch'])
+        tz_only = ip_checker.analyze_geo_consensus({
+            'ipinfo': {'country': 'US', 'tz': 'America/New_York'},
+            'ip-api': {'country': 'US', 'tz': 'America/Chicago'},
+        })
+        self.assertTrue(tz_only['tz_mismatch'])
+        self.assertFalse(tz_only['country_mismatch'])
+
+        # proxycheck.io ответил (residential): эвристика по слову «cloud» в названии ISP не перекрывает API
+        def _fake_curl(url, *_a, **_kw):
+            base = {'status': 200, 'headers': {}, 'locations': [], 'body': '', 'ttfb_ms': 40, 'error': ''}
+            if 'ipinfo.io' in url:
+                return dict(base, body='{"ip":"198.51.100.7","country":"NL","city":"Utrecht","org":"AS64500 Example Cloud Fiber BV","timezone":"Europe/Amsterdam"}')
+            if 'ipquery.io' in url:
+                return dict(base, status=429, body='rate limited')
+            if 'ip-api.com' in url:
+                return dict(base, body='{"status":"success","countryCode":"NL","timezone":"Europe/Amsterdam","hosting":false,"proxy":false,"mobile":false}')
+            if 'proxycheck.io' in url:
+                return dict(base, body='{"status":"ok","198.51.100.7":{"proxy":"no","type":"Residential","risk":0}}')
+            if '/cdn-cgi/trace' in url:
+                return dict(base, body='ip=198.51.100.7' + chr(10) + 'loc=NL' + chr(10))
+            return base
+
+        with mock.patch.object(ip_checker, '_curl_request', side_effect=_fake_curl):
+            st = ip_checker.check_ip_and_ai_services()
+        self.assertFalse(st['hosting_hint'])
+        self.assertFalse(st['vpn_hint'])
+        self.assertNotIn('Hosting*', st['flags'])
+        self.assertFalse(st['geo_country_mismatch'])
+
+
+class TestV15ProxyPack(unittest.TestCase):
+    """v1.5: L1 (закрепление системного прокси Windows), L3 (запрет локального DNS при прокси)."""
+
+    def test_l1_system_proxy_parsing_and_pinning(self):
+        from unittest import mock
+        from core import chrome_engine as ce
+        import hub
+
+        P = ce.parse_windows_proxy_settings
+        self.assertEqual(P({'enable': 1, 'server': '127.0.0.1:10808'}), 'http://127.0.0.1:10808')
+        self.assertEqual(P({'enable': 1, 'server': 'http://127.0.0.1:12334'}), 'http://127.0.0.1:12334')
+        self.assertEqual(P({'enable': 1, 'server': 'http=127.0.0.1:7890;https=127.0.0.1:7891'}), 'http://127.0.0.1:7891')
+        self.assertEqual(P({'enable': 1, 'server': 'http=127.0.0.1:7890'}), 'http://127.0.0.1:7890')
+        self.assertEqual(P({'enable': 1, 'server': 'socks=127.0.0.1:1080'}), 'socks5://127.0.0.1:1080')
+        self.assertEqual(P({'enable': 0, 'server': '127.0.0.1:10808'}), '')
+        self.assertEqual(P({'enable': 1, 'server': '127.0.0.1:10808', 'autoconfig': 'http://127.0.0.1/pac'}), '')
+        self.assertEqual(P({'enable': 1, 'server': ''}), '')
+        self.assertEqual(P({'enable': 1, 'server': 'ftp=127.0.0.1:21'}), '')
+        self.assertEqual(P({'enable': 1, 'server': 'user:pw@127.0.0.1:8080'}), '')  # Chrome не умеет логин в URL
+        self.assertEqual(P(None), '')
+
+        app = hub.HubApp.__new__(hub.HubApp)
+        app.vpn_guard_var = mock.Mock(get=lambda: True)
+        app.vpn_gateway = None
+        raw = {'enable': 1, 'server': '127.0.0.1:10808', 'autoconfig': ''}
+        with mock.patch.object(hub, 'read_windows_system_proxy', return_value=raw), \
+                mock.patch.object(hub, 'get_best_vpn_adapter', return_value=None):
+            self.assertEqual(app._pinned_system_proxy(), 'http://127.0.0.1:10808')
+            self.assertEqual(app._resolve_profile_proxy_for_check(None), ('http://127.0.0.1:10808', True))
+        # TUN-адаптер есть и VPN Guard включён — шлюз приоритетнее системного прокси
+        with mock.patch.object(hub, 'read_windows_system_proxy', return_value=raw), \
+                mock.patch.object(hub, 'get_best_vpn_adapter', return_value={'if_index': 5}):
+            self.assertEqual(app._pinned_system_proxy(), '')
+        # Сбой чтения не ломает запуск
+        with mock.patch.object(hub, 'read_windows_system_proxy', side_effect=OSError('x')), \
+                mock.patch.object(hub, 'get_best_vpn_adapter', return_value=None):
+            self.assertEqual(app._pinned_system_proxy(), '')
+
+        from core import win_net
+        r = win_net.read_windows_system_proxy.__doc__ or ''
+        self.assertIn('ЧТЕНИЕ', r)  # только чтение HKCU, без записи
+
+    def test_l3_host_resolver_rules_with_proxy(self):
+        from core import chrome_engine as ce
+
+        a = ce.build_proxy_launch_args('http://127.0.0.1:8080')
+        self.assertIn('--proxy-server=http://127.0.0.1:8080', a)
+        self.assertIn('--proxy-bypass-list=<-loopback>', a)
+        self.assertIn('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.0.0.1', a)
+        # Хост прокси всегда в EXCLUDE (иначе Chrome теряет сеть)
+        r = ce.host_resolver_rules_for_proxy('socks5://proxy.example.net:1080')
+        self.assertIn('EXCLUDE proxy.example.net', r)
+        self.assertTrue(r.startswith('MAP * ~NOTFOUND'))
+        self.assertEqual(ce.host_resolver_rules_for_proxy('socks4://127.0.0.1:1080'), '')  # SOCKS4 резолвит локально
+        self.assertEqual(ce.host_resolver_rules_for_proxy('http://[::1]:8080'), '')
+        self.assertEqual(ce.host_resolver_rules_for_proxy('garbage'), '')
+        self.assertEqual(ce.build_proxy_launch_args(''), [])
+        s4 = ce.build_proxy_launch_args('socks4://127.0.0.1:1080')
+        self.assertFalse(any(x.startswith('--host-resolver-rules') for x in s4))
+
+        with open(HUB_PATH, 'r', encoding='utf-8') as f:
+            src = f.read()
+        # Все запуски Chrome с прокси идут через единый построитель флагов
+        self.assertNotIn("f'--proxy-server=", src)
+        self.assertEqual(src.count('build_proxy_launch_args('), 2)
+
+
+class TestV15UxPack(unittest.TestCase):
+    """v1.5: V15-4 (уведомления трея, быстрый запуск), V15-7 (закреплённые профили), V15-3 (проверка прокси)."""
+
+    def test_v15_4_tray_notify_clips_and_fails_closed(self):
+        import ctypes
+        from unittest import mock
+        from core import win_system
+
+        self.assertEqual(win_system.clip_tray_text('abc', 63), 'abc')
+        long_t = win_system.clip_tray_text('x' * 300, 255)
+        self.assertEqual(len(long_t), 255)
+        self.assertTrue(long_t.endswith('…'))
+        self.assertEqual(win_system.clip_tray_text(None, 10), '')
+
+        tray = win_system.Win32TrayIcon(None, 't', lambda: [], None)
+        self.assertFalse(tray.notify('T', 'M'))  # трей не запущен — без исключений
+
+        # Запущенный трей: проверяем структуру вызова без реального всплывающего окна
+        captured = {}
+
+        def _fake_notify(msg, nid_ref):
+            nid = ctypes.cast(nid_ref, ctypes.POINTER(win_system.NOTIFYICONDATAW)).contents
+            captured.update(msg=msg, flags=nid.uFlags, title=nid.szInfoTitle, info=nid.szInfo, lvl=nid.dwInfoFlags)
+            return 1
+
+        shell = mock.Mock()
+        shell.Shell_NotifyIconW.side_effect = _fake_notify
+        tray._running = True
+        tray._hwnd = 1
+        tray._apis = (mock.Mock(), mock.Mock(), shell)
+        with mock.patch.object(win_system.ctypes, 'byref', side_effect=lambda o: ctypes.pointer(o)):
+            self.assertTrue(tray.notify('Заголовок' * 20, 'Текст', 'bad'))
+        self.assertEqual(captured['msg'], win_system.NIM_MODIFY)
+        self.assertEqual(captured['flags'], win_system.NIF_INFO)
+        self.assertLessEqual(len(captured['title']), 63)
+        self.assertEqual(captured['info'], 'Текст')
+        self.assertEqual(captured['lvl'], win_system.NIIF_ERROR)
+
+    def test_v15_7_pinned_meta_sort_and_tray_menu(self):
+        from unittest import mock
+        import hub
+
+        app = hub.HubApp.__new__(hub.HubApp)
+        app.cfg = {'profile_meta': {'Profile 2': {'color': 'none', 'note': '', 'pinned': True},
+                                    'Profile 3': {'color': 'none', 'note': '', 'pinned': 'yes'}}}
+        app.profiles = [{'dir': d, 'email': f'{d}@x', 'name': d} for d in ('Default', 'Profile 1', 'Profile 2', 'Profile 3')]
+        self.assertTrue(app._get_profile_meta('Profile 2')['pinned'])
+        self.assertFalse(app._get_profile_meta('Profile 3')['pinned'])  # только строгий True
+        self.assertFalse(app._get_profile_meta('Default')['pinned'])
+
+        with mock.patch.object(hub, 'save_app_config'), mock.patch.object(hub.HubApp, 'refresh_list'):
+            app._set_profile_meta('Profile 1', pinned=True)
+            self.assertEqual(app.cfg['profile_meta']['Profile 1'], {'color': 'none', 'note': '', 'pinned': True})
+            app._set_profile_meta('Profile 1', pinned=False)
+            self.assertNotIn('Profile 1', app.cfg['profile_meta'])  # пустая мета удаляется
+            app._set_profile_meta('Profile 2', note='work')
+            self.assertTrue(app.cfg['profile_meta']['Profile 2']['pinned'])  # прочие поля pin не сбрасывают
+
+        self.assertEqual([r['dir'] for r in app._pinned_profiles()], ['Profile 2'])
+
+        # Сортировка списка: закреплённые наверху, порядок остальных сохранён
+        app._search_has_placeholder = True
+        app.search_var = mock.Mock()
+        app.color_filter = 'all'
+        app.ip_state = {}
+        app.listbox = mock.Mock()
+        app._selected_profile = lambda: None
+        app.refresh_list()
+        self.assertEqual([r['dir'] for r in app.filtered], ['Profile 2', 'Default', 'Profile 1', 'Profile 3'])
+
+        # Меню трея: пункт быстрого запуска закреплённого профиля
+        app.ai_guard = mock.Mock(enabled=False)
+        app.root = mock.Mock()
+        labels = [it[0] for it in app._tray_menu_items() if it]
+        self.assertIn('▶  Profile 2@x', labels)
+
+        # Экспорт -> импорт настроек сохраняет pinned
+        import tempfile
+        import shutil
+        from core import backup_manager
+        tmp = tempfile.mkdtemp()
+        try:
+            dst = os.path.join(tmp, 'cfg.json')
+            backup_manager.export_settings_json({'profile_meta': {'Profile 5': {'color': 'red', 'note': '', 'pinned': True}}}, dst)
+            res = backup_manager.import_settings_json(dst, {'profile_meta': {}}, merge=True)
+            self.assertTrue(res['profile_meta']['Profile 5']['pinned'])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_v15_3_proxy_probe_summary(self):
+        from core import ip_checker
+
+        txt, lvl = ip_checker.summarize_proxy_probe(None, 120)
+        self.assertEqual(lvl, 'bad')
+        txt, lvl = ip_checker.summarize_proxy_probe({'ip': '203.0.113.7', 'country': 'JP', 'city': 'Tokyo'}, 812.4)
+        self.assertEqual(lvl, 'good')
+        self.assertIn('203.0.113.7', txt)
+        self.assertIn('JP', txt)
+        self.assertIn('812 мс', txt)
+        txt, lvl = ip_checker.summarize_proxy_probe({'ip': '203.0.113.7', 'country': 'JP'}, 50, mask=True)
+        self.assertNotIn('203.0.113.7', txt)
+        txt, lvl = ip_checker.summarize_proxy_probe({'ip': '203.0.113.7', 'country': 'RU'}, 50)
+        self.assertEqual(lvl, 'bad')
+        txt, lvl = ip_checker.summarize_proxy_probe({'ip': '203.0.113.7', 'country': ''}, None)
+        self.assertEqual(lvl, 'warn')
+        self.assertNotIn('мс', txt)
+
+
+class TestV15SecurityPack(unittest.TestCase):
+    """v1.5: L5 (шлюз без частных адресов), L7 (Privacy Sandbox, Shared Dictionary), L2 (утечка IPv6), V15-9 (release.yml)."""
+
+    def test_l5_gateway_blocks_private_linklocal_cgnat_and_loopback_ips(self):
+        from unittest import mock
+        from core import win_net
+
+        for ip in ('10.0.0.1', '172.16.5.5', '192.168.1.1', '127.0.0.1', '169.254.1.1',
+                   '100.64.0.1', '0.0.0.0', '224.0.0.1', '255.255.255.255', '::1', 'fe80::1',
+                   '::ffff:192.168.1.1', '', 'not-an-ip'):
+            self.assertFalse(win_net.is_public_unicast_ip(ip), ip)
+        for ip in ('1.1.1.1', '8.8.8.8', '2606:4700:4700::1111'):
+            self.assertTrue(win_net.is_public_unicast_ip(ip), ip)
+
+        gw = win_net.VPNGatewayServer.__new__(win_net.VPNGatewayServer)
+        gw.if_index = 7
+        gw._tunnel_alive = True
+        with mock.patch.object(win_net, 'is_adapter_up', return_value=True), \
+                mock.patch.object(win_net, 'resolve_via_doh', return_value=['192.168.1.1']), \
+                mock.patch.object(win_net.socket, 'socket') as sock_ctor:
+            with self.assertRaises(ConnectionError):
+                gw._connect_via_vpn('rebind.example', 80)
+            sock_ctor.assert_not_called()
+
+    def test_l7_privacy_sandbox_prefs_and_shared_dictionary_soft_clean(self):
+        import tempfile
+        import shutil
+        from core import chrome_engine as ce
+        from core.constants import PROFILE_SOFT_DIRS, PROFILE_TRACE_DIRS
+
+        p = ce.patch_prefs_dict({}, region=ce.build_region_config('JP'))
+        ps = p['privacy_sandbox']
+        self.assertFalse(ps['apis_enabled_v2'])
+        self.assertFalse(ps['m1']['topics_enabled'])
+        self.assertFalse(ps['m1']['fledge_enabled'])
+        self.assertFalse(ps['m1']['ad_measurement_enabled'])
+        self.assertIn('Shared Dictionary', PROFILE_SOFT_DIRS)
+        self.assertIn('Shared Dictionary', PROFILE_TRACE_DIRS)
+
+        tmp = tempfile.mkdtemp()
+        try:
+            sd = os.path.join(tmp, 'Shared Dictionary')
+            os.makedirs(sd)
+            with open(os.path.join(sd, 'db'), 'w') as f:
+                f.write('x')
+            with open(os.path.join(tmp, 'Bookmarks'), 'w') as f:
+                f.write('{}')
+            ce.clean_profile_dir(tmp, mode='soft')
+            self.assertFalse(os.path.exists(sd))
+            self.assertTrue(os.path.exists(os.path.join(tmp, 'Bookmarks')))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_l2_dual_stack_ipv6_leak_detection(self):
+        from unittest import mock
+        from core import ip_checker
+
+        a = ip_checker.analyze_ipv6_exposure({'ip': '2001:db8::5', 'loc': 'RU'}, 'NL')
+        self.assertTrue(a['exposed'])
+        self.assertTrue(a['leak'])
+        same = ip_checker.analyze_ipv6_exposure({'ip': '2001:db8::5', 'loc': 'NL'}, 'NL')
+        self.assertFalse(same['leak'])
+        other = ip_checker.analyze_ipv6_exposure({'ip': '2001:db8::5', 'loc': 'DE'}, 'NL')
+        self.assertTrue(other['leak'])
+        none = ip_checker.analyze_ipv6_exposure({}, 'NL')
+        self.assertFalse(none['exposed'])
+        self.assertFalse(none['leak'])
+        v4_only = ip_checker.analyze_ipv6_exposure({'ip': '198.51.100.9', 'loc': 'RU'}, 'NL')
+        self.assertFalse(v4_only['exposed'])
+
+        def _fake_curl(url, *_a, **_kw):
+            base = {'status': 200, 'headers': {}, 'locations': [], 'body': '', 'ttfb_ms': 40, 'error': ''}
+            if url == ip_checker.IPV6_TRACE_URL:
+                return dict(base, body='ip=2001:db8::5' + chr(10) + 'loc=RU' + chr(10))
+            if 'ipinfo.io' in url:
+                return dict(base, body='{"ip":"198.51.100.7","country":"NL","city":"Amsterdam","org":"AS64500 Example","timezone":"Europe/Amsterdam"}')
+            if 'proxycheck.io' in url:
+                return dict(base, body='{"status":"ok","198.51.100.7":{"proxy":"no","type":"Residential","risk":0}}')
+            if 'policies.google.com' in url:
+                return dict(base, body='Country version: Netherlands')
+            if '/cdn-cgi/trace' in url:
+                return dict(base, body='ip=198.51.100.7' + chr(10) + 'loc=NL' + chr(10))
+            return base
+
+        with mock.patch.object(ip_checker, '_curl_request', side_effect=_fake_curl):
+            st = ip_checker.check_ip_and_ai_services()
+        self.assertTrue(st['ipv6_exposed'])
+        self.assertTrue(st['ipv6_leak'])
+        self.assertEqual(st['ipv6_country'], 'RU')
+        self.assertFalse(st['ok'])
+
+    def test_v15_9_release_workflow_matches_updater(self):
+        from core import updater
+
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        wf_path = os.path.join(root, '.github', 'workflows', 'release.yml')
+        with open(wf_path, encoding='utf-8') as f:
+            wf = f.read()
+        self.assertIn("tags: ['v*']", wf)
+        self.assertIn('APP_VERSION', wf)
+        self.assertIn('VERSION', wf)
+        self.assertIn('build_release.py', wf)
+        self.assertIn('ResourceWarning', wf)
+        self.assertIn('CleanChrome_v$($env:VER)_Setup.zip', wf)
+        # Автообновлятор выбирает именно этот ассет и берёт SHA-256 из digest GitHub
+        assets = [
+            {'name': 'CleanChrome_v9.9.9_Setup.exe', 'browser_download_url': 'https://github.com/x/y/releases/download/v9.9.9/CleanChrome_v9.9.9_Setup.exe', 'digest': 'sha256:' + 'b' * 64},
+            {'name': 'CleanChrome_v9.9.9_Setup.zip', 'browser_download_url': 'https://github.com/x/y/releases/download/v9.9.9/CleanChrome_v9.9.9_Setup.zip', 'digest': 'sha256:' + 'a' * 64},
+        ]
+        payload = {'tag_name': 'v9.9.9', 'assets': assets, 'html_url': 'https://github.com/x/y/releases/tag/v9.9.9', 'body': ''}
+        import json as _json
+        from unittest import mock
+        with mock.patch.object(updater, '_curl_request', return_value={'status': 200, 'body': _json.dumps(payload)}):
+            info = updater.check_github_update(current_version='1.0.0')
+        self.assertTrue(info['update_available'])
+        self.assertEqual(info['zip_name'], 'CleanChrome_v9.9.9_Setup.zip')
+        self.assertEqual(updater.validate_update_info(info)[1], 'A' * 64)
+
+
+class TestVisualsAndSeasonalTheme(unittest.TestCase):
+    """v1.5: «Кольцо защиты» + «Пульс сети» и новогодняя тема (снег) — без реального Chrome/реестра."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='clean_chrome_test_')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # --- даты: тема активна до 1 марта 2027 и выключена с этого дня
+    def test_seasonal_theme_date_cutoff(self):
+        import datetime
+        from core import constants, ui_seasonal
+
+        self.assertEqual(constants.SEASONAL_THEME_END_DATE, datetime.date(2027, 3, 1))
+        avail = ui_seasonal.seasonal_theme_available
+        self.assertTrue(avail(datetime.date(2026, 12, 6)))
+        self.assertTrue(avail(datetime.date(2027, 2, 28)))
+        self.assertTrue(avail(datetime.datetime(2027, 2, 28, 23, 59, 59)))
+        self.assertFalse(avail(datetime.date(2027, 3, 1)))
+        self.assertFalse(avail(datetime.datetime(2027, 3, 1, 0, 0, 1)))
+        self.assertFalse(avail(datetime.date(2028, 1, 1)))
+
+        enabled = ui_seasonal.seasonal_theme_enabled
+        before, after = datetime.date(2027, 1, 15), datetime.date(2027, 3, 1)
+        self.assertTrue(enabled({}, before))                      # по умолчанию ВКЛ
+        self.assertTrue(enabled({'seasonal_theme': True}, before))
+        self.assertFalse(enabled({'seasonal_theme': False}, before))  # пользователь выключил
+        self.assertFalse(enabled({'seasonal_theme': True}, after))    # дата истекла
+        self.assertFalse(enabled(None, after))
+
+    # --- переключатель сохраняется в config.json через sanitize_app_config
+    def test_seasonal_toggle_persisted_and_sanitized(self):
+        from core import backup_manager, chrome_engine as ce
+
+        cfg_path = os.path.join(self.tmp, 'config.json')
+        self.assertTrue(ce.load_app_config(cfg_path)['seasonal_theme'])
+        self.assertFalse(ce.sanitize_app_config({'seasonal_theme': 'false'})['seasonal_theme'])
+        self.assertTrue(ce.sanitize_app_config({'seasonal_theme': '1'})['seasonal_theme'])
+        self.assertTrue(ce.sanitize_app_config({'seasonal_theme': 'мусор'}, {'seasonal_theme': True})['seasonal_theme'])
+
+        cfg = ce.load_app_config(cfg_path)
+        cfg['seasonal_theme'] = False
+        ce.save_app_config(cfg, cfg_path)
+        self.assertFalse(ce.load_app_config(cfg_path)['seasonal_theme'])
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump({'seasonal_theme': 'false'}, f)
+        self.assertIs(ce.load_app_config(cfg_path)['seasonal_theme'], False)
+        self.assertIn('seasonal_theme', backup_manager.PORTABLE_CONFIG_KEYS)
+
+    # --- снег копится местами на уступах и не превышает предел
+    def test_snowfield_accumulates_on_ledges(self):
+        import random
+        from core import ui_seasonal
+
+        fld = ui_seasonal.SnowField(400, 300, max_flakes=120, rng=random.Random(42), max_pile=9.0)
+        fld.set_ledges([('card', 20, 380, 120), ('btn', 40, 200, 260)])
+        self.assertEqual(fld.total_snow, 0)
+        for _ in range(3000):
+            fld.step(0.05)
+        self.assertGreater(fld.ledges['card'].total, 0)
+        for led in fld.ledges.values():
+            for i, h in enumerate(led.heights):
+                self.assertLessEqual(h, led.cap(i) + 1e-9)
+                self.assertLessEqual(h, 9.0 + 1e-9)
+            self.assertGreater(max(led.stick) - min(led.stick), 0.2)  # «местами», не ровным слоем
+            for clump in led.clumps():
+                self.assertGreaterEqual(len(clump), 8)
+                self.assertEqual((clump[1], clump[-1]), (led.y, led.y))  # шапка стоит на краю уступа
+            pts = led.outline()
+            if pts:
+                self.assertEqual(pts[1], led.y)
+                self.assertTrue(all(pts[k] <= led.y for k in range(1, len(pts), 2)))
+
+        # Уступ на месте — снег сохраняется; уступ сдвинулся (раскладка) — новый пустой
+        card = fld.ledges['card']
+        fld.set_ledges([('card', 20, 380, 120)])
+        self.assertIs(fld.ledges['card'], card)
+        self.assertNotIn('btn', fld.ledges)
+        fld.set_ledges([('card', 20, 380, 150)])
+        self.assertEqual(fld.ledges['card'].total, 0)
+
+    # --- снег смахивается курсором и разлетается хлопьями
+    def test_snowfield_sweep_removes_snow(self):
+        import random
+        from core import ui_seasonal
+
+        fld = ui_seasonal.SnowField(400, 300, max_flakes=0, rng=random.Random(1))
+        fld.set_ledges([('card', 0, 400, 100)])
+        led = fld.ledges['card']
+        for x in range(0, 400, 4):
+            for _ in range(30):
+                fld.deposit('card', x, 1.0)
+        before = led.total
+        self.assertGreater(before, 0)
+
+        self.assertEqual(fld.sweep(200, 20, 600, 0), 0)  # далеко над сугробом — не трогаем
+        self.assertEqual(fld.sweep(200, 200, 600, 0), 0)  # ниже уступа — не трогаем
+        removed = fld.sweep(200, 97, 600, 0, radius=26)
+        self.assertGreater(removed, 0)
+        self.assertAlmostEqual(led.total, before - removed, places=6)
+        self.assertLess(led.height_at(200), 0.5)
+        self.assertGreater(led.height_at(20), 0.5)  # снег вдали от курсора остался
+        self.assertTrue(fld.puffs)
+        self.assertGreater(sum(p[2] for p in fld.puffs), 0)  # летят по направлению взмаха
+        for x in range(0, 420, 10):
+            fld.sweep(x, 97, 800, 0)
+        self.assertLess(led.total, 1.0)
+        for _ in range(60):
+            fld.step(0.05)
+        self.assertEqual(fld.puffs, [])  # хлопья улетели/упали и исчезли
+        self.assertFalse(fld.deposit('nope', 10))
+        self.assertFalse(fld.deposit('card', 999))
+
+    # --- графика статуса: кольцо защиты и пульс сети (чистая логика)
+    def test_status_visuals_logic(self):
+        from core import ui_oled
+
+        good, total, color = ui_oled.shield_ring_summary(['good'] * 5)
+        self.assertEqual((good, total, color), (5, 5, ui_oled.RING_LEVEL_COLORS['good']))
+        self.assertEqual(ui_oled.shield_ring_summary(['good', 'off', 'good', 'warn', 'good'])[:2], (3, 5))
+        self.assertEqual(ui_oled.shield_ring_summary(['good', 'bad'])[2], ui_oled.RING_LEVEL_COLORS['bad'])
+        self.assertEqual(ui_oled.mix_hex('#000000', '#ffffff', 0.5), '#808080')
+        self.assertEqual(ui_oled.mix_hex('#38bdf8', '#000000', 0), '#38bdf8')
+        self.assertEqual(ui_oled.profile_monogram('СЕЙФ · Тесты'), 'Т')
+        self.assertEqual(ui_oled.profile_monogram('user@example.com'), 'U')
+        self.assertEqual(ui_oled.profile_monogram(''), '•')
+
+        hist = ui_oled.LatencyHistory(maxlen=5)
+        self.assertIn('ожидание', hist.caption())
+        for ms, ip in ((40, '198.51.100.1'), (None, ''), (55, '198.51.100.1'), (38, '198.51.100.2'), (42, '198.51.100.2'), (41, '198.51.100.2')):
+            hist.add(ms, ip)
+        self.assertEqual(len(hist.values), 5)
+        self.assertEqual(hist.last, 41)
+        self.assertEqual(hist.failures, 1)
+        self.assertEqual(hist.ip_changes, 1)
+        self.assertIn('41 мс', hist.caption())
+
+        pts, fails = ui_oled.sparkline_points([10, None, 30, 20], 100, 40, pad=4)
+        self.assertEqual(len(pts), 4)
+        self.assertIsNone(pts[1])
+        self.assertEqual(len(fails), 1)
+        self.assertEqual(pts[0], (4, 36))   # минимум — внизу
+        self.assertEqual(pts[2][1], 4)      # максимум — вверху
+        self.assertEqual(ui_oled.sparkline_points([], 100, 40), ([], []))
+
+    # --- Tk-виджеты создаются/обновляются/уничтожаются без утечек after-таймеров
+    def test_status_widgets_and_snow_overlay_tk(self):
+        import sys
+        import tkinter as tk
+        from core import ui_oled, ui_seasonal
+
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('Tk дисплей недоступен в этом окружении')
+        root.withdraw()
+        try:
+            fonts = {'ui': 'Segoe UI', 'display': 'Segoe UI', 'mono': 'Consolas'}
+            ring = ui_oled.ShieldRing(root, fonts, size=64)
+            ring.pack()
+            ring.set_layers(['good', 'good', 'off', 'warn', 'good'])
+            ring.set_center('DE', '#f8fafc')
+            self.assertEqual(ring.summary[:2], (3, 5))
+            spark = ui_oled.LatencySparkline(root, fonts)
+            spark.pack()
+            hist = ui_oled.LatencyHistory()
+            for ms in (30, 40, None, 35):
+                hist.add(ms)
+            spark.set_history(hist)
+            self.assertIsNotNone(spark._dot_id)
+            pill = ui_oled.OledDotPill(root, text='Claude')
+            w0 = int(pill['width'])
+            pill.set_state(meta='180мс')
+            self.assertGreater(int(pill['width']), w0)
+            canvas = tk.Canvas(root, width=16, height=16)
+            self.assertEqual(len(ui_seasonal.draw_snowflake(canvas, 8, 8, 6, '#38bdf8')), 18)
+
+            overlay = ui_seasonal.SnowOverlay(root, ledge_provider=lambda: [('ring', ring)])
+            started = overlay.start()
+            self.assertEqual(started, sys.platform == 'win32')
+            root.update()
+            if started:
+                self.assertTrue(overlay.running)
+                self.assertIsNotNone(overlay.win)
+                self.assertEqual(str(overlay.win.attributes('-transparentcolor')), ui_seasonal.SNOW_KEY_COLOR)  # Tk 9 возвращает Tcl-объект цвета
+                overlay._tick()  # окно спрятано (withdrawn) — оверлей на паузе и скрыт
+                self.assertFalse(overlay._visible)
+            overlay.stop()
+            self.assertFalse(overlay.running)
+            self.assertIsNone(overlay.win)
+            ring.destroy()
+            spark.destroy()
+            root.update()
+        finally:
+            root.destroy()
+
+
+    # --- ревью PR #5: склонение подписи пульса
+    def test_pulse_caption_russian_plurals(self):
+        from core import ui_oled
+
+        forms = ('сбой', 'сбоя', 'сбоев')
+        for n, want in ((1, 'сбой'), (2, 'сбоя'), (4, 'сбоя'), (5, 'сбоев'), (11, 'сбоев'), (12, 'сбоев'),
+                        (14, 'сбоев'), (21, 'сбой'), (22, 'сбоя'), (25, 'сбоев'), (0, 'сбоев'), (111, 'сбоев')):
+            self.assertEqual(ui_oled.ru_plural(n, forms), want, n)
+        hist = ui_oled.LatencyHistory(maxlen=20)
+        for i in range(20):
+            hist.add(None if i in (3, 9) else 48, '198.51.100.1' if i < 10 else '198.51.100.2')
+        self.assertEqual(hist.caption(), 'RTT 48 мс · 20 проверок · 2 сбоя · 1 смена IP')
+        hist2 = ui_oled.LatencyHistory()
+        hist2.add(None)
+        self.assertEqual(hist2.caption(), 'RTT нет ответа · 1 проверка · 1 сбой · 0 смен IP')
+
+    # --- ревью PR #5: кадр снега не перекрашивает снежинки (CPU) — без реального окна
+    def test_snow_render_skips_unchanged_fill(self):
+        import random
+        from core import ui_seasonal
+
+        class FakeTk:
+            def __init__(self):
+                self.calls = []
+
+            def call(self, *args):
+                self.calls.append(args[1])
+
+        class FakeCanvas:
+            _w = '.fake'
+
+            def __init__(self):
+                self.tk = FakeTk()
+                self.created = 0
+
+            def create_oval(self, *a, **k):
+                self.created += 1
+                return self.created
+
+            def create_polygon(self, *a, **k):
+                self.created += 1
+                return self.created
+
+            def coords(self, *a):
+                pass
+
+            def delete(self, *a):
+                pass
+
+        ov = ui_seasonal.SnowOverlay.__new__(ui_seasonal.SnowOverlay)
+        ov._flake_items, ov._flake_dim, ov._puff_items, ov._puff_shown, ov._pile_items = [], [], [], 0, {}
+        ov.canvas = FakeCanvas()
+        ov.field = ui_seasonal.SnowField(300, 200, max_flakes=40, rng=random.Random(5))
+        ov._render()
+        first = ov.canvas.created
+        self.assertEqual(first, 40)
+        ov.canvas.tk.calls.clear()
+        ov._render()
+        self.assertEqual(ov.canvas.tk.calls.count('itemconfigure'), 0)
+        self.assertEqual(ov.canvas.tk.calls.count('coords'), 40)  # 1 вызов Tcl на снежинку
+        self.assertEqual(ov.canvas.created, first)
+        ov.field.flakes[0][5] = not ov.field.flakes[0][5]  # снежинка пересоздана в другом «слое»
+        ov.canvas.tk.calls.clear()
+        ov._render()
+        self.assertEqual(ov.canvas.tk.calls.count('itemconfigure'), 1)
+        ov.field.puffs = [[10, 10, 0, 0, 1.0], [20, 10, 0, 0, 1.0]]
+        ov._render()
+        ov.field.puffs = []
+        ov.canvas.tk.calls.clear()
+        ov._render()
+        self.assertEqual(ov.canvas.tk.calls.count('coords'), 40 + 2)  # погасшие хлопья спрятаны один раз
+        ov.canvas.tk.calls.clear()
+        ov._render()
+        self.assertEqual(ov.canvas.tk.calls.count('coords'), 40)
+
+    # --- ревью PR #5: stop() снимает только свой bind_all('<Motion>')
+    def test_snow_overlay_stop_unbinds_own_motion_handler(self):
+        import tkinter as tk
+        from core import ui_seasonal
+
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('Tk дисплей недоступен в этом окружении')
+        root.withdraw()
+        try:
+            foreign = root.bind_all('<Motion>', lambda _e: None, add='+')
+            ov = ui_seasonal.SnowOverlay(root)
+            ov._create_window = lambda: None  # без видимых окон
+            ov._schedule = lambda _ms: None
+            real_platform = ui_seasonal.sys.platform
+            ui_seasonal.sys.platform = 'win32'
+            try:
+                self.assertTrue(ov.start())
+            finally:
+                ui_seasonal.sys.platform = real_platform
+            own = ov._motion_funcid
+            self.assertTrue(own)
+            script = root.tk.call('bind', 'all', '<Motion>')
+            self.assertIn(own, str(script))
+            self.assertIn(foreign, str(script))
+            ov.stop()
+            script = str(root.tk.call('bind', 'all', '<Motion>'))
+            self.assertNotIn(own, script)
+            self.assertIn(foreign, script)  # чужой обработчик остался
+            self.assertIsNone(ov._motion_funcid)
+            ov.stop()  # повторный stop безопасен
+        finally:
+            root.update()
+            root.destroy()
+
+    # --- ревью PR #5: главная строка статуса (страна · IP · провайдер) помещается при 880 и 980
+    def test_status_hero_line_fits_window_widths(self):
+        import types
+        import tkinter as tk
+        from tkinter import font as tkfont
+        import hub
+        from core import ui_oled
+
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('Tk дисплей недоступен в этом окружении')
+        root.withdraw()
+        try:
+            fonts = ui_oled.resolve_fonts(root)
+            fake = types.SimpleNamespace(fonts=fonts, **{
+                k: (lambda: None) for k in (
+                    'show_leak_audit_dialog', 'show_vpn_guard_dialog',
+                    'open_external_link_dialog', 'show_trash_dialog',
+                )
+            })
+            card = tk.Frame(root, padx=16, pady=12, highlightthickness=1)
+            card.pack(fill='x', padx=18)
+            hub.HubApp._build_status_hero(fake, card)
+            fake.trash_btn.config(text='Корзина (12)', variant='danger')  # самая широкая кнопка
+            line = 'NL — Netherlands (Amsterdam)  ·  203.0.113.255  ·  Hetzner Online GmbH'
+            fake.vpn_lbl.config(text=line)
+            root.update_idletasks()
+            need = tkfont.Font(root=root, font=fake.vpn_lbl.cget('font')).measure(line)
+            fixed = 2 * 18 + 2 * 1 + 2 * 16 + fake.shield_ring.winfo_reqwidth() + 14 + fake.status_right_col.winfo_reqwidth() + 10
+            for width in (880, 980):
+                self.assertGreaterEqual(width - fixed, need, f'строка статуса обрезается при ширине {width}')
+            self.assertIsNot(fake.pulse_spark.master, fake.vpn_lbl.master)  # спарклайн не в строке текста
+            hist = ui_oled.LatencyHistory()
+            for i in range(20):
+                hist.add(None if i % 7 == 0 else 1234, f'198.51.100.{i}')
+            cap = tkfont.Font(root=root, font=(fonts['ui'], 7)).measure(hist.caption())
+            self.assertLessEqual(cap, fake.pulse_spark._sw - 4)
+        finally:
+            root.update()  # отработать отложенный ttk::ThemeChanged до destroy
+            root.destroy()
+
+
+    # --- Пульс сети = RTT (запрос → первый байт после TLS), а не время всей проверки (мок curl, без сети)
+    def test_quick_check_ip_timed_rtt(self):
+        from unittest import mock
+        from core import ip_checker
+
+        trace = 'fl=1\nip=203.0.113.24\nloc=JP\nwarp=off\n'
+        mk = ip_checker._TIMING_MARKER
+
+        def out(body, timing):
+            return (body + mk + timing).encode('utf-8')
+
+        # 1) Маркер разобран и отрезан до парсинга trace: rtt = starttransfer − appconnect
+        #    (TCP connect через TUN ≈ 0.7 мс — локальный, в RTT не участвует)
+        with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=out(trace, '0.139000|0.181000|0.181200')) as m:
+            ip, loc, rtt, total = ip_checker.quick_check_ip_timed(timeout=2)
+        self.assertEqual((ip, loc, rtt, total), ('203.0.113.24', 'JP', 42, 181))
+        cmd = m.call_args[0][0]
+        self.assertIn('-w', cmd)
+        self.assertIn('%{time_appconnect}|%{time_starttransfer}', cmd[cmd.index('-w') + 1])
+        self.assertEqual(cmd[-1], 'https://1.1.1.1/cdn-cgi/trace')
+
+        # 2) Десятичная запятая (локали curl)
+        with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=out(trace, '0,150000|0,191000|0,200000')):
+            self.assertEqual(ip_checker.quick_check_ip_timed()[2:], (41, 200))
+
+        # 3) Нет/нулевой тайминг → rtt None, IP при этом определён
+        for timing in ('', '0.000000|0.000000|0.000000', 'x|y|z', '0.03|0.02|0.1'):
+            with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=out(trace, timing)):
+                ip, loc, rtt, _ = ip_checker.quick_check_ip_timed()
+            self.assertEqual((ip, loc, rtt), ('203.0.113.24', 'JP', None), timing)
+        with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=trace.encode()):
+            self.assertEqual(ip_checker.quick_check_ip_timed(), ('203.0.113.24', 'JP', None, None))
+
+        # 4) Запасной URL: 1.1.1.1 падает, cloudflare.com пуст, icanhazip отвечает
+        seq = [OSError('fail'), out('', '0.010|0.020|0.050'), out('198.51.100.7\n', '0.050|0.080|0.090')]
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=seq) as m:
+            self.assertEqual(ip_checker.quick_check_ip_timed(), ('198.51.100.7', '', 30, 90))
+        self.assertEqual(m.call_count, 3)
+        self.assertEqual(m.call_args[0][0][-1], 'https://icanhazip.com')
+        with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=OSError('offline')):
+            self.assertEqual(ip_checker.quick_check_ip_timed(), (None, '', None, None))
+
+        # 5) quick_check_ip не изменилась: без -w, тот же результат (ip, loc)
+        with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=trace.encode()) as m:
+            self.assertEqual(ip_checker.quick_check_ip(timeout=2), ('203.0.113.24', 'JP'))
+        self.assertNotIn('-w', m.call_args[0][0])
+
+        # 6) IP есть, тайминга нет — точка не ставится, но смена IP учитывается
+        from core import ui_oled
+        hist = ui_oled.LatencyHistory()
+        hist.add(42, '203.0.113.24')
+        hist.note_ip('203.0.113.25')
+        self.assertEqual(hist.values, [42])
+        self.assertEqual(hist.caption(), 'RTT 42 мс · 1 проверка · 1 смена IP')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

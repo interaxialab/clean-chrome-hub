@@ -13,7 +13,8 @@
 - `core/privacy_shield.py` — read-only аудит утечек и обратимый HKCU user-щит (без UAC)
 - `core/vault_trash.py`    — изолированные Сейфы и обратимая 30-дневная Корзина
 - `core/backup_manager.py` — 1-клик экспорт/импорт настроек (.json) и бэкап профилей (.zip)
-- `core/ui_oled.py`        — минималистичная дизайн-система Obsidian True OLED (HiDPI)
+- `core/ui_oled.py`        — минималистичная дизайн-система Obsidian True OLED (HiDPI), кольцо защиты и пульс сети
+- `core/ui_seasonal.py`    — новогодняя тема: снег поверх окна (до SEASONAL_THEME_END_DATE)
 """
 
 import ctypes
@@ -75,6 +76,8 @@ from core.chrome_engine import (
     make_pid_lock_path,
     next_free_profile_dir,
     normalize_proxy_url,
+    build_proxy_launch_args,
+    parse_windows_proxy_settings,
     patch_prefs_dict,
     pid_alive,
     pid_lock_glob,
@@ -126,6 +129,7 @@ from core.constants import (
     PROFILE_TRACE_DIRS,
     PROFILE_TRACE_FILES,
     RECOVERY_PATH,
+    SEASONAL_THEME_END_DATE,
     SHIELD_BACKUP_PATH,
     TELEGRAM_CHAT_URL,
     TELEGRAM_TOPIC_URL,
@@ -151,9 +155,15 @@ from core.ip_checker import (
     _parse_youtube_gl,
     _short_terms_code,
     _valid_ip_str,
+    analyze_geo_consensus,
     check_ip_and_ai_services,
     check_proxy_geo,
+    detect_provider_heuristic,
+    mask_ip_address,
+    parse_cf_warp,
     quick_check_ip,
+    quick_check_ip_timed,
+    summarize_proxy_probe,
 )
 from core.privacy_shield import (
     apply_user_shield,
@@ -166,13 +176,23 @@ from core.privacy_shield import (
 from core.ui_oled import (
     OLED_TAG_COLORS,
     OLED_TOKENS,
+    LatencyHistory,
+    LatencySparkline,
     OledButton,
     OledDotPill,
     ProfileListView,
+    ShieldRing,
     configure_oled_ttk_styles,
     enable_hidpi,
     make_oled_menu,
     resolve_fonts,
+)
+from core.ui_seasonal import (
+    SnowField,
+    SnowOverlay,
+    draw_snowflake,
+    seasonal_theme_available,
+    seasonal_theme_enabled,
 )
 from core.updater import (
     UPDATE_ALLOWED_EXTS,
@@ -197,6 +217,7 @@ from core.win_net import (
     close_doh_sessions,
     detect_vpn_clients,
     get_best_vpn_adapter,
+    read_windows_system_proxy,
     launch_vpn_client,
     list_vpn_adapters,
     open_windows_vpn_settings,
@@ -295,7 +316,13 @@ class HubApp:
         self.ai_guard_var = tk.BooleanVar(value=bool(self.cfg.get('ai_guard_enabled', False)))
         self.doh_var = tk.BooleanVar(value=bool(self.cfg.get('chrome_doh', True)))
         self.speech_block_var = tk.BooleanVar(value=bool(self.cfg.get('block_speech_api', True)))
+        self.mask_ip_var = tk.BooleanVar(value=bool(self.cfg.get('mask_ip_ui', False)))
         self.autostart_var = tk.BooleanVar(value=bool(get_autostart_status().get('enabled', False)))
+        # Новогодняя тема: переключатель в «Опции ▾», сама гаснет с SEASONAL_THEME_END_DATE
+        self.seasonal_var = tk.BooleanVar(value=seasonal_theme_enabled(self.cfg))
+        self.latency_history = LatencyHistory(maxlen=20)
+        self._layer_levels = {}
+        self.snow = None
         self.search_var = tk.StringVar()
         self.search_var.trace_add('write', lambda *_: self.refresh_list())
 
@@ -333,6 +360,9 @@ class HubApp:
         self.tray.start()
 
         self._build_ui()
+        self.snow = SnowOverlay(self.root, ledge_provider=self._snow_ledges)
+        if self.seasonal_var.get():
+            self.root.after(900, self._apply_seasonal_theme)
         self.refresh_list()
         self.refresh_tz_label()
         self._refresh_protection_layers()
@@ -414,10 +444,13 @@ class HubApp:
         self.cfg['glic_enabled'] = bool(self.glic_var.get())
         self.cfg['chrome_doh'] = bool(self.doh_var.get())
         self.cfg['block_speech_api'] = bool(self.speech_block_var.get())
+        self.cfg['mask_ip_ui'] = bool(self.mask_ip_var.get())
         self.cfg['region_mode'] = self._selected_region_mode()
         save_app_config(self.cfg)
         self._update_region_ui()
         self._refresh_protection_layers()
+        if self.ip_state:
+            self._apply_ip_state(self.ip_state)
 
     def _on_autostart_toggled(self):
         want = bool(self.autostart_var.get())
@@ -471,9 +504,10 @@ class HubApp:
 
         brand = tk.Frame(header, bg=bg)
         brand.pack(side='left')
-        b_dot = tk.Canvas(brand, width=10, height=10, bg=bg, highlightthickness=0, bd=0)
-        b_dot.create_oval(1, 1, 9, 9, fill=accent, outline='')
-        b_dot.pack(side='left', padx=(0, 8), pady=(2, 0))
+        # Точка-акцент бренда; в новогодней теме — тонкая sky-снежинка (минимум декора)
+        self.brand_mark = tk.Canvas(brand, width=16, height=16, bg=bg, highlightthickness=0, bd=0)
+        self.brand_mark.pack(side='left', padx=(0, 7), pady=(2, 0))
+        self._draw_brand_mark()
         tk.Label(
             brand, text='Чистый хром', bg=bg, fg=fg,
             font=(f_disp, 13, 'bold'),
@@ -514,46 +548,7 @@ class HubApp:
         )
         self.status_card.pack(fill='x', padx=18, pady=(0, 10))
 
-        net_row = tk.Frame(self.status_card, bg=card)
-        net_row.pack(fill='x')
-
-        self.ip_dot = tk.Canvas(net_row, width=10, height=10, bg=card, highlightthickness=0, bd=0)
-        self._ip_dot_id = self.ip_dot.create_oval(1, 1, 9, 9, fill=THEME['warn'], outline='')
-        self.ip_dot.pack(side='left', padx=(0, 9), pady=(1, 0))
-
-        self.vpn_lbl = tk.Label(
-            net_row, text='Проверка IP, геолокации Google и нейросетей...',
-            bg=card, fg=fg, font=(f_ui, 10, 'bold'), anchor='w',
-        )
-        self.vpn_lbl.pack(side='left', fill='x', expand=True, padx=(0, 10))
-
-        OledButton(
-            net_row, text='Корзина', command=self.show_trash_dialog,
-            variant='ghost', height=26, radius=7, padx=10, font=(f_ui, 8, 'bold'), bg_parent=card,
-        ).pack(side='right')
-        self.trash_btn = net_row.winfo_children()[-1]
-
-        OledButton(
-            net_row, text='Ссылка', command=self.open_external_link_dialog,
-            variant='ghost', height=26, radius=7, padx=10, font=(f_ui, 8, 'bold'), bg_parent=card,
-        ).pack(side='right', padx=(0, 5))
-
-        OledButton(
-            net_row, text='VPN', command=self.show_vpn_guard_dialog,
-            variant='accent_soft', height=26, radius=7, padx=11, font=(f_ui, 8, 'bold'), bg_parent=card,
-        ).pack(side='right', padx=(0, 5))
-
-        self.clean_lbl = tk.Label(
-            self.status_card, text='Анализ чистоты IP, Google Terms, Google One и капчи Search...',
-            bg=card, fg=fg_sec, font=(f_ui, 9), anchor='w',
-        )
-        self.clean_lbl.pack(fill='x', padx=(19, 0), pady=(3, 1))
-
-        self.geo_tz_lbl = tk.Label(
-            self.status_card, text='Определение часового пояса VPN...',
-            bg=card, fg=muted, font=(f_ui, 8), anchor='w',
-        )
-        self.geo_tz_lbl.pack(fill='x', padx=(19, 0), pady=(0, 8))
+        self._build_status_hero(self.status_card)
 
         # Тонкий hairline-разделитель внутри Bento-карточки
         tk.Frame(self.status_card, bg='#141925', height=1).pack(fill='x', pady=(0, 9))
@@ -787,6 +782,102 @@ class HubApp:
         )
         self.update_btn.pack(side='right', padx=(0, 10))
 
+    # --- Новогодняя тема ---
+    def _draw_brand_mark(self):
+        c = self.brand_mark
+        c.delete('all')
+        if self.seasonal_var.get():
+            draw_snowflake(c, 8, 8, 6.5, THEME['accent'], width=1.3)
+        else:
+            c.create_oval(4, 4, 12, 12, fill=THEME['accent'], outline='')
+
+    def _snow_ledges(self):
+        # Снег копится «местами» на верхних краях карточки статуса, списка и главных кнопок
+        return [
+            ('status', self.status_card),
+            ('list', self.listbox),
+            ('launch', self.launch_btn),
+            ('iso', self.iso_btn),
+            ('opts', self.opts_menu_btn),
+        ]
+
+    def _apply_seasonal_theme(self):
+        on = bool(self.seasonal_var.get()) and seasonal_theme_available()
+        if hasattr(self, 'brand_mark'):
+            self._draw_brand_mark()
+        if self.snow is None:
+            return
+        if on and not self.snow.running:
+            self.snow.start()
+        elif not on and self.snow.running:
+            self.snow.stop()
+
+    def _on_seasonal_toggled(self):
+        if seasonal_theme_available():
+            self.cfg['seasonal_theme'] = bool(self.seasonal_var.get())
+            save_app_config(self.cfg)
+        else:
+            self.seasonal_var.set(False)
+        self._apply_seasonal_theme()
+
+    def _build_status_hero(self, parent):
+        """Hero-ряд карточки статуса: Кольцо защиты · строки IP/чистоты/пояса · [кнопки над Пульсом сети].
+
+        Пульс сети стоит в правой колонке под кнопками, а не в одной строке с текстом,
+        чтобы главная строка (страна · IP · провайдер) помещалась целиком и при minsize 880."""
+        card = THEME['card']
+        f_ui = self.fonts['ui']
+        hero = tk.Frame(parent, bg=card)
+        hero.pack(fill='x', pady=(0, 8))
+        self.status_hero = hero
+
+        self.shield_ring = ShieldRing(hero, self.fonts, size=64, bg_parent=card, command=self.show_leak_audit_dialog)
+        self.shield_ring.pack(side='left', padx=(0, 14), anchor='n')
+
+        right_col = tk.Frame(hero, bg=card)
+        right_col.pack(side='right', anchor='n', padx=(10, 0))
+        self.status_right_col = right_col
+        hero_btns = tk.Frame(right_col, bg=card)
+        hero_btns.pack(side='top', anchor='e')
+        OledButton(
+            hero_btns, text='VPN', command=self.show_vpn_guard_dialog,
+            variant='accent_soft', height=26, radius=7, padx=11, font=(f_ui, 8, 'bold'), bg_parent=card,
+        ).pack(side='left', padx=(0, 5))
+        OledButton(
+            hero_btns, text='Ссылка', command=self.open_external_link_dialog,
+            variant='ghost', height=26, radius=7, padx=10, font=(f_ui, 8, 'bold'), bg_parent=card,
+        ).pack(side='left', padx=(0, 5))
+        self.trash_btn = OledButton(
+            hero_btns, text='Корзина', command=self.show_trash_dialog,
+            variant='ghost', height=26, radius=7, padx=10, font=(f_ui, 8, 'bold'), bg_parent=card,
+        )
+        self.trash_btn.pack(side='left')
+
+        self.pulse_spark = LatencySparkline(right_col, self.fonts, width=224, height=42, bg_parent=card)
+        self.pulse_spark.pack(side='top', anchor='e', pady=(6, 0))
+
+        info = tk.Frame(hero, bg=card)
+        info.pack(side='left', fill='x', expand=True)
+
+        self.vpn_lbl = tk.Label(
+            info, text='Проверка IP, геолокации Google и нейросетей...',
+            bg=card, fg=THEME['fg'], font=(f_ui, 10, 'bold'), anchor='w',
+        )
+        self.vpn_lbl.pack(fill='x', pady=(4, 0))
+
+        self.clean_lbl = tk.Label(
+            info, text='Анализ чистоты IP, Google Terms, Google One и капчи Search...',
+            bg=card, fg=THEME['fg_sec'], font=(f_ui, 9), anchor='w',
+        )
+        self.clean_lbl.pack(fill='x', pady=(3, 1))
+
+        self.geo_tz_lbl = tk.Label(
+            info, text='Определение часового пояса VPN...',
+            bg=card, fg=THEME['muted'], font=(f_ui, 8), anchor='w',
+        )
+        self.geo_tz_lbl.pack(fill='x')
+        return hero
+
     def _popup_under_widget(self, widget, menu):
         try:
             x = widget.winfo_rootx()
@@ -859,11 +950,24 @@ class HubApp:
             selectcolor=THEME['accent'],
         )
         menu.add_checkbutton(
+            label='Скрывать IP в интерфейсе (для скриншотов)',
+            variable=self.mask_ip_var,
+            command=self._on_prefs_changed,
+            selectcolor=THEME['accent'],
+        )
+        menu.add_checkbutton(
             label='Автозапуск с Windows (тихо в трей)',
             variable=self.autostart_var,
             command=self._on_autostart_toggled,
             selectcolor=THEME['accent'],
         )
+        if seasonal_theme_available():
+            menu.add_checkbutton(
+                label=f"Новогодняя тема — снег (до {SEASONAL_THEME_END_DATE.strftime('%d.%m.%Y')})",
+                variable=self.seasonal_var,
+                command=self._on_seasonal_toggled,
+                selectcolor=THEME['accent'],
+            )
         menu.add_separator()
         menu.add_command(label='Аудит утечек и User-Щит (без UAC)...', command=self.show_leak_audit_dialog)
         menu.add_command(label='Журнал событий и диагностика...', command=self.show_event_log_dialog)
@@ -924,7 +1028,7 @@ class HubApp:
         all_meta = self.cfg.get('profile_meta') or {}
         m = all_meta.get(pdir)
         if not isinstance(m, dict):
-            return {'color': 'none', 'note': '', 'home_country': '', 'proxy_url': ''}
+            return {'color': 'none', 'note': '', 'home_country': '', 'proxy_url': '', 'pinned': False}
         color = m.get('color', 'none')
         if color not in PROFILE_COLORS:
             color = 'none'
@@ -932,9 +1036,12 @@ class HubApp:
         if len(hc) != 2 or not hc.isalpha():
             hc = ''
         px = (m.get('proxy_url') or '').strip()
-        return {'color': color, 'note': (m.get('note') or '').strip(), 'home_country': hc, 'proxy_url': px}
+        return {
+            'color': color, 'note': (m.get('note') or '').strip(), 'home_country': hc, 'proxy_url': px,
+            'pinned': m.get('pinned') is True,
+        }
 
-    def _set_profile_meta(self, pdir, color=None, note=None, home_country=None, proxy_url=None):
+    def _set_profile_meta(self, pdir, color=None, note=None, home_country=None, proxy_url=None, pinned=None):
         all_meta = self.cfg.setdefault('profile_meta', {})
         cur = self._get_profile_meta(pdir)
         new_color = cur['color'] if color is None else (color if color in PROFILE_COLORS else 'none')
@@ -943,7 +1050,8 @@ class HubApp:
         if len(new_hc) != 2 or not new_hc.isalpha():
             new_hc = ''
         new_px = cur['proxy_url'] if proxy_url is None else (proxy_url or '').strip()
-        if new_color == 'none' and not new_note and not new_hc and not new_px:
+        new_pin = cur['pinned'] if pinned is None else bool(pinned)
+        if new_color == 'none' and not new_note and not new_hc and not new_px and not new_pin:
             all_meta.pop(pdir, None)
         else:
             entry = {'color': new_color, 'note': new_note}
@@ -951,6 +1059,8 @@ class HubApp:
                 entry['home_country'] = new_hc
             if new_px:
                 entry['proxy_url'] = new_px
+            if new_pin:
+                entry['pinned'] = True
             all_meta[pdir] = entry
         save_app_config(self.cfg)
         self.refresh_list(select_dir=pdir)
@@ -987,6 +1097,7 @@ class HubApp:
         q_raw = '' if getattr(self, '_search_has_placeholder', False) else self.search_var.get()
         q = q_raw.strip().lower()
         self.filtered = []
+        pinned_dirs = set()
         for r in self.profiles:
             meta = self._get_profile_meta(r['dir'])
             ck = meta['color']
@@ -998,7 +1109,11 @@ class HubApp:
                 hay = f"{r['dir']} {r['email']} {r['name']} {note} {cname} {meta.get('home_country', '')}".lower()
                 if q not in hay:
                     continue
+            if meta.get('pinned'):
+                pinned_dirs.add(r['dir'])
             self.filtered.append(r)
+        # V15-7: закреплённые профили — наверху списка (стабильная сортировка сохраняет порядок внутри групп)
+        self.filtered.sort(key=lambda row: row['dir'] not in pinned_dirs)
 
         active_cc = (self.ip_state or {}).get('ipinfo_country', '')
         self.listbox.set_items(self.filtered, self._get_profile_meta, select_dir=keep_dir, active_country=active_cc)
@@ -1023,6 +1138,11 @@ class HubApp:
         )
         menu.add_separator()
         menu.add_command(label='Изменить метку и заметку...', command=lambda r=target: self.edit_profile_meta_dialog(r))
+        is_pinned = self._get_profile_meta(target['dir']).get('pinned')
+        menu.add_command(
+            label='☆  Открепить' if is_pinned else '★  Закрепить наверху (и в трее)',
+            command=lambda p=target['dir'], v=not is_pinned: self._set_profile_meta(p, pinned=v),
+        )
         menu.add_command(label='Открыть профиль', command=self.launch_selected)
         menu.add_command(label='Открыть ссылку в этом профиле...', command=lambda r=target: self.open_external_link_dialog(target_row=r))
         menu.add_command(label='Сделать ZIP-бэкап профиля...', command=lambda r=target: self.backup_selected_profile_dialog(r))
@@ -1186,8 +1306,8 @@ class HubApp:
 
         dlg = tk.Toplevel(self.root)
         dlg.title(f"Метка, страна и прокси — {target['dir']}")
-        dlg.geometry('540x450')
-        dlg.minsize(490, 420)
+        dlg.geometry('540x480')
+        dlg.minsize(490, 450)
         dlg.configure(bg=THEME['bg'])
         dlg.transient(self.root)
         dlg.grab_set()
@@ -1235,10 +1355,53 @@ class HubApp:
             bg=THEME['bg'], fg=THEME['fg'], font=('Segoe UI', 9), anchor='w'
         ).pack(fill='x', padx=16)
         proxy_var = tk.StringVar(value=cur_meta.get('proxy_url', ''))
+        px_row = tk.Frame(dlg, bg=THEME['bg'])
+        px_row.pack(fill='x', padx=16, pady=(4, 2))
         tk.Entry(
-            dlg, textvariable=proxy_var, bg=THEME['card'], fg='#ffffff', insertbackground='#ffffff',
+            px_row, textvariable=proxy_var, bg=THEME['card'], fg='#ffffff', insertbackground='#ffffff',
             relief='flat', font=(self.fonts['mono'], 9), highlightbackground=THEME['border'], highlightcolor=THEME['accent'], highlightthickness=1
-        ).pack(fill='x', padx=16, pady=(4, 10), ipady=5)
+        ).pack(side='left', fill='x', expand=True, ipady=5)
+        probe_lbl = tk.Label(dlg, text='', bg=THEME['bg'], fg=THEME['fg_sec'], font=('Segoe UI', 8), anchor='w')
+        probe_lbl.pack(fill='x', padx=16, pady=(0, 8))
+        probe_busy = [False]
+
+        def on_probe():
+            if probe_busy[0]:
+                return
+            try:
+                px = normalize_proxy_url(proxy_var.get())
+            except ValueError as e:
+                probe_lbl.config(text=f'✕ {e}', fg=THEME['bad'])
+                return
+            if not px:
+                probe_lbl.config(text='Прокси не задан — профиль пойдёт через VPN / шлюз VPN Guard', fg=THEME['fg_sec'])
+                return
+            probe_busy[0] = True
+            probe_lbl.config(text='Проверяю прокси…', fg=THEME['fg_sec'])
+            masked = bool(self.mask_ip_var.get())
+            leak_hint = proxy_dns_leak_warning(px)
+
+            def worker():
+                t0 = time.monotonic()
+                geo = check_proxy_geo(px, timeout=5)
+                text, level = summarize_proxy_probe(geo, (time.monotonic() - t0) * 1000, mask=masked)
+                if geo and leak_hint and level == 'good':
+                    text, level = text + '  ·  SOCKS4: DNS мимо прокси', 'warn'
+
+                def done():
+                    probe_busy[0] = False
+                    try:
+                        if probe_lbl.winfo_exists():
+                            probe_lbl.config(text=text, fg=THEME.get(level, THEME['fg']))
+                    except tk.TclError:
+                        pass
+                try:
+                    self.root.after(0, done)
+                except Exception:
+                    pass
+            threading.Thread(target=worker, daemon=True).start()
+
+        OledButton(px_row, text='Проверить', command=on_probe, variant='ghost', height=30, padx=12, bg_parent=THEME['bg']).pack(side='left', padx=(8, 0))
 
         tk.Label(dlg, text='Цвет маркировки:', bg=THEME['bg'], fg=THEME['fg'], font=('Segoe UI', 9), anchor='w').pack(fill='x', padx=16, pady=(0, 4))
         sw_holder = tk.Frame(dlg, bg=THEME['bg'])
@@ -1285,8 +1448,19 @@ class HubApp:
 
     def _tray_menu_items(self):
         ai_lbl = f"AI Guard: {'ВКЛ ✓' if self.ai_guard.enabled else 'выкл'}"
+        pinned_items = []
+        for prow in self._pinned_profiles(limit=5):
+            lbl = prow.get('email') if (prow.get('email') and not str(prow.get('email')).startswith('(')) else (prow.get('name') or prow['dir'])
+            lbl = str(lbl)
+            if len(lbl) > 40:
+                lbl = lbl[:39] + '…'
+            pinned_items.append((f'▶  {lbl}', lambda d=prow['dir']: self.root.after(0, lambda: self._quick_launch_from_tray(d))))
+        if pinned_items:
+            pinned_items.append(None)
         return [
             ('Открыть Чистый хром', lambda: self.root.after(0, self.restore_from_tray)),
+            None,
+            *pinned_items,
             (ai_lbl, lambda: self.root.after(0, self._toggle_ai_guard_quick)),
             ('VPN Guard / Адаптеры...', lambda: self.root.after(0, self.show_vpn_guard_dialog)),
             None,
@@ -1294,6 +1468,34 @@ class HubApp:
             None,
             ('Выход', lambda: self.root.after(0, self.exit_app)),
         ]
+
+    def _pinned_profiles(self, limit=5):
+        """Закреплённые профили в порядке списка (для быстрого запуска из трея)."""
+        out = []
+        for r in list(self.profiles or []):
+            if self._get_profile_meta(r['dir']).get('pinned'):
+                out.append(r)
+                if len(out) >= limit:
+                    break
+        return out
+
+    def _quick_launch_from_tray(self, pdir):
+        row = next((r for r in (self.profiles or []) if r['dir'] == pdir), None)
+        self.restore_from_tray()
+        if not row:
+            return
+        self.refresh_list(select_dir=pdir)
+        self.launch_selected(row)
+
+    def _tray_notify(self, title, message, level='info'):
+        """Уведомление Windows от значка трея; IP в тексте уже должен пройти через _disp_ip."""
+        tray = getattr(self, 'tray', None)
+        if tray is None:
+            return False
+        try:
+            return tray.notify(title, message, level)
+        except Exception:
+            return False
 
     def hide_to_tray(self):
         try:
@@ -1318,6 +1520,11 @@ class HubApp:
         self.exit_app()
 
     def exit_app(self):
+        try:
+            if self.snow:
+                self.snow.stop()
+        except Exception:
+            pass
         try:
             self.ai_guard.stop()
         except Exception:
@@ -1361,6 +1568,7 @@ class HubApp:
         self._show_alert_banner(
             f'AI GUARD ЗАБЛОКИРОВАЛ ЗАПУСК {exe_name} — VPN не активен или IP в блокируемой стране! Включите VPN.'
         )
+        self._tray_notify('AI Guard: запуск заблокирован', f'{exe_name} закрыт: VPN не активен или IP в блокируемой стране.', 'warn')
 
     def _toggle_ai_guard_quick(self):
         new_val = not self.ai_guard.enabled
@@ -1395,6 +1603,9 @@ class HubApp:
         )
 
     def _poll_vpn_adapter(self):
+        if self.seasonal_var.get() and not seasonal_theme_available():
+            self.seasonal_var.set(False)  # 1 марта 2027: тема гаснет сама, без перезапуска
+            self._apply_seasonal_theme()
         self.active_vpn_adapter = get_best_vpn_adapter()
         self._refresh_protection_layers()
         self.root.after(5000, self._poll_vpn_adapter)
@@ -1406,7 +1617,10 @@ class HubApp:
         warn_s = (THEME['warn'], '#fde68a', '#161207', OLED_TOKENS['warn_border'])
         off_s = (THEME['muted'], THEME['muted'], '#0c0f15', THEME['border'])
 
+        level_of = {id(good_s): 'good', id(warn_s): 'warn', id(off_s): 'off'}
+
         def set_pill(key, label, st_tuple):
+            self._layer_levels[key] = level_of.get(id(st_tuple), 'off')
             pill = self.layer_badges.get(key)
             if pill:
                 dot_c, fg_c, fill_c, bd_c = st_tuple
@@ -1427,6 +1641,10 @@ class HubApp:
             set_pill('vpnguard', 'VPN Guard · выкл', off_s)
 
         set_pill('aiguard', 'AI Guard' if self.ai_guard.enabled else 'AI Guard · выкл', good_s if self.ai_guard.enabled else off_s)
+        if hasattr(self, 'shield_ring'):
+            self.shield_ring.set_layers(
+                [self._layer_levels.get(k, 'off') for k in ('vpnguard', 'ks', 'aiguard', 'geoid', 'webrtc')]
+            )
 
         if hasattr(self, 'trash_btn'):
             cnt = len(list_trash_items(TRASH_DIR))
@@ -1449,6 +1667,10 @@ class HubApp:
                 self.restore_home_tz()
             self._show_alert_banner(
                 f'VPN GUARD: туннель {adapter_name} оборвался! Сокетный шлюз мгновенно перекрыл трафик (0 мс) и закрыл Chrome.'
+            )
+            self._tray_notify(
+                'VPN Guard: туннель оборвался',
+                f'{adapter_name}: трафик Chrome перекрыт, браузер закрыт. Переподключите VPN.', 'bad',
             )
             self.active_vpn_adapter = get_best_vpn_adapter()
             self._refresh_protection_layers()
@@ -1916,8 +2138,8 @@ class HubApp:
     def _poll_kill_event(self):
         ev = consume_kill_event()
         if ev:
-            old_ip = ev.get('old_ip', '?')
-            new_ip = ev.get('new_ip', '?')
+            old_ip = self._disp_ip(ev.get('old_ip', '?'))
+            new_ip = self._disp_ip(ev.get('new_ip', '?'))
             old_cc = ev.get('old_country') or '?'
             new_cc = ev.get('new_country') or '?'
             msg = (
@@ -1925,6 +2147,10 @@ class HubApp:
                 f"Все процессы Chrome экстренно закрыты, часовой пояс возвращён."
             )
             self._show_alert_banner(msg)
+            self._tray_notify(
+                'Kill-Switch: Chrome закрыт',
+                f'IP сменился: {old_ip} ({old_cc}) → {new_ip} ({new_cc}). Часовой пояс возвращён.', 'bad',
+            )
             self.refresh_tz_label()
             self.refresh_ip_async()
             try:
@@ -1945,23 +2171,33 @@ class HubApp:
         def worker():
             if self._ip_refreshing or self._launching:
                 return
-            cur_ip, _ = quick_check_ip(timeout=2)
+            # Пульс сети: RTT = запрос→первый байт по открытому TLS через туннель (почти пинг), а не вся проверка
+            cur_ip, _, rtt_ms, _total_ms = quick_check_ip_timed(timeout=2)
+            self.root.after(0, lambda m=rtt_ms, ip=cur_ip: self._record_pulse(m, ip or ''))
             known_ip = (self.ip_state or {}).get('ip')
             if cur_ip and known_ip and known_ip != '?' and cur_ip != known_ip:
                 self.root.after(0, self.refresh_ip_async)
         threading.Thread(target=worker, daemon=True).start()
         self.root.after(10000, self._background_ip_watch)
 
+    def _record_pulse(self, ms, ip=''):
+        if ip and ms is None:
+            self.latency_history.note_ip(ip)  # IP есть, тайминга нет — это не сбой, точку не ставим
+        else:
+            self.latency_history.add(ms if ip else None, ip)
+        if hasattr(self, 'pulse_spark'):
+            self.pulse_spark.set_history(self.latency_history)
+
     def refresh_ip_async(self, on_done=None):
         if self._ip_refreshing:
             return
         self._ip_refreshing = True
-        self.ip_dot.itemconfig(self._ip_dot_id, fill=THEME['warn'])
+        self.shield_ring.set_center('…', THEME['muted'])
         self.vpn_lbl.config(text='Проверка IP, геолокации Google и нейросетей...', fg=THEME['fg_sec'])
         self.clean_lbl.config(text='Чистота IP и сплит-роутинг: проверяется...', fg=THEME['muted'])
         self.geo_tz_lbl.config(text='Часовой пояс VPN: определяется...', fg=THEME['muted'])
         for key, (title, pill) in self.service_badges.items():
-            pill.set_state(text=f'{title} · …', dot_color=THEME['muted'], fg=THEME['muted'], fill='#0c0f15', border=THEME['border'])
+            pill.set_state(text=f'{title} · …', dot_color=THEME['muted'], fg=THEME['muted'], fill='#0c0f15', border=THEME['border'], meta='')
 
         def worker():
             st = check_ip_and_ai_services()
@@ -1983,42 +2219,68 @@ class HubApp:
             'bad': ('#fca5a5', '#1c0a0d', OLED_TOKENS['bad_border']),
         }
 
-        head = f"{st['ipinfo_country']} — {st['country_name']} ({st['city']})  ·  {st['ip']}  ·  {st['org']}"
+        disp_ip = self._disp_ip(st['ip'])
+        head = f"{st['ipinfo_country']} — {st['country_name']} ({st['city']})  ·  {disp_ip}  ·  {st['org']}"
+        ring_cc = (st.get('ipinfo_country') or '?')[:3]
         if st['ok'] and st['clean_level'] == 'good':
-            self.ip_dot.itemconfig(self._ip_dot_id, fill=THEME['good'])
+            self.shield_ring.set_center(ring_cc, THEME['fg'])
             self.vpn_lbl.config(text=head, fg=THEME['fg'])
         elif st['ipinfo_country'] in BLOCKED_AI_COUNTRIES:
-            self.ip_dot.itemconfig(self._ip_dot_id, fill=THEME['bad'])
+            self.shield_ring.set_center(ring_cc, THEME['bad'])
             self.vpn_lbl.config(text='БЛОКИРУЕМАЯ СТРАНА (ВКЛЮЧИТЕ VPN) · ' + head, fg=THEME['bad'])
         elif st['any_service_bad'] or st['clean_level'] == 'bad':
-            self.ip_dot.itemconfig(self._ip_dot_id, fill=THEME['bad'])
+            self.shield_ring.set_center(ring_cc, THEME['bad'])
             self.vpn_lbl.config(text='ОПАСНО · ' + head, fg=THEME['bad'])
         else:
-            self.ip_dot.itemconfig(self._ip_dot_id, fill=THEME['warn'])
+            self.shield_ring.set_center(ring_cc, THEME['warn'])
             self.vpn_lbl.config(text=head, fg='#fde68a')
 
         one_cur = st.get('g_one_currency', 'unknown')
         one_txt = f"{st['g_one']} ({one_cur})" if one_cur and one_cur != 'unknown' else st['g_one']
         gt_code = st.get('g_terms_code') or _short_terms_code(st.get('g_terms'))
-        split_prefix = 'Сплит · ' if st.get('split_routing') else ''
+        prefixes = []
+        if st.get('split_routing'):
+            prefixes.append('Сплит')
+        if st.get('cf_warp'):
+            prefixes.append('WARP')
+        if st.get('geo_country_mismatch'):
+            prefixes.append('Расхождение гео')
+        if st.get('ipv6_leak'):
+            prefixes.insert(0, 'УТЕЧКА IPv6')
+        prefix_str = (' · '.join(prefixes) + ' · ') if prefixes else ''
         summary_line = (
-            f"{split_prefix}База: {st['ipinfo_country']} ({st.get('ip_short_type', '?')})  ·  "
+            f"{prefix_str}База: {st['ipinfo_country']} ({st.get('ip_short_type', '?')})  ·  "
             f"Terms: {gt_code}  ·  One: {one_txt}  ·  YT: {st.get('yt_gl', '?')}  ·  "
             f"Search: {st.get('g_search_label', '?')}"
         )
         clean_fg = THEME['fg_sec']
-        if st.get('g_region_level') == 'bad':
+        if st.get('g_region_level') == 'bad' or st.get('ipv6_leak'):
             clean_fg = THEME['bad']
-        elif st.get('g_region_level') == 'warn' or st.get('g_search_level') == 'warn':
+        elif st.get('g_region_level') == 'warn' or st.get('g_search_level') == 'warn' or st.get('geo_country_mismatch'):
             clean_fg = THEME['warn']
         self.clean_lbl.config(text=summary_line, fg=clean_fg)
 
         g_warn = st.get('g_region_warning') or ''
         iana_txt = st.get('iana_tz') or 'не определён'
-        if g_warn:
+        if st.get('ipv6_leak'):
+            self.geo_tz_lbl.config(
+                text=(
+                    f"⚠ Утечка IPv6: {st.get('ipv6_country') or '?'} мимо VPN (IPv4 = {st['ipinfo_country']})  ·  "
+                    f"включите VPN Guard или выключите IPv6 у адаптера"
+                ),
+                fg=THEME['bad'],
+                font=(f_ui, 8, 'bold'),
+            )
+        elif g_warn:
             self.geo_tz_lbl.config(
                 text=f"⚠ {g_warn}",
                 fg=THEME['bad'] if st.get('g_region_level') == 'bad' else THEME['warn'],
+                font=(f_ui, 8, 'bold'),
+            )
+        elif st.get('geo_country_mismatch') and st.get('geo_mismatch_summary'):
+            self.geo_tz_lbl.config(
+                text=f"⚠ Расхождение гео-баз ({st['geo_mismatch_summary']})  ·  Пояс VPN: {iana_txt} → {st.get('win_tz') or '?'}",
+                fg=THEME['warn'],
                 font=(f_ui, 8, 'bold'),
             )
         else:
@@ -2041,10 +2303,12 @@ class HubApp:
                     lbl_txt = f"{title} · {short_txt[4:-1]}"
                 else:
                     lbl_txt = f"{title} · {short_txt}"
+                ttfb = svc.get('ttfb_ms')
                 pill.set_state(
                     text=lbl_txt,
                     dot_color=dot_colors.get(lv, THEME['muted']),
                     fg=fg_c, fill=fill_c, border=bd_c,
+                    meta=f'{int(ttfb)}мс' if isinstance(ttfb, (int, float)) and ttfb > 0 else '',
                 )
         self._update_region_ui()
         self.refresh_list()
@@ -2073,15 +2337,19 @@ class HubApp:
         gem_val = f"HTTP {st.get('g_gemini_status', 0)}"
         ais_val = f"HTTP {st.get('g_aistudio_status', 0)}"
 
+        disp_ip = self._disp_ip(st['ip'])
+        warp_note = f"ВКЛ ({st.get('cf_warp_raw')})" if st.get('cf_warp') else 'выкл'
         lines = [
             f'=== ЧИСТЫЙ ХРОМ v.{APP_VERSION} — СВОДКА ПО IP, GOOGLE И AI ===',
             f"Google Chrome:       v.{chrome_ver}{chrome_upd_note}",
-            f"Внешний IPv4:        {st['ip']}",
-            f"База (ipinfo):       {base_cc} — {st['country_name']} ({st['city']})",
+            f"Внешний IPv4:        {disp_ip}",
+            f"Внешний IPv6:        {(self._disp_ip(st.get('ipv6_ip')) + ' (' + (st.get('ipv6_country') or '?') + ')' + (' — УТЕЧКА мимо VPN' if st.get('ipv6_leak') else '')) if st.get('ipv6_exposed') else 'не светится'}",
+            f"База (консенсус):    {base_cc} — {st['country_name']} ({st['city']})",
             f"ASN / Организация:   {st.get('asn', '?')} | {st.get('org_name', st.get('org', '?'))}",
             f"Тип IP и чистота:    {icons.get(st['clean_level'], '')} {st['clean_label']}",
             f"  proxycheck.io:     риск={st['pc_risk']}/100, proxy={st['pc_proxy']}, тип={st['pc_type']}",
             f"  ipquery.io:        риск={st['iq_risk']}/100, флаги={', '.join(st['flags'])}",
+            f"Cloudflare WARP:     {warp_note}",
             f"Часовой пояс VPN:    {st.get('iana_tz') or '?'} → Windows: {st.get('win_tz') or '?'}",
             f"Целевой регион:      {reg['country']} ({reg['name']}), языки: {reg['accept_lang']}" + (' [fallback]' if is_fb else ''),
             f"Сплит-роутинг:       {split_note} | Kill-Switch: {'ВКЛ' if self.kill_switch_var.get() else 'выкл'}",
@@ -2100,8 +2368,23 @@ class HubApp:
         ]
 
         warnings = []
+        if st.get('ipv6_leak'):
+            warnings.append(
+                f"• Утечка IPv6: внешний IPv6 {self._disp_ip(st.get('ipv6_ip'))} ({st.get('ipv6_country')}) идёт мимо "
+                f"IPv4-туннеля (IPv4 = {st['ipinfo_country']}). Chrome без прокси может открыть Google/AI по IPv6 "
+                f"(Happy Eyeballs). VPN Guard и прокси профиля это перекрывают; иначе выключите IPv6 у сетевого адаптера."
+            )
         if st.get('g_region_warning'):
             warnings.append(f"• {st['g_region_warning']}")
+        if st.get('geo_mismatch') and st.get('geo_mismatch_summary'):
+            warnings.append(
+                f"• Расхождение гео-баз ({st['geo_mismatch_summary']}): у подсети устаревшая/спорная геолокация — "
+                f"сервисы могут видеть разные страны."
+            )
+        if st.get('cf_warp'):
+            warnings.append('• Активен Cloudflare WARP (warp=on/plus): возможны сплит-роутинг и частые капчи.')
+        if st.get('hosting_hint') or st.get('vpn_hint'):
+            warnings.append('• Тип сети определён эвристикой по названию провайдера (*), т.к. API чистоты не вернули явных флагов (возможен лимит HTTP 429).')
         if st.get('split_routing'):
             warnings.append(
                 f"• Обнаружен сплит-роутинг: базовый IP = {base_cc} ({st.get('ip_short_type', '?')}), "
@@ -2316,7 +2599,7 @@ class HubApp:
                         f"app_locale / spellcheck: {pr_i['app_locale']}  |  {', '.join(pr_i['spellcheck']) or '—'}",
                         '',
                         '=== СЕТЬ (IPv6 и DNS EGRESS) ===',
-                        f"Внешний IPv6:            {'[РИСК] ' + v6['ip'] + ' (' + v6['country'] + ', ' + v6['org'] + ')' if v6['exposed'] else '[OK] Не светится'}",
+                        f"Внешний IPv6:            {'[РИСК] ' + self._disp_ip(v6['ip']) + ' (' + v6['country'] + ', ' + v6['org'] + ')' if v6['exposed'] else '[OK] Не светится'}",
                         f"Системные DNS (Win):     {', '.join(res['dns_servers']) or 'не определены'}",
                         f"DNS egress (Google TXT): {', '.join(e['egress_ip'] + ' via ' + e['server'] for e in egress) or 'нет ответа / перекрыто DoH'}",
                         '',
@@ -2404,6 +2687,8 @@ class HubApp:
             self.glic_var.set(bool(self.cfg.get('glic_enabled', True)))
             self.doh_var.set(bool(self.cfg.get('chrome_doh', True)))
             self.speech_block_var.set(bool(self.cfg.get('block_speech_api', True)))
+            self.seasonal_var.set(seasonal_theme_enabled(self.cfg))
+            self._apply_seasonal_theme()
             self.reload_profiles()
             self._refresh_protection_layers()
             messagebox.showinfo('Импорт завершён', 'Настройки, цветовые метки, заметки и привязки стран успешно импортированы.')
@@ -2783,6 +3068,15 @@ class HubApp:
         close_btn.pack(side='right')
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
+    def _disp_ip(self, ip):
+        """IP для показа в окнах Хаба: маскируется, если включено «Скрывать IP в интерфейсе»."""
+        ip = ip or '?'
+        try:
+            masked = bool(self.mask_ip_var.get())
+        except Exception:
+            masked = False
+        return mask_ip_address(ip) if masked else ip
+
     def _confirm_ip_if_bad(self, st=None, proxy_geo=None):
         state = st if st is not None else self.ip_state
         proxy_blocked = bool(proxy_geo and (proxy_geo.get('country') or '').upper() in BLOCKED_AI_COUNTRIES)
@@ -2791,7 +3085,7 @@ class HubApp:
             p_name = get_country_display_name(p_cc)
             p_city = (proxy_geo.get('city') or '').strip()
             city_part = f", {p_city}" if p_city else ''
-            proxy_line = f"IP прокси профиля: {proxy_geo.get('ip', '?')} ({p_cc} — {p_name}{city_part})"
+            proxy_line = f"IP прокси профиля: {self._disp_ip(proxy_geo.get('ip'))} ({p_cc} — {p_name}{city_part})"
             if proxy_blocked:
                 return messagebox.askyesno(
                     'Проверка прокси профиля',
@@ -2808,7 +3102,7 @@ class HubApp:
                 return messagebox.askyesno(
                     'Проверка прокси и системной сети',
                     f"Запуск идёт через прокси профиля:\n{proxy_line}\n\n"
-                    f"Справка по системной сети ({state['ip']} — {state['ipinfo_country']}):\n"
+                    f"Справка по системной сети ({self._disp_ip(state['ip'])} — {state['ipinfo_country']}):\n"
                     f"{svc_lines}\n\n"
                     f"Продолжить запуск через прокси профиля?"
                 )
@@ -2820,10 +3114,15 @@ class HubApp:
             cur = state.get('g_one_currency', 'unknown')
             one_txt = f"{state['g_one']} ({cur})" if cur and cur != 'unknown' else state['g_one']
             warn_line = f"\n⚠ {state['g_region_warning']}\n" if state.get('g_region_warning') else ''
+            if state.get('ipv6_leak'):
+                warn_line += (
+                    f"\n⚠ Утечка IPv6: {state.get('ipv6_country') or '?'} мимо VPN "
+                    f"(включите VPN Guard или выключите IPv6 у адаптера)\n"
+                )
             return messagebox.askyesno(
                 'Проверка IP и нейронок',
                 f"Сейчас есть замечания по IP или доступности нейронок:\n\n"
-                f"IP: {state['ip']} ({state['ipinfo_country']} — {state['country_name']}, {state['city']})\n"
+                f"IP: {self._disp_ip(state['ip'])} ({state['ipinfo_country']} — {state['country_name']}, {state['city']})\n"
                 f"Чистота IP: {state['clean_label']}\n"
                 f"Google Terms: {state['g_terms']} | One: {one_txt} | YT: {state.get('yt_gl', '?')} | Search: {state.get('g_search_label', '?')}\n"
                 f"{warn_line}\n"
@@ -2892,7 +3191,25 @@ class HubApp:
                 return custom, True
         if self.vpn_guard_var.get() and self.vpn_gateway and self.vpn_gateway.is_running:
             return self.vpn_gateway.proxy_url, False
+        sys_px = self._pinned_system_proxy()
+        if sys_px:
+            return sys_px, True
         return '', False
+
+    def _pinned_system_proxy(self):
+        """L1: системный прокси Windows (v2rayN / Clash / Hiddify без TUN) для явного --proxy-server.
+
+        Закреплённый прокси не даёт открытому Chrome молча уйти на прямой IP, когда VPN-клиент
+        выключает системный прокси (fail-closed: ERR_PROXY_CONNECTION_FAILED). '' — если VPN Guard
+        сам поднимет шлюз по TUN-адаптеру, системный прокси выключен или задан PAC-скриптом."""
+        try:
+            if self.vpn_guard_var.get() and (
+                (self.vpn_gateway and self.vpn_gateway.is_running) or get_best_vpn_adapter()
+            ):
+                return ''
+            return parse_windows_proxy_settings(read_windows_system_proxy())
+        except Exception:
+            return ''
 
     def _prepare_fresh_ip_then(self, callback, proxy='', is_custom_proxy=False):
         if self._launching:
@@ -2981,8 +3298,8 @@ class HubApp:
             pyw = sys.executable
         subprocess.Popen([pyw, WATCH_PY, job_path])
 
-    def launch_selected(self):
-        row = self._selected_profile()
+    def launch_selected(self, row=None):
+        row = row or self._selected_profile()
         if not row:
             return
         px, is_custom = self._resolve_profile_proxy_for_check(row)
@@ -3030,7 +3347,8 @@ class HubApp:
             )
             return
 
-        active_proxy_geo = proxy_geo if custom_proxy else None
+        sys_proxy = '' if custom_proxy else self._pinned_system_proxy()
+        active_proxy_geo = proxy_geo if (custom_proxy or sys_proxy) else None
         if custom_proxy and active_proxy_geo is None:
             if not messagebox.askyesno(
                 'Прокси профиля не отвечает',
@@ -3049,8 +3367,8 @@ class HubApp:
         reg, _ = self._resolve_target_region(st, proxy_geo=active_proxy_geo)
         if not self._confirm_bound_country(row, reg):
             return
-        gw = None if custom_proxy else self._ensure_vpn_gateway()
-        effective_proxy = custom_proxy or (gw.proxy_url if (gw and gw.is_running) else '')
+        gw = None if (custom_proxy or sys_proxy) else self._ensure_vpn_gateway()
+        effective_proxy = custom_proxy or sys_proxy or (gw.proxy_url if (gw and gw.is_running) else '')
         use_proxy = bool(effective_proxy)
         expected_country = (
             (active_proxy_geo.get('country') if active_proxy_geo else '')
@@ -3076,12 +3394,12 @@ class HubApp:
             block_speech_api=bool(self.speech_block_var.get()),
         ))
         if use_proxy:
-            args.extend([f'--proxy-server={effective_proxy}', '--proxy-bypass-list=<-loopback>'])
+            args.extend(build_proxy_launch_args(effective_proxy))
         if start_url:
             args.append(start_url)
         proxy_tag = (
             f"custom:{active_proxy_geo['country']}" if (custom_proxy and active_proxy_geo)
-            else ('custom' if custom_proxy else ('vpn_guard' if use_proxy else 'direct'))
+            else ('custom' if custom_proxy else ('system' if sys_proxy else ('vpn_guard' if use_proxy else 'direct')))
         )
         self.event_log.record(
             'launch',
@@ -3272,7 +3590,7 @@ class HubApp:
             block_speech_api=bool(self.speech_block_var.get()),
         ))
         if use_proxy:
-            args.extend([f'--proxy-server={gw.proxy_url}', '--proxy-bypass-list=<-loopback>'])
+            args.extend(build_proxy_launch_args(gw.proxy_url))
         args.append('https://one.google.com/about/google-ai-plans/')
         self._spawn_watcher(
             'pid', orig_tz, reg, chrome_exe, ISO_DIR, args, cur_ip,

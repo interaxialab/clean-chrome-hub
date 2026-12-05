@@ -1,4 +1,5 @@
 import ctypes
+import ipaddress
 import os
 import random
 import select
@@ -165,6 +166,37 @@ def list_vpn_adapters():
     return [a for a in list_active_adapters() if a.get('is_vpn')]
 
 
+def read_windows_system_proxy():
+    """L1: только ЧТЕНИЕ системного прокси текущего пользователя (HKCU Internet Settings).
+
+    Возвращает {'enable': 0|1, 'server': str, 'autoconfig': str}; при ошибке — выключенный прокси."""
+    out = {'enable': 0, 'server': '', 'autoconfig': ''}
+    if sys.platform != 'win32':
+        return out
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r'Software\Microsoft\Windows\CurrentVersion\Internet Settings',
+            0, winreg.KEY_READ,
+        ) as k:
+            for name, key in (('ProxyEnable', 'enable'), ('ProxyServer', 'server'), ('AutoConfigURL', 'autoconfig')):
+                try:
+                    val, _typ = winreg.QueryValueEx(k, name)
+                except OSError:
+                    continue
+                if key == 'enable':
+                    try:
+                        out['enable'] = 1 if int(val) else 0
+                    except (TypeError, ValueError):
+                        out['enable'] = 0
+                else:
+                    out[key] = str(val or '').strip()
+    except OSError:
+        return {'enable': 0, 'server': '', 'autoconfig': ''}
+    return out
+
+
 def get_best_vpn_adapter():
     """Находит активный VPN/TUN-адаптер, отдавая приоритет текущему маршруту по умолчанию."""
     vpns = list_vpn_adapters()
@@ -327,6 +359,28 @@ def parse_dns_a_records(data, expected_tid=None):
                 if ttl > 0:
                     min_ttl = min(min_ttl, int(ttl))
     return ips, max(30, min(min_ttl, 600)) if ips else 0
+
+
+def is_public_unicast_ip(ip_str):
+    """True только для глобального unicast-адреса (L5: защита шлюза от DNS rebinding и сканирования LAN).
+
+    Отсекает 0.0.0.0/8, 10/8, 172.16/12, 192.168/16, 127/8, 169.254/16, 100.64/10 (CGNAT),
+    multicast, broadcast и зарезервированные диапазоны — через стандартный модуль ipaddress."""
+    try:
+        ip = ipaddress.ip_address((ip_str or '').strip().strip('[]'))
+    except ValueError:
+        return False
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(
+        ip.is_global
+        and not ip.is_multicast
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_private
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
 
 
 def is_ipv4_literal(host):
@@ -828,9 +882,11 @@ class VPNGatewayServer:
         # Резолвим строго через DoH внутри VPN-туннеля (fail-closed, без системного getaddrinfo)
         dest_ips = resolve_via_doh(host, self.if_index, timeout=min(timeout, 4))
         last_err = None
-        for dest_ip in dest_ips:
-            if dest_ip.startswith('127.'):
-                raise ConnectionError('Loopback target blocked')
+        public_ips = [ip for ip in dest_ips if is_public_unicast_ip(ip)]
+        if not public_ips:
+            # DNS rebinding / прямой адрес LAN: в туннель пускаем только глобальные unicast-адреса
+            raise ConnectionError(f'Non-public target blocked: {host}')
+        for dest_ip in public_ips:
             best = get_best_interface_for_ip(dest_ip)
             if best is not None and best != self.if_index:
                 raise ConnectionError(f'Route mismatch: {best} != {self.if_index}')

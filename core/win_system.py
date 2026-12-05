@@ -149,6 +149,11 @@ NIM_DELETE = 0x00000002
 NIF_MESSAGE = 0x00000001
 NIF_ICON = 0x00000002
 NIF_TIP = 0x00000004
+NIF_INFO = 0x00000010
+NIIF_INFO = 0x00000001
+NIIF_WARNING = 0x00000002
+NIIF_ERROR = 0x00000003
+_NOTIFY_LEVELS = {'info': NIIF_INFO, 'warn': NIIF_WARNING, 'bad': NIIF_ERROR, 'error': NIIF_ERROR}
 IMAGE_ICON = 1
 LR_LOADFROMFILE = 0x0010
 LR_DEFAULTSIZE = 0x0040
@@ -252,6 +257,16 @@ def _tray_apis():
     return user32, kernel32, shell32
 
 
+def clip_tray_text(text, limit):
+    """Обрезает текст под буфер NOTIFYICONDATAW (WCHAR[limit+1] с нулём в конце), добавляя «…»."""
+    t = str(text or '').replace('\r', '').strip()
+    if limit <= 0:
+        return ''
+    if len(t) <= limit:
+        return t
+    return t[:limit - 1].rstrip() + '…'
+
+
 class Win32TrayIcon:
     """Лёгкий значок в системном трее Windows без сторонних библиотек."""
 
@@ -304,6 +319,21 @@ class Win32TrayIcon:
             self._apis[2].Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
         except Exception:
             pass
+
+    def notify(self, title, message, level='info'):
+        """V15-4: всплывающее уведомление Windows от значка трея (виден и при свёрнутом Хабе).
+
+        level: 'info' | 'warn' | 'bad'. Возвращает False, если трей не запущен или вызов не удался."""
+        if sys.platform != 'win32' or not self._running or not self._hwnd or not self._apis:
+            return False
+        try:
+            nid = self._make_nid(self._hwnd, NIF_INFO)
+            nid.szInfoTitle = clip_tray_text(title, 63)
+            nid.szInfo = clip_tray_text(message, 255) or ' '
+            nid.dwInfoFlags = _NOTIFY_LEVELS.get(level, NIIF_INFO)
+            return bool(self._apis[2].Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
+        except Exception:
+            return False
 
     def _add_icon(self, hwnd):
         nid = self._make_nid(hwnd, NIF_MESSAGE | NIF_ICON | NIF_TIP)
