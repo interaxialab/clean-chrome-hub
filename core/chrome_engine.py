@@ -746,6 +746,46 @@ def any_watcher_alive():
     return bool(read_active_pid_locks())
 
 
+def collect_tz_status_snapshot(home_tz=''):
+    """Чистая функция сбора статуса пояса ОС и активных watcher'ов (вызывается в фоновом потоке)."""
+    tz = get_current_tz()
+    meta_all = read_lock_info(LOCK_ALL)
+    pid_metas = read_active_pid_locks()
+    meta_pid = pid_metas[0] if pid_metas else None
+    leg_all = lock_alive(LEGACY_LOCK_ALL)
+    watcher_alive = bool(meta_all or leg_all or pid_metas)
+
+    eff_home = (home_tz or '').strip()
+    inferred_home = ''
+    if not eff_home and tz and not watcher_alive:
+        eff_home = tz
+        inferred_home = tz
+
+    extra = []
+    if meta_all or leg_all:
+        if meta_all and meta_all.get('kill_switch') and meta_all.get('expected_ip'):
+            extra.append(f"Kill-Switch: {meta_all['expected_ip']}")
+        else:
+            extra.append('основной Chrome')
+    if meta_pid:
+        if meta_pid.get('kill_switch') and meta_pid.get('expected_ip'):
+            extra.append(f"Инкогнито KS: {meta_pid['expected_ip']}")
+        else:
+            extra.append('изолированная сессия')
+
+    home_part = f" | Родной: {eff_home}" if eff_home else ''
+    note = (' [' + ', '.join(extra) + ']') if extra else ''
+    return {
+        'tz': tz,
+        'home_tz': eff_home,
+        'inferred_home_tz': inferred_home,
+        'watcher_alive': watcher_alive,
+        'extra': extra,
+        'label_text': f'Пояс ОС: {tz}{home_part}{note}',
+        'pending_chrome_update': has_pending_chrome_update(),
+    }
+
+
 def get_current_tz():
     try:
         return subprocess.check_output(['tzutil', '/g'], creationflags=0x08000000).decode('utf-8', 'ignore').strip()

@@ -1080,6 +1080,36 @@ class TestP2Hardening(unittest.TestCase):
             self.assertEqual(f.read(), secret_login)
         self.assertFalse(os.path.exists(os.path.join(def_dir, 'Cookies.dpapi')))
 
+    # --- P2-4: сбор состояния пояса/watcher'ов вне GUI-потока
+    def test_p2_4_collect_tz_status_snapshot_pure_function(self):
+        from unittest import mock
+        from core import chrome_engine
+
+        # 1. Спокойное состояние без watcher'ов — родной пояс выводится автоматически
+        with mock.patch.object(chrome_engine, 'get_current_tz', return_value='Russian Standard Time'), \
+             mock.patch.object(chrome_engine, 'read_lock_info', return_value=None), \
+             mock.patch.object(chrome_engine, 'read_active_pid_locks', return_value=[]), \
+             mock.patch.object(chrome_engine, 'lock_alive', return_value=False), \
+             mock.patch.object(chrome_engine, 'has_pending_chrome_update', return_value=False):
+            snap = chrome_engine.collect_tz_status_snapshot(home_tz='')
+        self.assertEqual(snap['tz'], 'Russian Standard Time')
+        self.assertEqual(snap['inferred_home_tz'], 'Russian Standard Time')
+        self.assertFalse(snap['watcher_alive'])
+        self.assertIn('Пояс ОС: Russian Standard Time', snap['label_text'])
+
+        # 2. Активен основной Chrome с Kill-Switch и изолированный Сейф
+        with mock.patch.object(chrome_engine, 'get_current_tz', return_value='Tokyo Standard Time'), \
+             mock.patch.object(chrome_engine, 'read_lock_info', return_value={'kill_switch': True, 'expected_ip': '198.51.100.1'}), \
+             mock.patch.object(chrome_engine, 'read_active_pid_locks', return_value=[{'kill_switch': True, 'expected_ip': '198.51.100.2'}]), \
+             mock.patch.object(chrome_engine, 'lock_alive', return_value=False), \
+             mock.patch.object(chrome_engine, 'has_pending_chrome_update', return_value=True):
+            snap2 = chrome_engine.collect_tz_status_snapshot(home_tz='Vladivostok Standard Time')
+        self.assertTrue(snap2['watcher_alive'])
+        self.assertEqual(snap2['inferred_home_tz'], '')
+        self.assertTrue(snap2['pending_chrome_update'])
+        self.assertIn('Kill-Switch: 198.51.100.1', snap2['label_text'])
+        self.assertIn('Инкогнито KS: 198.51.100.2', snap2['label_text'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
