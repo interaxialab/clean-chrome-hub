@@ -31,7 +31,7 @@ python build_release.py
 | Добавить проверку нового AI-сервиса или сменить URL проверки IP | `core/ip_checker.py` |
 | Добавить флаг запуска Chrome или изменить патчинг `Preferences` / `Local State` | `core/chrome_engine.py` |
 | Настроить список приложений `AI Guard` или защищённые процессы | `core/ai_guard.py` |
-| Настроить сокетный `VPN Guard` (DoH, постоянный `gateway_port`) или детектор VPN-клиентов | `core/win_net.py` |
+| Настроить сокетный `VPN Guard` (keep-alive `DoHSession`, постоянный `gateway_port`) или детектор VPN-клиентов | `core/win_net.py` |
 | Изменить read-only аудит утечек или HKCU user-щит | `core/privacy_shield.py` |
 | Доработать Сейфы, 30-дневную Корзину или DPAPI `.zip`/`.json` бэкапы | `core/vault_trash.py`, `core/backup_manager.py` |
 | Изменить журнал событий или анонимизацию отчётов | `core/event_log.py` |

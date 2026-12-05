@@ -257,6 +257,11 @@ _DOH_SERVER_HOSTNAME = 'cloudflare-dns.com'
 _DOH_CACHE = {}
 _DOH_CACHE_LOCK = threading.Lock()
 _DOH_CACHE_MAX = 512
+_DOH_MAX_BODY = 65536
+_DOH_MAX_HEADER = 16384
+_DOH_IDLE_TIMEOUT = 30.0
+_DOH_SESSIONS = {}
+_DOH_SESSIONS_LOCK = threading.Lock()
 _DOH_SSL_CTX = ssl.create_default_context()
 
 
@@ -359,53 +364,228 @@ def _decode_chunked_body(raw_body):
     return bytes(out)
 
 
-def _doh_post_via_interface(doh_ip, wire_query, if_index, timeout=4):
-    best = get_best_interface_for_ip(doh_ip)
-    if best is not None and best != int(if_index):
-        raise ConnectionError(f'DoH route mismatch: {best} != {if_index}')
-    raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    tls_sock = None
-    try:
-        raw_sock.settimeout(timeout)
-        if sys.platform == 'win32':
-            raw_sock.setsockopt(socket.IPPROTO_IP, IP_UNICAST_IF, struct.pack('!I', int(if_index)))
-        raw_sock.connect((doh_ip, 443))
-        tls_sock = _DOH_SSL_CTX.wrap_socket(raw_sock, server_hostname=_DOH_SERVER_HOSTNAME)
-        tls_sock.settimeout(timeout)
+class DoHSession:
+    """Постоянное TLS keep-alive соединение к DoH-серверу (RFC 8484), привязанное к VPN-интерфейсу."""
+
+    def __init__(self, if_index, server_ip, idle_timeout=_DOH_IDLE_TIMEOUT):
+        self.if_index = int(if_index)
+        self.server_ip = str(server_ip)
+        self.idle_timeout = float(idle_timeout)
+        self._lock = threading.Lock()
+        self._raw_sock = None
+        self._tls_sock = None
+        self._buf = bytearray()
+        self._last_used = 0.0
+
+    def _close_locked(self):
+        tls = self._tls_sock
+        raw = self._raw_sock
+        self._tls_sock = None
+        self._raw_sock = None
+        self._buf.clear()
+        self._last_used = 0.0
+        for s in (tls, raw):
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+    def close(self):
+        with self._lock:
+            self._close_locked()
+
+    def _ensure_connected_locked(self, timeout):
+        now = time.monotonic()
+        if self._tls_sock is not None and self._last_used and (now - self._last_used) > self.idle_timeout:
+            self._close_locked()
+        if self._tls_sock is not None:
+            return
+        raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tls_sock = None
+        try:
+            raw_sock.settimeout(timeout)
+            if sys.platform == 'win32':
+                raw_sock.setsockopt(socket.IPPROTO_IP, IP_UNICAST_IF, struct.pack('!I', self.if_index))
+            raw_sock.connect((self.server_ip, 443))
+            tls_sock = _DOH_SSL_CTX.wrap_socket(raw_sock, server_hostname=_DOH_SERVER_HOSTNAME)
+            tls_sock.settimeout(timeout)
+            self._raw_sock = raw_sock
+            self._tls_sock = tls_sock
+            self._buf.clear()
+            self._last_used = time.monotonic()
+        except Exception:
+            for s in (tls_sock, raw_sock):
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+            raise
+
+    def _recv_more_locked(self):
+        part = self._tls_sock.recv(4096)
+        if not part:
+            return False
+        self._buf.extend(part)
+        return True
+
+    def _read_exact_locked(self, n):
+        while len(self._buf) < n:
+            if not self._recv_more_locked():
+                raise ConnectionError('Unexpected EOF in DoH response body')
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _read_line_locked(self, max_len=4096):
+        while True:
+            idx = self._buf.find(b'\r\n')
+            if idx != -1:
+                line = bytes(self._buf[:idx])
+                del self._buf[:idx + 2]
+                return line
+            if len(self._buf) > max_len:
+                raise ValueError('DoH response line too long')
+            if not self._recv_more_locked():
+                raise ConnectionError('Unexpected EOF in DoH chunked stream')
+
+    def _read_response_locked(self):
+        while True:
+            sep = self._buf.find(b'\r\n\r\n')
+            if sep != -1:
+                break
+            if len(self._buf) > _DOH_MAX_HEADER:
+                raise ValueError('DoH response headers exceed limit')
+            if not self._recv_more_locked():
+                raise ConnectionError('DoH connection closed before headers')
+
+        hdr_bytes = bytes(self._buf[:sep])
+        del self._buf[:sep + 4]
+        lines = hdr_bytes.split(b'\r\n')
+        status_line = lines[0].decode('latin-1', 'ignore') if lines else ''
+        if ' 200 ' not in status_line and not status_line.endswith(' 200'):
+            raise ConnectionError(f'DoH HTTP error: {status_line}')
+
+        headers = {}
+        for ln in lines[1:]:
+            if b':' in ln:
+                k, v = ln.split(b':', 1)
+                headers[k.strip().lower().decode('latin-1', 'ignore')] = v.strip().decode('latin-1', 'ignore')
+
+        conn_close = 'close' in headers.get('connection', '').lower()
+        te = headers.get('transfer-encoding', '').lower()
+
+        if 'chunked' in te:
+            out = bytearray()
+            while True:
+                size_line = self._read_line_locked()
+                size_hex = size_line.split(b';', 1)[0].strip()
+                try:
+                    chunk_len = int(size_hex, 16)
+                except ValueError as e:
+                    raise ConnectionError('Invalid DoH chunk size') from e
+                if chunk_len < 0:
+                    raise ConnectionError('Negative DoH chunk size')
+                if chunk_len == 0:
+                    while self._read_line_locked() != b'':
+                        pass
+                    break
+                if len(out) + chunk_len > _DOH_MAX_BODY:
+                    raise ValueError('DoH response body exceeds 64 KiB')
+                out.extend(self._read_exact_locked(chunk_len))
+                if self._read_exact_locked(2) != b'\r\n':
+                    raise ConnectionError('Malformed DoH chunk terminator')
+            return bytes(out), conn_close
+
+        if 'content-length' in headers:
+            try:
+                clen = int(headers['content-length'].strip())
+            except ValueError as e:
+                raise ConnectionError('Invalid DoH Content-Length') from e
+            if clen < 0 or clen > _DOH_MAX_BODY:
+                raise ValueError('DoH response body exceeds 64 KiB')
+            body = self._read_exact_locked(clen) if clen > 0 else b''
+            return body, conn_close
+
+        # Без Content-Length и без chunked: читаем до EOF и закрываем соединение
+        while self._recv_more_locked():
+            if len(self._buf) > _DOH_MAX_BODY:
+                raise ValueError('DoH response body exceeds 64 KiB')
+        if len(self._buf) > _DOH_MAX_BODY:
+            raise ValueError('DoH response body exceeds 64 KiB')
+        body = bytes(self._buf)
+        self._buf.clear()
+        return body, True
+
+    def post(self, wire_query, timeout=4):
         req = (
             f'POST /dns-query HTTP/1.1\r\n'
             f'Host: {_DOH_SERVER_HOSTNAME}\r\n'
             f'Content-Type: application/dns-message\r\n'
             f'Accept: application/dns-message\r\n'
             f'Content-Length: {len(wire_query)}\r\n'
-            f'Connection: close\r\n\r\n'
+            f'Connection: keep-alive\r\n\r\n'
         ).encode('ascii') + wire_query
-        tls_sock.sendall(req)
-        chunks = []
-        while True:
-            part = tls_sock.recv(4096)
-            if not part:
-                break
-            chunks.append(part)
-        raw_resp = b''.join(chunks)
-    finally:
-        for s in (tls_sock, raw_sock):
-            if s is not None:
+
+        with self._lock:
+            best = get_best_interface_for_ip(self.server_ip)
+            if best is not None and best != self.if_index:
+                self._close_locked()
+                raise ConnectionError(f'DoH route mismatch: {best} != {self.if_index}')
+
+            last_err = None
+            for attempt in range(2):
                 try:
-                    s.close()
-                except Exception:
-                    pass
-    sep = raw_resp.find(b'\r\n\r\n')
-    if sep == -1:
-        raise ConnectionError('Invalid DoH HTTP response')
-    hdr = raw_resp[:sep]
-    body = raw_resp[sep + 4:]
-    status_line = hdr.split(b'\r\n', 1)[0].decode('latin-1', 'ignore')
-    if ' 200 ' not in status_line and not status_line.endswith(' 200'):
-        raise ConnectionError(f'DoH HTTP error: {status_line}')
-    if b'transfer-encoding: chunked' in hdr.lower():
-        body = _decode_chunked_body(body)
-    return body
+                    self._ensure_connected_locked(timeout)
+                    self._tls_sock.settimeout(timeout)
+                    self._tls_sock.sendall(req)
+                    body, conn_close = self._read_response_locked()
+                    self._last_used = time.monotonic()
+                    if conn_close:
+                        self._close_locked()
+                    return body
+                except ValueError:
+                    self._close_locked()
+                    raise
+                except Exception as e:
+                    last_err = e
+                    self._close_locked()
+                    if attempt == 0:
+                        continue
+                    raise
+            raise last_err or ConnectionError('DoH request failed')
+
+
+def _get_doh_session(if_index, server_ip):
+    key = (int(if_index), str(server_ip))
+    with _DOH_SESSIONS_LOCK:
+        sess = _DOH_SESSIONS.get(key)
+        if sess is None:
+            sess = DoHSession(if_index=key[0], server_ip=key[1])
+            _DOH_SESSIONS[key] = sess
+        return sess
+
+
+def close_doh_sessions(if_index=None):
+    """Закрывает все активные DoH keep-alive сессии (или только для указанного if_index)."""
+    with _DOH_SESSIONS_LOCK:
+        if if_index is None:
+            targets = list(_DOH_SESSIONS.values())
+            _DOH_SESSIONS.clear()
+        else:
+            idx = int(if_index)
+            keys = [k for k in _DOH_SESSIONS if k[0] == idx]
+            targets = [_DOH_SESSIONS.pop(k) for k in keys]
+    for sess in targets:
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+
+def _doh_post_via_interface(doh_ip, wire_query, if_index, timeout=4):
+    return _get_doh_session(if_index, doh_ip).post(wire_query, timeout=timeout)
 
 
 def resolve_via_doh(host, if_index, timeout=4):
@@ -543,6 +723,7 @@ class VPNGatewayServer:
                 pass
             self._srv = None
         self._close_all_sockets()
+        close_doh_sessions(self.if_index)
 
     def _register_sock(self, sock):
         with self._lock:
@@ -571,6 +752,7 @@ class VPNGatewayServer:
             if not is_adapter_up(self.if_index):
                 self._tunnel_alive = False
                 self._close_all_sockets()
+                close_doh_sessions(self.if_index)
                 if self.on_tunnel_drop:
                     try:
                         self.on_tunnel_drop(self.if_index, self.adapter_name)

@@ -1312,6 +1312,200 @@ class TestP2Hardening(unittest.TestCase):
         self.assertEqual(reg_nl['country'], 'NL')
         self.assertFalse(fb_nl)
 
+    # --- R2: постоянное TLS keep-alive соединение к DoH (DoHSession и пул)
+    def test_r2_doh_keepalive_session_and_pool(self):
+        import socket
+        import struct
+        import time
+        from unittest import mock
+        from core import win_net
+
+        def _make_dns_reply(tid, ip_str):
+            h = struct.pack('!HHHHHH', tid, 0x8180, 1, 1, 0, 0)
+            q = b'\x04test\x07example\x00' + struct.pack('!HH', 1, 1)
+            a = b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 120, 4) + socket.inet_aton(ip_str)
+            return h + q + a
+
+        class FakeRawSock:
+            def __init__(self):
+                self.connected_to = None
+                self.closed = False
+                self.sockopts = []
+                self.timeout = None
+
+            def settimeout(self, t):
+                self.timeout = t
+
+            def setsockopt(self, lvl, opt, val):
+                self.sockopts.append((lvl, opt, val))
+
+            def connect(self, addr):
+                self.connected_to = addr
+
+            def close(self):
+                self.closed = True
+
+        class FakeTLSSock:
+            def __init__(self, raw, script):
+                self.raw = raw
+                self.script = list(script)
+                self.sent = []
+                self.closed = False
+                self.timeout = None
+
+            def settimeout(self, t):
+                self.timeout = t
+
+            def sendall(self, data):
+                self.sent.append(data)
+
+            def recv(self, _n):
+                if not self.script:
+                    raise AssertionError('DoHSession waited for EOF instead of using Content-Length/chunked!')
+                item = self.script.pop(0)
+                if callable(item):
+                    item = item(self.sent[-1])
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+            def close(self):
+                self.closed = True
+                self.raw.close()
+
+        win_net.clear_doh_cache()
+        win_net.close_doh_sessions()
+        try:
+            # 1. Два запроса подряд через resolve_via_doh используют одно соединение (connect = 1)
+            #    и читают Content-Length без ожидания EOF
+            created_raw = []
+            created_tls = []
+            ip_plan = ['93.184.216.34', '198.51.100.42']
+
+            def _reply_for_last(raw_http):
+                wire_q = raw_http.split(b'\r\n\r\n', 1)[1]
+                tid = struct.unpack('!H', wire_q[:2])[0]
+                body = _make_dns_reply(tid, ip_plan.pop(0))
+                return (
+                    f'HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n'
+                    f'Content-Length: {len(body)}\r\nConnection: keep-alive\r\n\r\n'
+                ).encode('ascii') + body
+
+            def _make_raw(*_a, **_kw):
+                s = FakeRawSock()
+                created_raw.append(s)
+                return s
+
+            def _wrap_reuse(raw, server_hostname=None):
+                self.assertEqual(server_hostname, 'cloudflare-dns.com')
+                t = FakeTLSSock(raw, [_reply_for_last, _reply_for_last])
+                created_tls.append(t)
+                return t
+
+            with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                 mock.patch.object(win_net.socket, 'socket', side_effect=_make_raw), \
+                 mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', side_effect=_wrap_reuse):
+                r1 = win_net.resolve_via_doh('one.example', if_index=7)
+                r2 = win_net.resolve_via_doh('two.example', if_index=7)
+            self.assertEqual(r1, ['93.184.216.34'])
+            self.assertEqual(r2, ['198.51.100.42'])
+            self.assertEqual(len(created_raw), 1)
+            self.assertEqual(created_raw[0].connected_to, ('1.1.1.1', 443))
+            self.assertFalse(created_tls[0].closed)
+
+            # close_doh_sessions() закрывает все сокеты пула
+            win_net.close_doh_sessions()
+            self.assertTrue(created_tls[0].closed)
+            self.assertTrue(created_raw[0].closed)
+            self.assertEqual(len(win_net._DOH_SESSIONS), 0)
+
+            # 2. Chunked-ответ разбирается без ожидания EOF
+            chunk_body = b'DNS_CHUNKED_PAYLOAD_OK'
+            p1, p2 = chunk_body[:10], chunk_body[10:]
+            chunked_http = (
+                b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n'
+                + f'{len(p1):x}\r\n'.encode('ascii') + p1 + b'\r\n'
+                + f'{len(p2):x}\r\n'.encode('ascii') + p2 + b'\r\n'
+                + b'0\r\n\r\n'
+            )
+            sess_ch = win_net.DoHSession(if_index=7, server_ip='1.1.1.1')
+            raw_ch = FakeRawSock()
+            tls_ch = FakeTLSSock(raw_ch, [chunked_http[:28], chunked_http[28:]])
+            try:
+                with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                     mock.patch.object(win_net.socket, 'socket', return_value=raw_ch), \
+                     mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', return_value=tls_ch):
+                    got = sess_ch.post(b'\x00\x01query')
+                self.assertEqual(got, chunk_body)
+            finally:
+                sess_ch.close()
+            self.assertTrue(tls_ch.closed)
+
+            # 3. Тело > 64 КиБ -> ошибка (и Content-Length, и chunked) + сокет закрывается
+            raw_big1 = FakeRawSock()
+            tls_big1 = FakeTLSSock(raw_big1, [b'HTTP/1.1 200 OK\r\nContent-Length: 70000\r\n\r\n'])
+            sess_big = win_net.DoHSession(if_index=7, server_ip='1.1.1.1')
+            with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                 mock.patch.object(win_net.socket, 'socket', return_value=raw_big1), \
+                 mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', return_value=tls_big1):
+                with self.assertRaises(ValueError):
+                    sess_big.post(b'\x00\x01q')
+            self.assertTrue(tls_big1.closed)
+
+            raw_big2 = FakeRawSock()
+            tls_big2 = FakeTLSSock(raw_big2, [b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10001\r\n'])
+            with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                 mock.patch.object(win_net.socket, 'socket', return_value=raw_big2), \
+                 mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', return_value=tls_big2):
+                with self.assertRaises(ValueError):
+                    sess_big.post(b'\x00\x01q')
+            self.assertTrue(tls_big2.closed)
+
+            # 4. Обрыв после первого запроса -> 1 переподключ, второй запрос успешен
+            reconn_raws = []
+            reconn_tls = []
+            scripts = [
+                [b'HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nONE', b''],  # 2-й запрос получает EOF
+                [b'HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nTWO'],       # переподключ успешен
+            ]
+
+            def _make_raw2(*_a, **_kw):
+                s = FakeRawSock()
+                reconn_raws.append(s)
+                return s
+
+            def _wrap2(raw, server_hostname=None):
+                t = FakeTLSSock(raw, scripts.pop(0))
+                reconn_tls.append(t)
+                return t
+
+            sess_rc = win_net.DoHSession(if_index=7, server_ip='1.1.1.1')
+            try:
+                with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                     mock.patch.object(win_net.socket, 'socket', side_effect=_make_raw2), \
+                     mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', side_effect=_wrap2):
+                    self.assertEqual(sess_rc.post(b'q1'), b'ONE')
+                    self.assertEqual(sess_rc.post(b'q2'), b'TWO')
+                self.assertEqual(len(reconn_raws), 2)
+                self.assertTrue(reconn_tls[0].closed)
+                self.assertFalse(reconn_tls[1].closed)
+
+                # 5. Простой > 30 с (lazy-проверка) -> закрытие и переподключение
+                raw_idle = FakeRawSock()
+                tls_idle = FakeTLSSock(raw_idle, [b'HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nFRESH'])
+                sess_rc._last_used = time.monotonic() - 35.0
+                with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=7), \
+                     mock.patch.object(win_net.socket, 'socket', return_value=raw_idle), \
+                     mock.patch.object(win_net._DOH_SSL_CTX, 'wrap_socket', return_value=tls_idle):
+                    self.assertEqual(sess_rc.post(b'q3'), b'FRESH')
+                self.assertTrue(reconn_tls[1].closed)
+            finally:
+                sess_rc.close()
+            self.assertTrue(tls_idle.closed)
+        finally:
+            win_net.clear_doh_cache()
+            win_net.close_doh_sessions()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

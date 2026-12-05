@@ -194,6 +194,7 @@ from core.vault_trash import (
 )
 from core.win_net import (
     VPNGatewayServer,
+    close_doh_sessions,
     detect_vpn_clients,
     get_best_vpn_adapter,
     launch_vpn_client,
@@ -1324,6 +1325,10 @@ class HubApp:
         try:
             if self.vpn_gateway:
                 self.vpn_gateway.stop()
+        except Exception:
+            pass
+        try:
+            close_doh_sessions()
         except Exception:
             pass
         try:
