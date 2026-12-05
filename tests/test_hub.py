@@ -924,5 +924,64 @@ class TestAuditFixesV141(unittest.TestCase):
         self.assertEqual(src.count('tk.Button('), 1)
 
 
+class TestP2Hardening(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='clean_chrome_p2_')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # --- P2-1: DoH DNS через туннель (fail-closed, без системного getaddrinfo)
+    def test_p2_1_doh_parser_cache_literal_and_fail_closed(self):
+        import socket
+        import struct
+        from unittest import mock
+        from core import win_net
+
+        win_net.clear_doh_cache()
+
+        # 1. Парсер A-записи из заранее собранного DNS wire-format ответа
+        tid = 0x1234
+        qname = b'\x07example\x03com\x00'
+        header = struct.pack('!HHHHHH', tid, 0x8180, 1, 2, 0, 0)
+        question = qname + struct.pack('!HH', 1, 1)
+        # Первый ответ — CNAME (пропускается), второй — A (93.184.216.34, TTL=120)
+        ans_cname = b'\xc0\x0c' + struct.pack('!HHIH', 5, 1, 60, 2) + b'\xc0\x0c'
+        ans_a = b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 120, 4) + socket.inet_aton('93.184.216.34')
+        wire_resp = header + question + ans_cname + ans_a
+
+        ips, ttl = win_net.parse_dns_a_records(wire_resp, expected_tid=tid)
+        self.assertEqual(ips, ['93.184.216.34'])
+        self.assertEqual(ttl, 120)
+        self.assertEqual(win_net.parse_dns_a_records(wire_resp, expected_tid=0x9999), ([], 0))
+
+        # 2. IPv4-литерал возвращается напрямую без DoH-запроса
+        with mock.patch.object(win_net, '_doh_post_via_interface') as m_post:
+            self.assertEqual(win_net.resolve_via_doh('1.2.3.4', if_index=7), ['1.2.3.4'])
+            m_post.assert_not_called()
+
+        # 3. TTL-кэш: повторный вызов не ходит в сеть
+        def fake_post(_doh_ip, wire_q, _if_idx, timeout=4):
+            q_tid = struct.unpack('!H', wire_q[:2])[0]
+            h = struct.pack('!HHHHHH', q_tid, 0x8180, 1, 1, 0, 0)
+            q = b'\x07example\x03com\x00' + struct.pack('!HH', 1, 1)
+            a = b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 180, 4) + socket.inet_aton('93.184.216.34')
+            return h + q + a
+
+        with mock.patch.object(win_net, '_doh_post_via_interface', side_effect=fake_post) as m_post:
+            self.assertEqual(win_net.resolve_via_doh('example.com', if_index=7), ['93.184.216.34'])
+            self.assertEqual(win_net.resolve_via_doh('example.com', if_index=7), ['93.184.216.34'])
+            self.assertEqual(m_post.call_count, 1)
+
+        # 4. При сбое DoH — fail-closed, socket.getaddrinfo НЕ вызывается
+        win_net.clear_doh_cache()
+        gw = win_net.VPNGatewayServer(if_index=7, adapter_name='TestTUN')
+        with mock.patch.object(win_net, 'is_adapter_up', return_value=True), \
+             mock.patch.object(win_net, '_doh_post_via_interface', side_effect=OSError('doh down')), \
+             mock.patch.object(socket, 'getaddrinfo', side_effect=AssertionError('getaddrinfo must not be called!')):
+            with self.assertRaises(ConnectionError):
+                gw._connect_via_vpn('blocked.example', 443)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

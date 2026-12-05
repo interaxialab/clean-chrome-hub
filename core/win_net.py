@@ -1,7 +1,9 @@
 import ctypes
 import os
+import random
 import select
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -250,6 +252,200 @@ def launch_vpn_client(exe_path):
 
 _HOP_BY_HOP_PREFIXES = (b'proxy-connection:', b'connection:', b'keep-alive:', b'proxy-authorization:')
 
+_DOH_SERVERS = ('1.1.1.1', '1.0.0.1')
+_DOH_SERVER_HOSTNAME = 'cloudflare-dns.com'
+_DOH_CACHE = {}
+_DOH_CACHE_LOCK = threading.Lock()
+_DOH_CACHE_MAX = 512
+_DOH_SSL_CTX = ssl.create_default_context()
+
+
+def build_dns_query(qname, qtype=1):
+    """Строит DNS-запрос в wire-format (RFC 1035). qtype=1 (A), 16 (TXT)."""
+    tid = random.randint(1, 65535)
+    header = struct.pack('!HHHHHH', tid, 0x0100, 1, 0, 0, 0)
+    labels = [lbl for lbl in (qname or '').strip().strip('.').split('.') if lbl]
+    if not labels:
+        raise ValueError('Пустое доменное имя для DNS-запроса')
+    qbody = b''.join(bytes([len(lbl.encode('idna'))]) + lbl.encode('idna') for lbl in labels) + b'\x00'
+    return tid, header + qbody + struct.pack('!HH', int(qtype), 1)
+
+
+def skip_dns_name(data, offset):
+    """Пропускает сжатое или обычное DNS-имя в wire-format (RFC 1035)."""
+    n = len(data)
+    while offset < n:
+        b = data[offset]
+        if b == 0:
+            return offset + 1
+        if (b & 0xC0) == 0xC0:
+            return offset + 2
+        offset += 1 + b
+    return offset
+
+
+def parse_dns_a_records(data, expected_tid=None):
+    """Разбирает A-записи (IPv4) из DNS wire-format ответа. Возвращает (ips, min_ttl)."""
+    if not data or len(data) < 12:
+        return [], 0
+    tid, flags, qd, an, _ns, _ar = struct.unpack('!HHHHHH', data[:12])
+    if expected_tid is not None and tid != expected_tid:
+        return [], 0
+    rcode = flags & 0x0F
+    if rcode != 0 or an == 0:
+        return [], 0
+    off = 12
+    for _ in range(qd):
+        off = skip_dns_name(data, off) + 4
+        if off > len(data):
+            return [], 0
+    ips = []
+    seen = set()
+    min_ttl = 300
+    for _ in range(an):
+        if off >= len(data):
+            break
+        off = skip_dns_name(data, off)
+        if off + 10 > len(data):
+            break
+        rtype, rclass, ttl, rdlen = struct.unpack('!HHIH', data[off:off + 10])
+        off += 10
+        rdata = data[off:off + rdlen]
+        off += rdlen
+        if rtype == 1 and rclass == 1 and rdlen == 4 and len(rdata) == 4:
+            ip_s = socket.inet_ntoa(rdata)
+            if ip_s not in seen:
+                seen.add(ip_s)
+                ips.append(ip_s)
+                if ttl > 0:
+                    min_ttl = min(min_ttl, int(ttl))
+    return ips, max(30, min(min_ttl, 600)) if ips else 0
+
+
+def is_ipv4_literal(host):
+    s = (host or '').strip()
+    if s.count('.') != 3:
+        return False
+    try:
+        socket.inet_aton(s)
+        return True
+    except OSError:
+        return False
+
+
+def clear_doh_cache():
+    with _DOH_CACHE_LOCK:
+        _DOH_CACHE.clear()
+
+
+def _decode_chunked_body(raw_body):
+    out = bytearray()
+    pos = 0
+    n = len(raw_body)
+    while pos < n:
+        crlf = raw_body.find(b'\r\n', pos)
+        if crlf == -1:
+            break
+        size_hex = raw_body[pos:crlf].split(b';', 1)[0].strip()
+        try:
+            chunk_len = int(size_hex, 16)
+        except ValueError:
+            break
+        pos = crlf + 2
+        if chunk_len == 0:
+            break
+        out.extend(raw_body[pos:pos + chunk_len])
+        pos += chunk_len + 2
+    return bytes(out)
+
+
+def _doh_post_via_interface(doh_ip, wire_query, if_index, timeout=4):
+    best = get_best_interface_for_ip(doh_ip)
+    if best is not None and best != int(if_index):
+        raise ConnectionError(f'DoH route mismatch: {best} != {if_index}')
+    raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tls_sock = None
+    try:
+        raw_sock.settimeout(timeout)
+        if sys.platform == 'win32':
+            raw_sock.setsockopt(socket.IPPROTO_IP, IP_UNICAST_IF, struct.pack('!I', int(if_index)))
+        raw_sock.connect((doh_ip, 443))
+        tls_sock = _DOH_SSL_CTX.wrap_socket(raw_sock, server_hostname=_DOH_SERVER_HOSTNAME)
+        tls_sock.settimeout(timeout)
+        req = (
+            f'POST /dns-query HTTP/1.1\r\n'
+            f'Host: {_DOH_SERVER_HOSTNAME}\r\n'
+            f'Content-Type: application/dns-message\r\n'
+            f'Accept: application/dns-message\r\n'
+            f'Content-Length: {len(wire_query)}\r\n'
+            f'Connection: close\r\n\r\n'
+        ).encode('ascii') + wire_query
+        tls_sock.sendall(req)
+        chunks = []
+        while True:
+            part = tls_sock.recv(4096)
+            if not part:
+                break
+            chunks.append(part)
+        raw_resp = b''.join(chunks)
+    finally:
+        for s in (tls_sock, raw_sock):
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+    sep = raw_resp.find(b'\r\n\r\n')
+    if sep == -1:
+        raise ConnectionError('Invalid DoH HTTP response')
+    hdr = raw_resp[:sep]
+    body = raw_resp[sep + 4:]
+    status_line = hdr.split(b'\r\n', 1)[0].decode('latin-1', 'ignore')
+    if ' 200 ' not in status_line and not status_line.endswith(' 200'):
+        raise ConnectionError(f'DoH HTTP error: {status_line}')
+    if b'transfer-encoding: chunked' in hdr.lower():
+        body = _decode_chunked_body(body)
+    return body
+
+
+def resolve_via_doh(host, if_index, timeout=4):
+    """Резолвит IPv4 (A-запись) через DNS-over-HTTPS по IP (1.1.1.1 / 1.0.0.1),
+    привязывая сокет строго к VPN-туннелю (IP_UNICAST_IF). При ошибке — fail-closed без системного DNS."""
+    clean = (host or '').strip().strip('[]').rstrip('.').lower()
+    if not clean:
+        raise ConnectionError('Empty host')
+    if is_ipv4_literal(clean):
+        return [clean]
+
+    cache_key = (int(if_index), clean)
+    now = time.monotonic()
+    with _DOH_CACHE_LOCK:
+        cached = _DOH_CACHE.get(cache_key)
+        if cached and cached[1] > now:
+            return list(cached[0])
+
+    tid, wire = build_dns_query(clean, qtype=1)
+    last_err = None
+    for doh_ip in _DOH_SERVERS:
+        try:
+            body = _doh_post_via_interface(doh_ip, wire, if_index, timeout=timeout)
+            ips, ttl = parse_dns_a_records(body, expected_tid=tid)
+            if ips:
+                with _DOH_CACHE_LOCK:
+                    if len(_DOH_CACHE) >= _DOH_CACHE_MAX:
+                        expired = [k for k, v in _DOH_CACHE.items() if v[1] <= now]
+                        for k in expired:
+                            _DOH_CACHE.pop(k, None)
+                        if len(_DOH_CACHE) >= _DOH_CACHE_MAX:
+                            oldest = min(_DOH_CACHE.items(), key=lambda kv: kv[1][1])[0]
+                            _DOH_CACHE.pop(oldest, None)
+                    _DOH_CACHE[cache_key] = (tuple(ips), now + ttl)
+                return ips
+        except Exception as e:
+            last_err = e
+            continue
+    raise ConnectionError(f'DoH resolution failed for {clean}: {last_err}')
+
 
 def build_forward_request_head(header_bytes, method, path, version='HTTP/1.1'):
     """Готовит заголовки plain-HTTP запроса для пересылки на целевой сервер.
@@ -385,22 +581,22 @@ class VPNGatewayServer:
     def _connect_via_vpn(self, host, port, timeout=6):
         if not self._tunnel_alive or not is_adapter_up(self.if_index):
             raise ConnectionError('VPN tunnel is down')
-        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        # Резолвим строго через DoH внутри VPN-туннеля (fail-closed, без системного getaddrinfo)
+        dest_ips = resolve_via_doh(host, self.if_index, timeout=min(timeout, 4))
         last_err = None
-        for af, socktype, proto, _canon, sockaddr in infos:
-            dest_ip = sockaddr[0]
+        for dest_ip in dest_ips:
             if dest_ip.startswith('127.'):
                 raise ConnectionError('Loopback target blocked')
             best = get_best_interface_for_ip(dest_ip)
             if best is not None and best != self.if_index:
                 raise ConnectionError(f'Route mismatch: {best} != {self.if_index}')
-            s = socket.socket(af, socktype, proto)
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
                 s.settimeout(timeout)
                 if sys.platform == 'win32':
                     # IP_UNICAST_IF на Windows требует network byte order (big-endian)
                     s.setsockopt(socket.IPPROTO_IP, IP_UNICAST_IF, struct.pack('!I', self.if_index))
-                s.connect(sockaddr)
+                s.connect((dest_ip, int(port)))
                 s.settimeout(None)
                 return s
             except Exception as e:
