@@ -2134,6 +2134,8 @@ class HubApp:
             prefixes.append('WARP')
         if st.get('geo_country_mismatch'):
             prefixes.append('Расхождение гео')
+        if st.get('ipv6_leak'):
+            prefixes.insert(0, 'УТЕЧКА IPv6')
         prefix_str = (' · '.join(prefixes) + ' · ') if prefixes else ''
         summary_line = (
             f"{prefix_str}База: {st['ipinfo_country']} ({st.get('ip_short_type', '?')})  ·  "
@@ -2141,7 +2143,7 @@ class HubApp:
             f"Search: {st.get('g_search_label', '?')}"
         )
         clean_fg = THEME['fg_sec']
-        if st.get('g_region_level') == 'bad':
+        if st.get('g_region_level') == 'bad' or st.get('ipv6_leak'):
             clean_fg = THEME['bad']
         elif st.get('g_region_level') == 'warn' or st.get('g_search_level') == 'warn' or st.get('geo_country_mismatch'):
             clean_fg = THEME['warn']
@@ -2149,7 +2151,16 @@ class HubApp:
 
         g_warn = st.get('g_region_warning') or ''
         iana_txt = st.get('iana_tz') or 'не определён'
-        if g_warn:
+        if st.get('ipv6_leak'):
+            self.geo_tz_lbl.config(
+                text=(
+                    f"⚠ Утечка IPv6: {st.get('ipv6_country') or '?'} мимо VPN (IPv4 = {st['ipinfo_country']})  ·  "
+                    f"включите VPN Guard или выключите IPv6 у адаптера"
+                ),
+                fg=THEME['bad'],
+                font=(f_ui, 8, 'bold'),
+            )
+        elif g_warn:
             self.geo_tz_lbl.config(
                 text=f"⚠ {g_warn}",
                 fg=THEME['bad'] if st.get('g_region_level') == 'bad' else THEME['warn'],
@@ -2221,6 +2232,7 @@ class HubApp:
             f'=== ЧИСТЫЙ ХРОМ v.{APP_VERSION} — СВОДКА ПО IP, GOOGLE И AI ===',
             f"Google Chrome:       v.{chrome_ver}{chrome_upd_note}",
             f"Внешний IPv4:        {disp_ip}",
+            f"Внешний IPv6:        {(self._disp_ip(st.get('ipv6_ip')) + ' (' + (st.get('ipv6_country') or '?') + ')' + (' — УТЕЧКА мимо VPN' if st.get('ipv6_leak') else '')) if st.get('ipv6_exposed') else 'не светится'}",
             f"База (консенсус):    {base_cc} — {st['country_name']} ({st['city']})",
             f"ASN / Организация:   {st.get('asn', '?')} | {st.get('org_name', st.get('org', '?'))}",
             f"Тип IP и чистота:    {icons.get(st['clean_level'], '')} {st['clean_label']}",
@@ -2245,6 +2257,12 @@ class HubApp:
         ]
 
         warnings = []
+        if st.get('ipv6_leak'):
+            warnings.append(
+                f"• Утечка IPv6: внешний IPv6 {self._disp_ip(st.get('ipv6_ip'))} ({st.get('ipv6_country')}) идёт мимо "
+                f"IPv4-туннеля (IPv4 = {st['ipinfo_country']}). Chrome без прокси может открыть Google/AI по IPv6 "
+                f"(Happy Eyeballs). VPN Guard и прокси профиля это перекрывают; иначе выключите IPv6 у сетевого адаптера."
+            )
         if st.get('g_region_warning'):
             warnings.append(f"• {st['g_region_warning']}")
         if st.get('geo_mismatch') and st.get('geo_mismatch_summary'):
@@ -2985,6 +3003,11 @@ class HubApp:
             cur = state.get('g_one_currency', 'unknown')
             one_txt = f"{state['g_one']} ({cur})" if cur and cur != 'unknown' else state['g_one']
             warn_line = f"\n⚠ {state['g_region_warning']}\n" if state.get('g_region_warning') else ''
+            if state.get('ipv6_leak'):
+                warn_line += (
+                    f"\n⚠ Утечка IPv6: {state.get('ipv6_country') or '?'} мимо VPN "
+                    f"(включите VPN Guard или выключите IPv6 у адаптера)\n"
+                )
             return messagebox.askyesno(
                 'Проверка IP и нейронок',
                 f"Сейчас есть замечания по IP или доступности нейронок:\n\n"

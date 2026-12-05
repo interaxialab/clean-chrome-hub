@@ -1103,6 +1103,16 @@ def patch_prefs_dict(p, region=None):
     if isinstance(alt_err, dict):
         alt_err['enabled'] = False
 
+    # L7: рекламные API Privacy Sandbox (Topics, Protected Audience/FLEDGE, Ad measurement) — выкл
+    ps = p.setdefault('privacy_sandbox', {})
+    if isinstance(ps, dict):
+        ps['apis_enabled_v2'] = False
+        m1 = ps.setdefault('m1', {})
+        if isinstance(m1, dict):
+            m1['topics_enabled'] = False
+            m1['fledge_enabled'] = False
+            m1['ad_measurement_enabled'] = False
+
     dsp = p.get('default_search_provider_data', {})
     if isinstance(dsp.get('template_url_data'), dict):
         dsp['template_url_data']['send_x_geo_header'] = False
