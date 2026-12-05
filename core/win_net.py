@@ -166,6 +166,37 @@ def list_vpn_adapters():
     return [a for a in list_active_adapters() if a.get('is_vpn')]
 
 
+def read_windows_system_proxy():
+    """L1: только ЧТЕНИЕ системного прокси текущего пользователя (HKCU Internet Settings).
+
+    Возвращает {'enable': 0|1, 'server': str, 'autoconfig': str}; при ошибке — выключенный прокси."""
+    out = {'enable': 0, 'server': '', 'autoconfig': ''}
+    if sys.platform != 'win32':
+        return out
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r'Software\Microsoft\Windows\CurrentVersion\Internet Settings',
+            0, winreg.KEY_READ,
+        ) as k:
+            for name, key in (('ProxyEnable', 'enable'), ('ProxyServer', 'server'), ('AutoConfigURL', 'autoconfig')):
+                try:
+                    val, _typ = winreg.QueryValueEx(k, name)
+                except OSError:
+                    continue
+                if key == 'enable':
+                    try:
+                        out['enable'] = 1 if int(val) else 0
+                    except (TypeError, ValueError):
+                        out['enable'] = 0
+                else:
+                    out[key] = str(val or '').strip()
+    except OSError:
+        return {'enable': 0, 'server': '', 'autoconfig': ''}
+    return out
+
+
 def get_best_vpn_adapter():
     """Находит активный VPN/TUN-адаптер, отдавая приоритет текущему маршруту по умолчанию."""
     vpns = list_vpn_adapters()

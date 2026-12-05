@@ -74,6 +74,83 @@ def normalize_proxy_url(raw):
     return f"{scheme}://{m.group('host')}:{port}"
 
 
+def host_resolver_rules_for_proxy(proxy_url):
+    """L3: правила --host-resolver-rules, запрещающие Chrome локальный DNS при работе через прокси.
+
+    MAP * ~NOTFOUND применяется и к IP-литералам, поэтому хост самого прокси обязательно
+    в EXCLUDE (иначе Chrome не достучится даже до 127.0.0.1 и потеряет сеть — проверено headless).
+    SOCKS4 резолвит имена локально — для него правила сломали бы всё, возвращаем ''.
+    IPv6-литерал прокси — синтаксис EXCLUDE не проверен, правила не добавляем (как раньше)."""
+    m = _PROXY_RE.match((proxy_url or '').strip())
+    if not m:
+        return ''
+    scheme = m.group('scheme').lower()
+    if scheme not in ('http', 'https', 'socks5', 'socks5h'):
+        return ''
+    host = m.group('host')
+    if host.startswith('['):
+        return ''
+    excl = ['localhost']
+    if host.lower() != 'localhost':
+        excl.append(host)
+    return 'MAP * ~NOTFOUND , ' + ' , '.join(f'EXCLUDE {h}' for h in excl)
+
+
+def build_proxy_launch_args(proxy_url):
+    """Флаги прокси для запуска Chrome: --proxy-server, loopback через прокси и (L3) запрет локального DNS."""
+    px = (proxy_url or '').strip()
+    if not px:
+        return []
+    args = [f'--proxy-server={px}', '--proxy-bypass-list=<-loopback>']
+    rules = host_resolver_rules_for_proxy(px)
+    if rules:
+        args.append(f'--host-resolver-rules={rules}')
+    return args
+
+
+def _strip_proxy_scheme(v):
+    v = (v or '').strip()
+    return v.split('://', 1)[1] if '://' in v else v
+
+
+def parse_windows_proxy_settings(raw):
+    """L1: системный прокси Windows (Internet Settings) -> нормализованный URL для --proxy-server или ''.
+
+    raw: {'enable': int, 'server': str, 'autoconfig': str}. Форматы ProxyServer:
+    '127.0.0.1:10808' (один прокси на всё), 'http=h:p;https=h:p', 'socks=h:p'.
+    PAC-скрипт (AutoConfigURL) имеет приоритет в Windows — его не угадываем, возвращаем ''."""
+    if not isinstance(raw, dict) or not raw.get('enable'):
+        return ''
+    if (raw.get('autoconfig') or '').strip():
+        return ''
+    s = (raw.get('server') or '').strip()
+    if not s:
+        return ''
+    if '=' not in s:
+        cand = s if '://' in s else 'http://' + s
+    else:
+        entries = {}
+        for part in s.split(';'):
+            k, _, v = part.partition('=')
+            k = k.strip().lower()
+            v = v.strip()
+            if k and v and k not in entries:
+                entries[k] = v
+        if entries.get('https'):
+            cand = 'http://' + _strip_proxy_scheme(entries['https'])
+        elif entries.get('http'):
+            cand = 'http://' + _strip_proxy_scheme(entries['http'])
+        elif entries.get('socks'):
+            # socks5: имена резолвит сервер (без утечки DNS); чистый SOCKS4-сервер просто не ответит (fail-closed)
+            cand = 'socks5://' + _strip_proxy_scheme(entries['socks'])
+        else:
+            return ''
+    try:
+        return normalize_proxy_url(cand)
+    except ValueError:
+        return ''
+
+
 def proxy_dns_leak_warning(url):
     """Возвращает предупреждение о локальной утечке DNS для socks4:// или ''."""
     s = (url or '').strip().lower()

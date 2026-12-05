@@ -2026,6 +2026,73 @@ class TestP2Hardening(unittest.TestCase):
         self.assertFalse(st['geo_country_mismatch'])
 
 
+class TestV15ProxyPack(unittest.TestCase):
+    """v1.5: L1 (закрепление системного прокси Windows), L3 (запрет локального DNS при прокси)."""
+
+    def test_l1_system_proxy_parsing_and_pinning(self):
+        from unittest import mock
+        from core import chrome_engine as ce
+        import hub
+
+        P = ce.parse_windows_proxy_settings
+        self.assertEqual(P({'enable': 1, 'server': '127.0.0.1:10808'}), 'http://127.0.0.1:10808')
+        self.assertEqual(P({'enable': 1, 'server': 'http://127.0.0.1:12334'}), 'http://127.0.0.1:12334')
+        self.assertEqual(P({'enable': 1, 'server': 'http=127.0.0.1:7890;https=127.0.0.1:7891'}), 'http://127.0.0.1:7891')
+        self.assertEqual(P({'enable': 1, 'server': 'http=127.0.0.1:7890'}), 'http://127.0.0.1:7890')
+        self.assertEqual(P({'enable': 1, 'server': 'socks=127.0.0.1:1080'}), 'socks5://127.0.0.1:1080')
+        self.assertEqual(P({'enable': 0, 'server': '127.0.0.1:10808'}), '')
+        self.assertEqual(P({'enable': 1, 'server': '127.0.0.1:10808', 'autoconfig': 'http://127.0.0.1/pac'}), '')
+        self.assertEqual(P({'enable': 1, 'server': ''}), '')
+        self.assertEqual(P({'enable': 1, 'server': 'ftp=127.0.0.1:21'}), '')
+        self.assertEqual(P({'enable': 1, 'server': 'user:pw@127.0.0.1:8080'}), '')  # Chrome не умеет логин в URL
+        self.assertEqual(P(None), '')
+
+        app = hub.HubApp.__new__(hub.HubApp)
+        app.vpn_guard_var = mock.Mock(get=lambda: True)
+        app.vpn_gateway = None
+        raw = {'enable': 1, 'server': '127.0.0.1:10808', 'autoconfig': ''}
+        with mock.patch.object(hub, 'read_windows_system_proxy', return_value=raw), \
+                mock.patch.object(hub, 'get_best_vpn_adapter', return_value=None):
+            self.assertEqual(app._pinned_system_proxy(), 'http://127.0.0.1:10808')
+            self.assertEqual(app._resolve_profile_proxy_for_check(None), ('http://127.0.0.1:10808', True))
+        # TUN-адаптер есть и VPN Guard включён — шлюз приоритетнее системного прокси
+        with mock.patch.object(hub, 'read_windows_system_proxy', return_value=raw), \
+                mock.patch.object(hub, 'get_best_vpn_adapter', return_value={'if_index': 5}):
+            self.assertEqual(app._pinned_system_proxy(), '')
+        # Сбой чтения не ломает запуск
+        with mock.patch.object(hub, 'read_windows_system_proxy', side_effect=OSError('x')), \
+                mock.patch.object(hub, 'get_best_vpn_adapter', return_value=None):
+            self.assertEqual(app._pinned_system_proxy(), '')
+
+        from core import win_net
+        r = win_net.read_windows_system_proxy.__doc__ or ''
+        self.assertIn('ЧТЕНИЕ', r)  # только чтение HKCU, без записи
+
+    def test_l3_host_resolver_rules_with_proxy(self):
+        from core import chrome_engine as ce
+
+        a = ce.build_proxy_launch_args('http://127.0.0.1:8080')
+        self.assertIn('--proxy-server=http://127.0.0.1:8080', a)
+        self.assertIn('--proxy-bypass-list=<-loopback>', a)
+        self.assertIn('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.0.0.1', a)
+        # Хост прокси всегда в EXCLUDE (иначе Chrome теряет сеть)
+        r = ce.host_resolver_rules_for_proxy('socks5://proxy.example.net:1080')
+        self.assertIn('EXCLUDE proxy.example.net', r)
+        self.assertTrue(r.startswith('MAP * ~NOTFOUND'))
+        self.assertEqual(ce.host_resolver_rules_for_proxy('socks4://127.0.0.1:1080'), '')  # SOCKS4 резолвит локально
+        self.assertEqual(ce.host_resolver_rules_for_proxy('http://[::1]:8080'), '')
+        self.assertEqual(ce.host_resolver_rules_for_proxy('garbage'), '')
+        self.assertEqual(ce.build_proxy_launch_args(''), [])
+        s4 = ce.build_proxy_launch_args('socks4://127.0.0.1:1080')
+        self.assertFalse(any(x.startswith('--host-resolver-rules') for x in s4))
+
+        with open(HUB_PATH, 'r', encoding='utf-8') as f:
+            src = f.read()
+        # Все запуски Chrome с прокси идут через единый построитель флагов
+        self.assertNotIn("f'--proxy-server=", src)
+        self.assertEqual(src.count('build_proxy_launch_args('), 2)
+
+
 class TestV15UxPack(unittest.TestCase):
     """v1.5: V15-4 (уведомления трея, быстрый запуск), V15-7 (закреплённые профили), V15-3 (проверка прокси)."""
 
