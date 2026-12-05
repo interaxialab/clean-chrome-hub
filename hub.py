@@ -78,6 +78,7 @@ from core.chrome_engine import (
     pid_alive,
     pid_lock_glob,
     proxy_conflict,
+    proxy_dns_leak_warning,
     read_active_pid_locks,
     read_lock_info,
     sanitize_app_config,
@@ -1253,6 +1254,14 @@ class HubApp:
             except ValueError as e:
                 messagebox.showerror('Некорректный прокси', str(e), parent=dlg)
                 return
+            warn = proxy_dns_leak_warning(clean_px)
+            if warn:
+                if not messagebox.askyesno(
+                    'Предупреждение об утечке DNS (SOCKS4)',
+                    f"{warn}\n\nВсё равно сохранить прокси {clean_px}?",
+                    parent=dlg,
+                ):
+                    return
             self._set_profile_meta(
                 target['dir'],
                 color=picked_color[0],

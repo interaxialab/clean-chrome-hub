@@ -1191,6 +1191,18 @@ class TestP2Hardening(unittest.TestCase):
         self.assertIn('quick_check_ip(timeout=2, proxy=proxy)', chrome_engine.WATCHER_SOURCE)
         self.assertIn('--socks5-hostname', chrome_engine.WATCHER_SOURCE)
 
+    # --- P2-7: предупреждение о локальном DNS для socks4://
+    def test_p2_7_socks4_dns_leak_warning(self):
+        from core import chrome_engine as ce
+
+        self.assertEqual(ce.normalize_proxy_url('socks4://127.0.0.1:1080'), 'socks4://127.0.0.1:1080')
+        warn = ce.proxy_dns_leak_warning('socks4://127.0.0.1:1080')
+        self.assertTrue(bool(warn))
+        self.assertIn('DNS', warn)
+        self.assertTrue(bool(ce.proxy_dns_leak_warning('SOCKS4://127.0.0.1:1080')))
+        for safe_url in ('', None, 'socks5://127.0.0.1:10808', 'http://127.0.0.1:7890', 'https://127.0.0.1:8443'):
+            self.assertEqual(ce.proxy_dns_leak_warning(safe_url), '')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

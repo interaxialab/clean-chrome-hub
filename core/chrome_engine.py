@@ -74,6 +74,18 @@ def normalize_proxy_url(raw):
     return f"{scheme}://{m.group('host')}:{port}"
 
 
+def proxy_dns_leak_warning(url):
+    """Возвращает предупреждение о локальной утечке DNS для socks4:// или ''."""
+    s = (url or '').strip().lower()
+    if s.startswith('socks4://'):
+        return (
+            'Протокол SOCKS4 резолвит доменные имена (DNS) локально, мимо прокси — '
+            'возможна утечка DNS-запросов вашему провайдеру.\n'
+            'Рекомендуется использовать socks5:// или http://.'
+        )
+    return ''
+
+
 def proxy_conflict(active_meta, effective_proxy):
     """True, если уже запущенный Хабом Chrome работает с другим прокси.
 
