@@ -1879,5 +1879,204 @@ class TestP2Hardening(unittest.TestCase):
             win_net.close_doh_sessions()
 
 
+
+class TestVisualsAndSeasonalTheme(unittest.TestCase):
+    """v1.5: «Кольцо защиты» + «Пульс сети» и новогодняя тема (снег) — без реального Chrome/реестра."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='clean_chrome_test_')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # --- даты: тема активна до 1 марта 2027 и выключена с этого дня
+    def test_seasonal_theme_date_cutoff(self):
+        import datetime
+        from core import constants, ui_seasonal
+
+        self.assertEqual(constants.SEASONAL_THEME_END_DATE, datetime.date(2027, 3, 1))
+        avail = ui_seasonal.seasonal_theme_available
+        self.assertTrue(avail(datetime.date(2026, 12, 6)))
+        self.assertTrue(avail(datetime.date(2027, 2, 28)))
+        self.assertTrue(avail(datetime.datetime(2027, 2, 28, 23, 59, 59)))
+        self.assertFalse(avail(datetime.date(2027, 3, 1)))
+        self.assertFalse(avail(datetime.datetime(2027, 3, 1, 0, 0, 1)))
+        self.assertFalse(avail(datetime.date(2028, 1, 1)))
+
+        enabled = ui_seasonal.seasonal_theme_enabled
+        before, after = datetime.date(2027, 1, 15), datetime.date(2027, 3, 1)
+        self.assertTrue(enabled({}, before))                      # по умолчанию ВКЛ
+        self.assertTrue(enabled({'seasonal_theme': True}, before))
+        self.assertFalse(enabled({'seasonal_theme': False}, before))  # пользователь выключил
+        self.assertFalse(enabled({'seasonal_theme': True}, after))    # дата истекла
+        self.assertFalse(enabled(None, after))
+
+    # --- переключатель сохраняется в config.json через sanitize_app_config
+    def test_seasonal_toggle_persisted_and_sanitized(self):
+        from core import backup_manager, chrome_engine as ce
+
+        cfg_path = os.path.join(self.tmp, 'config.json')
+        self.assertTrue(ce.load_app_config(cfg_path)['seasonal_theme'])
+        self.assertFalse(ce.sanitize_app_config({'seasonal_theme': 'false'})['seasonal_theme'])
+        self.assertTrue(ce.sanitize_app_config({'seasonal_theme': '1'})['seasonal_theme'])
+        self.assertTrue(ce.sanitize_app_config({'seasonal_theme': 'мусор'}, {'seasonal_theme': True})['seasonal_theme'])
+
+        cfg = ce.load_app_config(cfg_path)
+        cfg['seasonal_theme'] = False
+        ce.save_app_config(cfg, cfg_path)
+        self.assertFalse(ce.load_app_config(cfg_path)['seasonal_theme'])
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            json.dump({'seasonal_theme': 'false'}, f)
+        self.assertIs(ce.load_app_config(cfg_path)['seasonal_theme'], False)
+        self.assertIn('seasonal_theme', backup_manager.PORTABLE_CONFIG_KEYS)
+
+    # --- снег копится местами на уступах и не превышает предел
+    def test_snowfield_accumulates_on_ledges(self):
+        import random
+        from core import ui_seasonal
+
+        fld = ui_seasonal.SnowField(400, 300, max_flakes=120, rng=random.Random(42), max_pile=9.0)
+        fld.set_ledges([('card', 20, 380, 120), ('btn', 40, 200, 260)])
+        self.assertEqual(fld.total_snow, 0)
+        for _ in range(3000):
+            fld.step(0.05)
+        self.assertGreater(fld.ledges['card'].total, 0)
+        for led in fld.ledges.values():
+            for i, h in enumerate(led.heights):
+                self.assertLessEqual(h, led.cap(i) + 1e-9)
+                self.assertLessEqual(h, 9.0 + 1e-9)
+            self.assertGreater(max(led.stick) - min(led.stick), 0.2)  # «местами», не ровным слоем
+            for clump in led.clumps():
+                self.assertGreaterEqual(len(clump), 8)
+                self.assertEqual((clump[1], clump[-1]), (led.y, led.y))  # шапка стоит на краю уступа
+            pts = led.outline()
+            if pts:
+                self.assertEqual(pts[1], led.y)
+                self.assertTrue(all(pts[k] <= led.y for k in range(1, len(pts), 2)))
+
+        # Уступ на месте — снег сохраняется; уступ сдвинулся (раскладка) — новый пустой
+        card = fld.ledges['card']
+        fld.set_ledges([('card', 20, 380, 120)])
+        self.assertIs(fld.ledges['card'], card)
+        self.assertNotIn('btn', fld.ledges)
+        fld.set_ledges([('card', 20, 380, 150)])
+        self.assertEqual(fld.ledges['card'].total, 0)
+
+    # --- снег смахивается курсором и разлетается хлопьями
+    def test_snowfield_sweep_removes_snow(self):
+        import random
+        from core import ui_seasonal
+
+        fld = ui_seasonal.SnowField(400, 300, max_flakes=0, rng=random.Random(1))
+        fld.set_ledges([('card', 0, 400, 100)])
+        led = fld.ledges['card']
+        for x in range(0, 400, 4):
+            for _ in range(30):
+                fld.deposit('card', x, 1.0)
+        before = led.total
+        self.assertGreater(before, 0)
+
+        self.assertEqual(fld.sweep(200, 20, 600, 0), 0)  # далеко над сугробом — не трогаем
+        self.assertEqual(fld.sweep(200, 200, 600, 0), 0)  # ниже уступа — не трогаем
+        removed = fld.sweep(200, 97, 600, 0, radius=26)
+        self.assertGreater(removed, 0)
+        self.assertAlmostEqual(led.total, before - removed, places=6)
+        self.assertLess(led.height_at(200), 0.5)
+        self.assertGreater(led.height_at(20), 0.5)  # снег вдали от курсора остался
+        self.assertTrue(fld.puffs)
+        self.assertGreater(sum(p[2] for p in fld.puffs), 0)  # летят по направлению взмаха
+        for x in range(0, 420, 10):
+            fld.sweep(x, 97, 800, 0)
+        self.assertLess(led.total, 1.0)
+        for _ in range(60):
+            fld.step(0.05)
+        self.assertEqual(fld.puffs, [])  # хлопья улетели/упали и исчезли
+        self.assertFalse(fld.deposit('nope', 10))
+        self.assertFalse(fld.deposit('card', 999))
+
+    # --- графика статуса: кольцо защиты и пульс сети (чистая логика)
+    def test_status_visuals_logic(self):
+        from core import ui_oled
+
+        good, total, color = ui_oled.shield_ring_summary(['good'] * 5)
+        self.assertEqual((good, total, color), (5, 5, ui_oled.RING_LEVEL_COLORS['good']))
+        self.assertEqual(ui_oled.shield_ring_summary(['good', 'off', 'good', 'warn', 'good'])[:2], (3, 5))
+        self.assertEqual(ui_oled.shield_ring_summary(['good', 'bad'])[2], ui_oled.RING_LEVEL_COLORS['bad'])
+        self.assertEqual(ui_oled.mix_hex('#000000', '#ffffff', 0.5), '#808080')
+        self.assertEqual(ui_oled.mix_hex('#38bdf8', '#000000', 0), '#38bdf8')
+        self.assertEqual(ui_oled.profile_monogram('СЕЙФ · Тесты'), 'Т')
+        self.assertEqual(ui_oled.profile_monogram('user@example.com'), 'U')
+        self.assertEqual(ui_oled.profile_monogram(''), '•')
+
+        hist = ui_oled.LatencyHistory(maxlen=5)
+        self.assertIn('ожидание', hist.caption())
+        for ms, ip in ((40, '198.51.100.1'), (None, ''), (55, '198.51.100.1'), (38, '198.51.100.2'), (42, '198.51.100.2'), (41, '198.51.100.2')):
+            hist.add(ms, ip)
+        self.assertEqual(len(hist.values), 5)
+        self.assertEqual(hist.last, 41)
+        self.assertEqual(hist.failures, 1)
+        self.assertEqual(hist.ip_changes, 1)
+        self.assertIn('41 мс', hist.caption())
+
+        pts, fails = ui_oled.sparkline_points([10, None, 30, 20], 100, 40, pad=4)
+        self.assertEqual(len(pts), 4)
+        self.assertIsNone(pts[1])
+        self.assertEqual(len(fails), 1)
+        self.assertEqual(pts[0], (4, 36))   # минимум — внизу
+        self.assertEqual(pts[2][1], 4)      # максимум — вверху
+        self.assertEqual(ui_oled.sparkline_points([], 100, 40), ([], []))
+
+    # --- Tk-виджеты создаются/обновляются/уничтожаются без утечек after-таймеров
+    def test_status_widgets_and_snow_overlay_tk(self):
+        import sys
+        import tkinter as tk
+        from core import ui_oled, ui_seasonal
+
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('Tk дисплей недоступен в этом окружении')
+        root.withdraw()
+        try:
+            fonts = {'ui': 'Segoe UI', 'display': 'Segoe UI', 'mono': 'Consolas'}
+            ring = ui_oled.ShieldRing(root, fonts, size=64)
+            ring.pack()
+            ring.set_layers(['good', 'good', 'off', 'warn', 'good'])
+            ring.set_center('DE', '#f8fafc')
+            self.assertEqual(ring.summary[:2], (3, 5))
+            spark = ui_oled.LatencySparkline(root, fonts)
+            spark.pack()
+            hist = ui_oled.LatencyHistory()
+            for ms in (30, 40, None, 35):
+                hist.add(ms)
+            spark.set_history(hist)
+            self.assertIsNotNone(spark._dot_id)
+            pill = ui_oled.OledDotPill(root, text='Claude')
+            w0 = int(pill['width'])
+            pill.set_state(meta='180мс')
+            self.assertGreater(int(pill['width']), w0)
+            canvas = tk.Canvas(root, width=16, height=16)
+            self.assertEqual(len(ui_seasonal.draw_snowflake(canvas, 8, 8, 6, '#38bdf8')), 18)
+
+            overlay = ui_seasonal.SnowOverlay(root, ledge_provider=lambda: [('ring', ring)])
+            started = overlay.start()
+            self.assertEqual(started, sys.platform == 'win32')
+            root.update()
+            if started:
+                self.assertTrue(overlay.running)
+                self.assertIsNotNone(overlay.win)
+                self.assertEqual(overlay.win.attributes('-transparentcolor'), ui_seasonal.SNOW_KEY_COLOR)
+                overlay._tick()  # окно спрятано (withdrawn) — оверлей на паузе и скрыт
+                self.assertFalse(overlay._visible)
+            overlay.stop()
+            self.assertFalse(overlay.running)
+            self.assertIsNone(overlay.win)
+            ring.destroy()
+            spark.destroy()
+            root.update()
+        finally:
+            root.destroy()
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
