@@ -6,7 +6,7 @@
 
 ## 1. Назначение и философия (Open-Source, MIT)
 
-**«Чистый хром» v.1.4.0** — открытая локальная Windows-утилита на Python + Tkinter (**0 внешних пакетов**) в минималистичной теме **Obsidian True OLED** для безопасной работы с профилями Google Chrome под **любым VPN или per-profile прокси**.
+**«Чистый хром» v.1.4.1** — открытая локальная Windows-утилита на Python + Tkinter (**0 внешних пакетов**) в минималистичной теме **Obsidian True OLED** для безопасной работы с профилями Google Chrome под **любым VPN или per-profile прокси**.
 
 Проект намеренно разделён на небольшие автономные модули в `core/`, чтобы любой пользователь мог легко форкнуть репозиторий и доработать его под себя с помощью своего ИИ-агента (подробные рецепты — в `CONTRIBUTING.md`).
 
@@ -19,7 +19,7 @@
 ├── hub.py                  # Главный UI-контроллер (HubApp), меню, диалоги + реэкспорт из core/
 ├── core/
 │   ├── __init__.py
-│   ├── constants.py        # APP_VERSION='1.4.0', пути, COUNTRY_PROFILES, IANA_TO_WINDOWS_TZ, THEME, GITHUB_REPO
+│   ├── constants.py        # APP_VERSION='1.4.1', пути, COUNTRY_PROFILES, IANA_TO_WINDOWS_TZ, THEME, GITHUB_REPO
 │   ├── chrome_engine.py    # Поиск Chrome, 3x WebRTC/DoH/TTS харденинг, патчинг, профили, normalize_proxy_url, WATCHER_SOURCE
 │   ├── ip_checker.py       # Параллельная проверка IP, чистоты, Google Terms/One/валюты/YT/Search CAPTCHA и 6 AI (TTFB)
 │   ├── updater.py          # Защищённый автообновлятор GitHub Releases (SHA-256, Zip-Slip/Bomb, backup_prev откат)

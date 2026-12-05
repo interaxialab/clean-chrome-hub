@@ -1,4 +1,4 @@
-# Чистый хром v.1.4.0 (Universal AI Hub · Open Source)
+# Чистый хром v.1.4.1 (Universal AI Hub · Open Source)
 
 Открытая локальная Windows-утилита (**MIT License**, **0 внешних Python-зависимостей**) в минималистичном дизайне **Obsidian True OLED** для безопасной работы с профилями Google Chrome под **любым VPN или отдельным прокси на профиль**.
 
@@ -9,13 +9,13 @@
 - **Прямая ссылка на ветку `Clean-chrome` (для участников группы):** https://t.me/c/5784026794/2
 
 ## Установка на любой ПК (Windows 10 / 11)
-- **Вариант 1 (один файл):** скачайте и запустите **`CleanChrome_v1.4.0_Setup.exe`** со страницы [Releases](https://github.com/interaxialab/clean-chrome-hub/releases/latest).
-- **Вариант 2 (архив):** распакуйте **`CleanChrome_v1.4.0_Setup.zip`** и запустите **`Установить.bat`**.
+- **Вариант 1 (один файл):** скачайте и запустите **`CleanChrome_v1.4.1_Setup.exe`** со страницы [Releases](https://github.com/interaxialab/clean-chrome-hub/releases/latest).
+- **Вариант 2 (архив):** распакуйте **`CleanChrome_v1.4.1_Setup.zip`** и запустите **`Установить.bat`**.
 - Установщик не требует прав администратора, сам проверит наличие Python 3.10+ (и при необходимости предложит установить его через `winget` или `python.org`), установит приложение в `%LOCALAPPDATA%\CleanChromeHub\app`, создаст ярлыки на Рабочем столе и в меню «Пуск».
 - **Портативный запуск без установки:** откройте **`Запустить_Хаб.bat`**.
 - **Удаление:** через «Приложения и возможности» Windows, ярлык «Удалить Чистый хром» или **`Удалить.bat`**.
 
-## Главные возможности (v.1.4.0)
+## Главные возможности (v.1.4.1)
 - **Per-Profile Proxy (свой прокси на профиль/Сейф)** — укажите `socks5://` или `http://` (например, разные порты `v2rayN` / `Hiddify` / `sing-box`) в окне «Метка», чтобы держать открытыми Сейфы из разных стран одновременно.
 - **Усиленный анти-слив Chrome** — 3-ключевой блок WebRTC (`ip_handling_policy`, `multiple_routes_enabled=false`, `nonproxied_udp_enabled=false` + `--enforce-webrtc-ip-permission-check`), скрытие русских TTS-голосов ОС (`--disable-speech-api`), блок WinRT-геолокации/`local_fonts`/`bluetooth_guard`, встроенный **Chrome Secure DNS (DoH)** поверх VPN, отключение фонового режима и выравнивание `app_locale`/`spellcheck`.
 - **Сокетный VPN Guard (0 мс) и IP Kill-Switch** — локальный шлюз (`127.0.0.1` + `IP_UNICAST_IF`) привязывает трафик к активному TUN-адаптеру (обрыв за 0 мс); при системном прокси/роутерном VPN уходит в режим ожидания автоматически. Kill-Switch контролирует внешний IP каждые 2 сек.
@@ -33,7 +33,7 @@
 python tests\test_hub.py
 python build_release.py
 ```
-Или запустите **`Собрать_Релиз.bat`** — в папке `dist\` появятся `CleanChrome_v1.4.0_Setup.zip` и `CleanChrome_v1.4.0_Setup.exe`.
+Или запустите **`Собрать_Релиз.bat`** — в папке `dist\` появятся `CleanChrome_v1.4.1_Setup.zip` и `CleanChrome_v1.4.1_Setup.exe`.
 
 ## Лицензия
 [MIT License](LICENSE) — свободно используйте, форкайте и дорабатывайте под свои задачи.

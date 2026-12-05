@@ -252,7 +252,7 @@ class TestCleanChromeHub(unittest.TestCase):
         self.assertEqual(cfg2['profile_meta']['Profile 6']['note'], 'Gemini Pro')
 
     def test_version_icon_and_bat_crlf(self):
-        self.assertEqual(hub.APP_VERSION, '1.4.0')
+        self.assertEqual(hub.APP_VERSION, '1.4.1')
         with open(os.path.join(PROJECT_DIR, 'VERSION'), 'r', encoding='utf-8') as f:
             self.assertEqual(f.read().strip(), hub.APP_VERSION)
         icon_p = os.path.join(PROJECT_DIR, 'icon.ico')
