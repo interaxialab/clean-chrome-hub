@@ -268,7 +268,7 @@
    - Резолвит домены строго через DNS на этом же физическом адаптере (`IP_UNICAST_IF` к DNS шлюза роутера / `77.88.8.8`), чтобы российские CDN (Сбер, Госуслуги, Кинопоиск, ВК, Ozon) отдавали ближайшие российские узлы, а не зарубежные.
    - Блокирует приватные/loopback IP (`is_public_unicast_ip` из `L5`).
    - Добавить самопроверку `probe_direct_nic(timeout=2.5)`: проверяет, пропускает ли VPN-клиент пакеты с физического `if_index` (если в стороннем VPN-клиенте включён жёсткий ядерный WFP Kill-Switch, блокирующий физическую карту — честно сообщает пользователю и подсказывает настройку).
-   - Если же VPN работает в режиме **System Proxy** (без TUN) — прямой выход работает ещё проще через `--no-proxy-server`!
+   - **Важно:** даже если VPN работает в режиме **System Proxy** (без TUN), РФ-контур всё равно обязан идти через локальный `DirectNICGateway` (`--proxy-server=http://127.0.0.1:<ru_port>`), а НЕ через `--no-proxy-server`! Сырые TCP-сокеты Python и так игнорируют системный прокси Windows, а проход через `DirectNICGateway` гарантирует работу фильтра **Zero-Google-Direct (`RU-5`)**.
 
 #### RU-2. Отдельный «РФ-контур» (`%LOCALAPPDATA%\CleanChromeHub\ru_contour`) — невидимый для Google
 **Что сделать (`core/chrome_engine.py`, `core/vault_trash.py`, `hub.py`):**
@@ -291,10 +291,28 @@
 #### RU-4. Точка входа в UI без перегруза главного окна
 - Не добавлять лишних кнопок в нижнюю панель, чтобы не ломать минимализм: добавить запуск **«Открыть РФ-контур (мимо VPN, без Google)»** в меню `Опции ▾`, в ПКМ-меню трея (`Win32TrayIcon`) и как специальную закреплённую карточку/строку `[РФ-КОНТУР]` в списке (опционально скрываемую в `Опции ▾`).
 
+#### RU-5. Сетевой экран «Zero-Google-Direct» внутри `DirectNICGateway` (гарантия 0 пакетов в Google с реального IP)
+**Критическая тонкость.** Даже в полностью отдельном `--user-data-dir` без аккаунта есть 4 скрытых канала, через которые серверы Google и AI-компаний могли бы увидеть реальный домашний IP во время работы в РФ-контуре:
+1. Сам бинарник `chrome.exe` при старте пингует `www.gstatic.com/generate_204`, `clients2.google.com`, `gvt1.com`, `gvt2.com`, `clientservices.googleapis.com`.
+2. Почти все крупные российские сайты (Ozon, Avito, СМИ, маркетплейсы) подгружают на страницах `googletagmanager.com`, `google-analytics.com`, `doubleclick.net`, `fonts.googleapis.com`, `fonts.gstatic.com`, `recaptcha`.
+3. WebRTC по умолчанию шлёт UDP STUN на `stun.l.google.com:19302`.
+4. Сторонний домен может через CNAME резолвиться в IP-подсети Google (`AS15169`).
+
+**Что сделать (`core/win_net.py`, `core/chrome_engine.py`):**
+1. **Блок по домену на входе `DirectNICGateway` (до DNS-резолвинга):**
+   - Чёрный список доменов Google и AI-сервисов внутри `DirectNICGateway`: `*.google.*`, `*.googleapis.com`, `*.gstatic.com`, `*.googletagmanager.com`, `*.google-analytics.com`, `*.doubleclick.net`, `*.googlesyndication.com`, `*.googleadservices.com`, `*.gvt1.com`, `*.gvt2.com`, `*.gvt3.com`, `*.1e100.net`, `*.youtube.com`, `*.ytimg.com`, `*.ggpht.com`, `*.recaptcha.net`, `*.chromium.org`, а также `*.openai.com`, `*.chatgpt.com`, `*.anthropic.com`, `*.claude.ai`, `*.x.ai`, `*.grok.com`, `*.perplexity.ai`.
+   - Для проверок captive-portal (`*/generate_204`) отдавать локальный пустой `HTTP/1.1 204 No Content` (0 байт в сеть, Chrome считает интернет рабочим); для остальных заблокированных доменов — мгновенно возвращать `403` / пустой ответ (трекеры режутся, российские сайты открываются ещё быстрее, системный шрифт заменяет Google Fonts).
+2. **Блок по целевому IP после DNS-резолвинга (`is_google_or_ai_ip`):**
+   - Сверять полученный IP с ключевыми CIDR-блоками Google (`8.8.8.0/24`, `8.8.4.0/24`, `142.250.0.0/15`, `172.217.0.0/16`, `172.253.0.0/16`, `216.58.192.0/19`, `74.125.0.0/16`, `64.233.160.0/19`, `108.177.0.0/17`, `209.85.128.0/17`) — никогда не открывать к ним прямой сокет с физического адаптера.
+   - В качестве DNS внутри `DirectNICGateway` никогда не использовать `8.8.8.8` / `8.8.4.4` (только локальный шлюз роутера или `77.88.8.8`).
+3. **Защита от обхода `DirectNICGateway` самим браузером в РФ-контуре:**
+   - Включить в РФ-контуре те же `--disable-quic`, 3x блок WebRTC (`disable_non_proxied_udp` — блокирует UDP на `stun.l.google.com:19302`), `--proxy-bypass-list=<-loopback>` и `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE ::1, EXCLUDE localhost`.
+
 **Тесты по Фазе 6 (`tests/test_hub.py`):**
 - `test_ru1_best_physical_adapter_and_direct_gateway_routing`: выбор физического адаптера при активном TUN, блокировка приватных IP.
 - `test_ru2_ru_contour_prefs_and_telemetry_strip`: проверка `signin.allowed == False`, `safebrowsing.enabled == False`, флагов `--disable-sync`, `--lang=ru` и обратной карты `WINDOWS_TO_IANA_TZ` для `env['TZ']`.
 - `test_ru3_ai_gateway_blocks_ru_domains_before_network`: проверка блокировки `.ru`, `.рф` (`xn--p1ai`), `gosuslugi.ru`, `vk.com` в `VPNGatewayServer` (0 вызовов `resolve_via_doh`, мгновенный `403`), и пропуска обычных зарубежных доменов (`google.com`, `claude.ai`) и несовпадающих суффиксов (`peru.com`, `guru.com` НЕ должны блокироваться!).
+- `test_ru5_direct_gateway_zero_google_direct_firewall`: проверка, что `DirectNICGateway` режет `googletagmanager.com`, `gstatic.com`, `clients2.google.com`, `claude.ai`, `gemini.google.com` и прямые IP `142.250.x.x` / `8.8.8.8` до открытия сокета на физическом адаптере (0 пакетов в сторону Google/AI с реального IP).
 
 ---
 
