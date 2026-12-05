@@ -2078,5 +2078,159 @@ class TestVisualsAndSeasonalTheme(unittest.TestCase):
             root.destroy()
 
 
+    # --- ревью PR #5: склонение подписи пульса
+    def test_pulse_caption_russian_plurals(self):
+        from core import ui_oled
+
+        forms = ('сбой', 'сбоя', 'сбоев')
+        for n, want in ((1, 'сбой'), (2, 'сбоя'), (4, 'сбоя'), (5, 'сбоев'), (11, 'сбоев'), (12, 'сбоев'),
+                        (14, 'сбоев'), (21, 'сбой'), (22, 'сбоя'), (25, 'сбоев'), (0, 'сбоев'), (111, 'сбоев')):
+            self.assertEqual(ui_oled.ru_plural(n, forms), want, n)
+        hist = ui_oled.LatencyHistory(maxlen=20)
+        for i in range(20):
+            hist.add(None if i in (3, 9) else 48, '198.51.100.1' if i < 10 else '198.51.100.2')
+        self.assertEqual(hist.caption(), 'IP 48 мс · 20 проверок · 2 сбоя · 1 смена IP')
+        hist2 = ui_oled.LatencyHistory()
+        hist2.add(None)
+        self.assertEqual(hist2.caption(), 'IP нет ответа · 1 проверка · 1 сбой · 0 смен IP')
+
+    # --- ревью PR #5: кадр снега не перекрашивает снежинки (CPU) — без реального окна
+    def test_snow_render_skips_unchanged_fill(self):
+        import random
+        from core import ui_seasonal
+
+        class FakeTk:
+            def __init__(self):
+                self.calls = []
+
+            def call(self, *args):
+                self.calls.append(args[1])
+
+        class FakeCanvas:
+            _w = '.fake'
+
+            def __init__(self):
+                self.tk = FakeTk()
+                self.created = 0
+
+            def create_oval(self, *a, **k):
+                self.created += 1
+                return self.created
+
+            def create_polygon(self, *a, **k):
+                self.created += 1
+                return self.created
+
+            def coords(self, *a):
+                pass
+
+            def delete(self, *a):
+                pass
+
+        ov = ui_seasonal.SnowOverlay.__new__(ui_seasonal.SnowOverlay)
+        ov._flake_items, ov._flake_dim, ov._puff_items, ov._puff_shown, ov._pile_items = [], [], [], 0, {}
+        ov.canvas = FakeCanvas()
+        ov.field = ui_seasonal.SnowField(300, 200, max_flakes=40, rng=random.Random(5))
+        ov._render()
+        first = ov.canvas.created
+        self.assertEqual(first, 40)
+        ov.canvas.tk.calls.clear()
+        ov._render()
+        self.assertEqual(ov.canvas.tk.calls.count('itemconfigure'), 0)
+        self.assertEqual(ov.canvas.tk.calls.count('coords'), 40)  # 1 вызов Tcl на снежинку
+        self.assertEqual(ov.canvas.created, first)
+        ov.field.flakes[0][5] = not ov.field.flakes[0][5]  # снежинка пересоздана в другом «слое»
+        ov.canvas.tk.calls.clear()
+        ov._render()
+        self.assertEqual(ov.canvas.tk.calls.count('itemconfigure'), 1)
+        ov.field.puffs = [[10, 10, 0, 0, 1.0], [20, 10, 0, 0, 1.0]]
+        ov._render()
+        ov.field.puffs = []
+        ov.canvas.tk.calls.clear()
+        ov._render()
+        self.assertEqual(ov.canvas.tk.calls.count('coords'), 40 + 2)  # погасшие хлопья спрятаны один раз
+        ov.canvas.tk.calls.clear()
+        ov._render()
+        self.assertEqual(ov.canvas.tk.calls.count('coords'), 40)
+
+    # --- ревью PR #5: stop() снимает только свой bind_all('<Motion>')
+    def test_snow_overlay_stop_unbinds_own_motion_handler(self):
+        import tkinter as tk
+        from core import ui_seasonal
+
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('Tk дисплей недоступен в этом окружении')
+        root.withdraw()
+        try:
+            foreign = root.bind_all('<Motion>', lambda _e: None, add='+')
+            ov = ui_seasonal.SnowOverlay(root)
+            ov._create_window = lambda: None  # без видимых окон
+            ov._schedule = lambda _ms: None
+            real_platform = ui_seasonal.sys.platform
+            ui_seasonal.sys.platform = 'win32'
+            try:
+                self.assertTrue(ov.start())
+            finally:
+                ui_seasonal.sys.platform = real_platform
+            own = ov._motion_funcid
+            self.assertTrue(own)
+            script = root.tk.call('bind', 'all', '<Motion>')
+            self.assertIn(own, str(script))
+            self.assertIn(foreign, str(script))
+            ov.stop()
+            script = str(root.tk.call('bind', 'all', '<Motion>'))
+            self.assertNotIn(own, script)
+            self.assertIn(foreign, script)  # чужой обработчик остался
+            self.assertIsNone(ov._motion_funcid)
+            ov.stop()  # повторный stop безопасен
+        finally:
+            root.update()
+            root.destroy()
+
+    # --- ревью PR #5: главная строка статуса (страна · IP · провайдер) помещается при 880 и 980
+    def test_status_hero_line_fits_window_widths(self):
+        import types
+        import tkinter as tk
+        from tkinter import font as tkfont
+        import hub
+        from core import ui_oled
+
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('Tk дисплей недоступен в этом окружении')
+        root.withdraw()
+        try:
+            fonts = ui_oled.resolve_fonts(root)
+            fake = types.SimpleNamespace(fonts=fonts, **{
+                k: (lambda: None) for k in (
+                    'show_leak_audit_dialog', 'show_vpn_guard_dialog',
+                    'open_external_link_dialog', 'show_trash_dialog',
+                )
+            })
+            card = tk.Frame(root, padx=16, pady=12, highlightthickness=1)
+            card.pack(fill='x', padx=18)
+            hub.HubApp._build_status_hero(fake, card)
+            fake.trash_btn.config(text='Корзина (12)', variant='danger')  # самая широкая кнопка
+            line = 'NL — Netherlands (Amsterdam)  ·  203.0.113.255  ·  Hetzner Online GmbH'
+            fake.vpn_lbl.config(text=line)
+            root.update_idletasks()
+            need = tkfont.Font(root=root, font=fake.vpn_lbl.cget('font')).measure(line)
+            fixed = 2 * 18 + 2 * 1 + 2 * 16 + fake.shield_ring.winfo_reqwidth() + 14 + fake.status_right_col.winfo_reqwidth() + 10
+            for width in (880, 980):
+                self.assertGreaterEqual(width - fixed, need, f'строка статуса обрезается при ширине {width}')
+            self.assertIsNot(fake.pulse_spark.master, fake.vpn_lbl.master)  # спарклайн не в строке текста
+            hist = ui_oled.LatencyHistory()
+            for i in range(20):
+                hist.add(None if i % 7 == 0 else 1234, f'198.51.100.{i}')
+            cap = tkfont.Font(root=root, font=(fonts['ui'], 7)).measure(hist.caption())
+            self.assertLessEqual(cap, fake.pulse_spark._sw - 4)
+        finally:
+            root.update()  # отработать отложенный ttk::ThemeChanged до destroy
+            root.destroy()
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

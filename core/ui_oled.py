@@ -791,6 +791,16 @@ def mix_hex(c1, c2, t):
     return '#' + ''.join(f'{round(x + (y - x) * t):02x}' for x, y in zip(a, b))
 
 
+def ru_plural(n, forms):
+    """Русское склонение по числу: forms = ('сбой', 'сбоя', 'сбоев') → 1 сбой, 3 сбоя, 11 сбоев."""
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return forms[0]
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return forms[1]
+    return forms[2]
+
+
 class LatencyHistory:
     """Кольцевая история задержки фоновых проверок IP (мс; None — проверка не прошла)."""
 
@@ -825,10 +835,11 @@ class LatencyHistory:
             return 'Пульс сети · ожидание'
         last = self.last
         last_txt = f'{last} мс' if last is not None else 'нет ответа'
-        parts = [f'IP-чек {last_txt}', f'{len(self.values)} пров.']
+        n = len(self.values)
+        parts = [f'IP {last_txt}', f"{n} {ru_plural(n, ('проверка', 'проверки', 'проверок'))}"]
         if self.failures:
-            parts.append(f'{self.failures} сбой')
-        parts.append(f'{self.ip_changes} смен IP')
+            parts.append(f"{self.failures} {ru_plural(self.failures, ('сбой', 'сбоя', 'сбоев'))}")
+        parts.append(f"{self.ip_changes} {ru_plural(self.ip_changes, ('смена', 'смены', 'смен'))} IP")
         return ' · '.join(parts)
 
 

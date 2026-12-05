@@ -535,52 +535,7 @@ class HubApp:
         )
         self.status_card.pack(fill='x', padx=18, pady=(0, 10))
 
-        # Hero-ряд: Кольцо защиты · статус IP · Пульс сети · кнопки
-        hero = tk.Frame(self.status_card, bg=card)
-        hero.pack(fill='x', pady=(0, 8))
-
-        self.shield_ring = ShieldRing(hero, self.fonts, size=64, bg_parent=card, command=self.show_leak_audit_dialog)
-        self.shield_ring.pack(side='left', padx=(0, 14))
-
-        hero_btns = tk.Frame(hero, bg=card)
-        hero_btns.pack(side='right', anchor='n')
-        OledButton(
-            hero_btns, text='VPN', command=self.show_vpn_guard_dialog,
-            variant='accent_soft', height=26, radius=7, padx=11, font=(f_ui, 8, 'bold'), bg_parent=card,
-        ).pack(side='left', padx=(0, 5))
-        OledButton(
-            hero_btns, text='Ссылка', command=self.open_external_link_dialog,
-            variant='ghost', height=26, radius=7, padx=10, font=(f_ui, 8, 'bold'), bg_parent=card,
-        ).pack(side='left', padx=(0, 5))
-        self.trash_btn = OledButton(
-            hero_btns, text='Корзина', command=self.show_trash_dialog,
-            variant='ghost', height=26, radius=7, padx=10, font=(f_ui, 8, 'bold'), bg_parent=card,
-        )
-        self.trash_btn.pack(side='left')
-
-        self.pulse_spark = LatencySparkline(hero, self.fonts, width=200, height=50, bg_parent=card)
-        self.pulse_spark.pack(side='right', padx=(10, 12), anchor='s')
-
-        info = tk.Frame(hero, bg=card)
-        info.pack(side='left', fill='x', expand=True)
-
-        self.vpn_lbl = tk.Label(
-            info, text='Проверка IP, геолокации Google и нейросетей...',
-            bg=card, fg=fg, font=(f_ui, 10, 'bold'), anchor='w',
-        )
-        self.vpn_lbl.pack(fill='x', pady=(4, 0))
-
-        self.clean_lbl = tk.Label(
-            info, text='Анализ чистоты IP, Google Terms, Google One и капчи Search...',
-            bg=card, fg=fg_sec, font=(f_ui, 9), anchor='w',
-        )
-        self.clean_lbl.pack(fill='x', pady=(3, 1))
-
-        self.geo_tz_lbl = tk.Label(
-            info, text='Определение часового пояса VPN...',
-            bg=card, fg=muted, font=(f_ui, 8), anchor='w',
-        )
-        self.geo_tz_lbl.pack(fill='x')
+        self._build_status_hero(self.status_card)
 
         # Тонкий hairline-разделитель внутри Bento-карточки
         tk.Frame(self.status_card, bg='#141925', height=1).pack(fill='x', pady=(0, 9))
@@ -851,6 +806,64 @@ class HubApp:
         else:
             self.seasonal_var.set(False)
         self._apply_seasonal_theme()
+
+    def _build_status_hero(self, parent):
+        """Hero-ряд карточки статуса: Кольцо защиты · строки IP/чистоты/пояса · [кнопки над Пульсом сети].
+
+        Пульс сети стоит в правой колонке под кнопками, а не в одной строке с текстом,
+        чтобы главная строка (страна · IP · провайдер) помещалась целиком и при minsize 880."""
+        card = THEME['card']
+        f_ui = self.fonts['ui']
+        hero = tk.Frame(parent, bg=card)
+        hero.pack(fill='x', pady=(0, 8))
+        self.status_hero = hero
+
+        self.shield_ring = ShieldRing(hero, self.fonts, size=64, bg_parent=card, command=self.show_leak_audit_dialog)
+        self.shield_ring.pack(side='left', padx=(0, 14), anchor='n')
+
+        right_col = tk.Frame(hero, bg=card)
+        right_col.pack(side='right', anchor='n', padx=(10, 0))
+        self.status_right_col = right_col
+        hero_btns = tk.Frame(right_col, bg=card)
+        hero_btns.pack(side='top', anchor='e')
+        OledButton(
+            hero_btns, text='VPN', command=self.show_vpn_guard_dialog,
+            variant='accent_soft', height=26, radius=7, padx=11, font=(f_ui, 8, 'bold'), bg_parent=card,
+        ).pack(side='left', padx=(0, 5))
+        OledButton(
+            hero_btns, text='Ссылка', command=self.open_external_link_dialog,
+            variant='ghost', height=26, radius=7, padx=10, font=(f_ui, 8, 'bold'), bg_parent=card,
+        ).pack(side='left', padx=(0, 5))
+        self.trash_btn = OledButton(
+            hero_btns, text='Корзина', command=self.show_trash_dialog,
+            variant='ghost', height=26, radius=7, padx=10, font=(f_ui, 8, 'bold'), bg_parent=card,
+        )
+        self.trash_btn.pack(side='left')
+
+        self.pulse_spark = LatencySparkline(right_col, self.fonts, width=224, height=42, bg_parent=card)
+        self.pulse_spark.pack(side='top', anchor='e', pady=(6, 0))
+
+        info = tk.Frame(hero, bg=card)
+        info.pack(side='left', fill='x', expand=True)
+
+        self.vpn_lbl = tk.Label(
+            info, text='Проверка IP, геолокации Google и нейросетей...',
+            bg=card, fg=THEME['fg'], font=(f_ui, 10, 'bold'), anchor='w',
+        )
+        self.vpn_lbl.pack(fill='x', pady=(4, 0))
+
+        self.clean_lbl = tk.Label(
+            info, text='Анализ чистоты IP, Google Terms, Google One и капчи Search...',
+            bg=card, fg=THEME['fg_sec'], font=(f_ui, 9), anchor='w',
+        )
+        self.clean_lbl.pack(fill='x', pady=(3, 1))
+
+        self.geo_tz_lbl = tk.Label(
+            info, text='Определение часового пояса VPN...',
+            bg=card, fg=THEME['muted'], font=(f_ui, 8), anchor='w',
+        )
+        self.geo_tz_lbl.pack(fill='x')
+        return hero
 
     def _popup_under_widget(self, widget, menu):
         try:

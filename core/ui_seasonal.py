@@ -341,10 +341,12 @@ class SnowOverlay:
         self._last_t = 0.0
         self._geom = None
         self._flake_items = []
+        self._flake_dim = []
         self._puff_items = []
+        self._puff_shown = 0
         self._pile_items = {}
         self._last_motion = None
-        self._motion_bound = False
+        self._motion_funcid = None
         self._ledge_tick = 0
         self._click_through_hwnd = None
 
@@ -364,9 +366,8 @@ class SnowOverlay:
             self._destroy_window()
             return False
         self._running = True
-        if not self._motion_bound:
-            self.root.bind_all('<Motion>', self._on_motion, add='+')
-            self._motion_bound = True
+        if self._motion_funcid is None:
+            self._motion_funcid = self.root.bind_all('<Motion>', self._on_motion, add='+')
         self._last_t = time.perf_counter()
         self._schedule(10)
         return True
@@ -379,9 +380,25 @@ class SnowOverlay:
             except Exception:
                 pass
             self._after_id = None
+        self._unbind_motion()
         self._destroy_window()
         self.field = None
         self._last_motion = None
+
+    def _unbind_motion(self):
+        """Снимает только свой обработчик <Motion> с тега 'all' (чужие bind_all не трогаем)."""
+        funcid = self._motion_funcid
+        self._motion_funcid = None
+        if not funcid:
+            return
+        try:
+            script = self.root.tk.call('bind', 'all', '<Motion>')
+            lines = str(script).splitlines()
+            keep = chr(10).join(line for line in lines if funcid not in line)
+            self.root.tk.call('bind', 'all', '<Motion>', keep)
+            self.root.deletecommand(funcid)
+        except Exception:
+            pass
 
     def _create_window(self):
         win = tk.Toplevel(self.root)
@@ -429,7 +446,9 @@ class SnowOverlay:
         self._visible = False
         self._geom = None
         self._flake_items = []
+        self._flake_dim = []
         self._puff_items = []
+        self._puff_shown = 0
         self._pile_items = {}
 
     def _schedule(self, ms):
@@ -544,20 +563,29 @@ class SnowOverlay:
     def _render(self):
         c = self.canvas
         fld = self.field
-        while len(self._flake_items) < len(fld.flakes):
-            self._flake_items.append(c.create_oval(0, 0, 0, 0, fill=SNOW_COLOR, outline=''))
-        for item, f in zip(self._flake_items, fld.flakes):
+        # Прямые вызовы Tcl без обёрток tkinter: ~1 вызов на снежинку за кадр
+        call = c.tk.call
+        path = c._w
+        items, dims = self._flake_items, self._flake_dim
+        while len(items) < len(fld.flakes):
+            f = fld.flakes[len(items)]
+            items.append(c.create_oval(0, 0, 0, 0, fill=SNOW_COLOR_DIM if f[5] else SNOW_COLOR, outline=''))
+            dims.append(bool(f[5]))
+        for idx, f in enumerate(fld.flakes):
+            item = items[idx]
+            if dims[idx] != bool(f[5]):  # цвет меняем только у пересозданной снежинки другого «слоя»
+                dims[idx] = bool(f[5])
+                call(path, 'itemconfigure', item, '-fill', SNOW_COLOR_DIM if f[5] else SNOW_COLOR)
             s = f[2]
-            c.coords(item, f[0], f[1], f[0] + s, f[1] + s)
-            c.itemconfigure(item, fill=SNOW_COLOR_DIM if f[5] else SNOW_COLOR)
-        while len(self._puff_items) < len(fld.puffs):
+            call(path, 'coords', item, f[0], f[1], f[0] + s, f[1] + s)
+        puffs = fld.puffs
+        while len(self._puff_items) < len(puffs):
             self._puff_items.append(c.create_oval(0, 0, 0, 0, fill=SNOW_COLOR, outline=''))
-        for idx, item in enumerate(self._puff_items):
-            if idx < len(fld.puffs):
-                p = fld.puffs[idx]
-                c.coords(item, p[0], p[1], p[0] + 3, p[1] + 3)
-            else:
-                c.coords(item, -10, -10, -10, -10)
+        for idx, p in enumerate(puffs):
+            call(path, 'coords', self._puff_items[idx], p[0], p[1], p[0] + 3, p[1] + 3)
+        for idx in range(len(puffs), self._puff_shown):  # прячем только погасшие на этом кадре
+            call(path, 'coords', self._puff_items[idx], -10, -10, -10, -10)
+        self._puff_shown = len(puffs)
         if fld.dirty_ledges:
             for key in list(fld.dirty_ledges):
                 led = fld.ledges.get(key)
