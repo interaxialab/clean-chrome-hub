@@ -6,7 +6,7 @@ import tempfile
 
 from core.ui_oled import OLED_TAG_COLORS, OLED_TOKENS
 
-APP_VERSION = '1.4.1'
+APP_VERSION = '1.4.2'
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ICON_PATH = os.path.join(APP_DIR, 'icon.ico')
 GITHUB_REPO = os.environ.get('CLEAN_CHROME_GITHUB_REPO', 'interaxialab/clean-chrome-hub')
