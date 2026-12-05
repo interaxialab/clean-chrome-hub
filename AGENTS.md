@@ -35,6 +35,7 @@
 ├── VERSION                 # Версия релиза (синхронизирована с core.constants.APP_VERSION)
 ├── LICENSE                 # MIT License
 ├── CONTRIBUTING.md         # Рецепты кастомизации для пользователей и ИИ-агентов
+├── docs/ROADMAP_V1_5.md    # Подробное ТЗ на следующую итерацию v1.5 (задачи V15-1..V15-9)
 ├── .cursorrules / CLAUDE.md
 ├── .github/workflows/ci.yml # GitHub Actions CI на windows-latest
 ├── build_release.py        # Автоматически пакует hub.py + все core/*.py в ZIP и iexpress EXE
