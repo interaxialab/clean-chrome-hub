@@ -86,17 +86,31 @@ def proxy_dns_leak_warning(url):
     return ''
 
 
-def proxy_conflict(active_meta, effective_proxy):
-    """True, если уже запущенный Хабом Chrome работает с другим прокси.
+def launch_conflict(active_meta, effective_proxy, region=''):
+    """Возвращает причину конфликта ('proxy' | 'region' | '') при запуске в уже открытом Chrome.
 
-    --proxy-server действует на весь процесс Chrome (все профили одного User Data), поэтому
-    второй профиль, открытый в уже работающем браузере, молча использует прокси первого."""
+    Флаги --proxy-server и --lang/--accept-lang действуют на весь процесс Chrome (один User Data),
+    поэтому открытие профиля с другим прокси или регионом без перезапуска молча унаследует параметры
+    первого запуска. Отсутствие поля в lock-файле старой версии трактуется fail-closed."""
     if not active_meta:
-        return False
+        return ''
     if 'proxy' not in active_meta:
-        # Lock от старой версии Хаба: прокси неизвестен — считаем конфликтом (fail-closed)
-        return True
-    return (active_meta.get('proxy') or '').strip().lower() != (effective_proxy or '').strip().lower()
+        return 'proxy'
+    if (active_meta.get('proxy') or '').strip().lower() != (effective_proxy or '').strip().lower():
+        return 'proxy'
+    want_reg = (region or '').strip().upper()
+    if want_reg:
+        if 'region' not in active_meta:
+            return 'region'
+        cur_reg = (active_meta.get('region') or '').strip().upper()
+        if cur_reg != want_reg:
+            return 'region'
+    return ''
+
+
+def proxy_conflict(active_meta, effective_proxy):
+    """True, если уже запущенный Хабом Chrome работает с другим прокси."""
+    return launch_conflict(active_meta, effective_proxy, region='') == 'proxy'
 
 
 WATCHER_SOURCE = r'''import ctypes, glob, json, os, re, shutil, subprocess, sys, threading, time
@@ -332,6 +346,7 @@ lock_meta = {
     'expected_country': expected_country,
     'kill_switch': kill_switch,
     'proxy': job.get('proxy', ''),
+    'region': (job.get('region') or '').strip().upper(),
     'token': watch_dir_token,
 }
 with open(my_lock, 'w', encoding='utf-8') as f:

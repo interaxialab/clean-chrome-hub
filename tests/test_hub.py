@@ -1203,6 +1203,41 @@ class TestP2Hardening(unittest.TestCase):
         for safe_url in ('', None, 'socks5://127.0.0.1:10808', 'http://127.0.0.1:7890', 'https://127.0.0.1:8443'):
             self.assertEqual(ce.proxy_dns_leak_warning(safe_url), '')
 
+    # --- P2-8: сверка региона и прокси в уже открытом Chrome
+    def test_p2_8_launch_conflict_proxy_and_region(self):
+        from core import chrome_engine as ce
+
+        # Пустой meta -> нет конфликта
+        self.assertEqual(ce.launch_conflict(None, 'socks5://127.0.0.1:1080', 'JP'), '')
+        self.assertEqual(ce.launch_conflict({}, 'socks5://127.0.0.1:1080', 'JP'), '')
+
+        # Совпадение и прокси, и региона -> ''
+        self.assertEqual(
+            ce.launch_conflict({'proxy': 'socks5://127.0.0.1:1080', 'region': 'JP'}, 'SOCKS5://127.0.0.1:1080', 'jp'),
+            '',
+        )
+        self.assertEqual(ce.launch_conflict({'proxy': '', 'region': 'NL'}, '', 'NL'), '')
+
+        # Конфликт прокси (в т.ч. приоритетнее региона и fail-closed без поля proxy)
+        self.assertEqual(
+            ce.launch_conflict({'proxy': '', 'region': 'JP'}, 'socks5://127.0.0.1:1080', 'JP'),
+            'proxy',
+        )
+        self.assertEqual(
+            ce.launch_conflict({'proxy': 'http://127.0.0.1:7890', 'region': 'JP'}, 'socks5://127.0.0.1:1080', 'DE'),
+            'proxy',
+        )
+        self.assertEqual(ce.launch_conflict({'pid': 123, 'region': 'JP'}, '', 'JP'), 'proxy')
+
+        # Конфликт региона (другой регион или lock старой версии без поля region -> fail-closed)
+        self.assertEqual(ce.launch_conflict({'proxy': '', 'region': 'JP'}, '', 'DE'), 'region')
+        self.assertEqual(ce.launch_conflict({'proxy': ''}, '', 'JP'), 'region')
+        self.assertEqual(ce.launch_conflict({'proxy': '', 'region': ''}, '', 'US'), 'region')
+
+        # WATCHER_SOURCE пишет region в lock_meta и компилируется
+        compile(ce.WATCHER_SOURCE, 'watcher.py', 'exec')
+        self.assertIn("'region':", ce.WATCHER_SOURCE)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -66,6 +66,7 @@ from core.chrome_engine import (
     has_pending_chrome_update,
     kill_all_chrome_processes,
     kill_pids,
+    launch_conflict,
     list_profile_dirs,
     list_windows_timezones,
     load_app_config,
@@ -2917,6 +2918,7 @@ class HubApp:
             'watch_dir_token': token,
             'chrome_args': chrome_args,
             'proxy': proxy or '',
+            'region': (reg.get('country') or '').strip().upper(),
             'kill_switch': bool(self.kill_switch_var.get()),
             'expected_ip': expected_ip if _valid_ip_str(expected_ip) else '',
             'expected_country': (self.ip_state or {}).get('ipinfo_country', reg['country']),
@@ -3021,8 +3023,9 @@ class HubApp:
         if is_vault:
             vault_token = row.get('vault_id') or row['dir']
             same_vault = [m for m in read_active_pid_locks() if m.get('token') == vault_token]
-            if same_vault and proxy_conflict(same_vault[0], effective_proxy):
-                if not self._confirm_proxy_restart(row, same_vault[0], effective_proxy):
+            conflict_reason = launch_conflict(same_vault[0], effective_proxy, reg['country']) if same_vault else ''
+            if conflict_reason:
+                if not self._confirm_proxy_restart(row, same_vault[0], effective_proxy, reg['country'], reason=conflict_reason):
                     return
                 self._run_kill_async(
                     lambda: kill_pids(get_running_chrome_pids(exclude_iso=False, match_token=vault_token)),
@@ -3045,12 +3048,13 @@ class HubApp:
                     )
                 self._run_kill_async(kill_all_chrome_processes, on_ks_killed)
                 return
-            if not proxy_conflict(active_meta, effective_proxy):
+            conflict_reason = launch_conflict(active_meta, effective_proxy, reg['country'])
+            if not conflict_reason:
                 subprocess.Popen([chrome_exe] + args)
                 return
-            # Chrome уже открыт Хабом с ДРУГИМ прокси: новый --proxy-server будет проигнорирован,
-            # и профиль молча пойдёт через чужой прокси (или напрямую). Только полный перезапуск.
-            if not self._confirm_proxy_restart(row, active_meta, effective_proxy):
+            # Chrome уже открыт Хабом с ДРУГИМ прокси или регионом: новые флаги будут проигнорированы,
+            # и профиль молча унаследует чужой прокси/язык/гео. Только полный перезапуск.
+            if not self._confirm_proxy_restart(row, active_meta, effective_proxy, reg['country'], reason=conflict_reason):
                 return
             def after_conflict_kill():
                 self._set_launch_buttons_state(False)
@@ -3137,7 +3141,21 @@ class HubApp:
 
         self.root.after(300, poll)
 
-    def _confirm_proxy_restart(self, row, active_meta, new_proxy):
+    def _confirm_proxy_restart(self, row, active_meta, new_proxy, new_region='', reason='proxy'):
+        if reason == 'region':
+            old_reg = active_meta.get('region') if 'region' in active_meta else ''
+            old_txt = f"{old_reg} ({get_country_display_name(old_reg)})" if old_reg else 'неизвестно (запущен старой версией Хаба)'
+            new_cc = (new_region or '').strip().upper()
+            new_txt = f"{new_cc} ({get_country_display_name(new_cc)})" if new_cc else 'неизвестно'
+            return messagebox.askyesno(
+                'Chrome уже открыт с другим регионом',
+                f"Chrome уже запущен Хабом под регионом: {old_txt}.\n"
+                f"Для профиля «{row['name']}» сейчас выбран регион: {new_txt}.\n\n"
+                f"Флаги языка и локали Chrome действуют на ВЕСЬ процесс браузера: если открыть профиль сейчас, "
+                f"он унаследует старый регион и часовой пояс.\n\n"
+                f"Закрыть открытые окна этого Chrome и перезапустить под регионом {new_txt}?"
+            )
+
         def _fmt(px):
             return px or 'напрямую (без прокси)'
         old_px = active_meta.get('proxy') if 'proxy' in active_meta else 'неизвестно (запущен старой версией Хаба)'
