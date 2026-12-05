@@ -172,33 +172,79 @@ def apply_update_from_zip(zip_path, target_dir=APP_DIR, expected_sha256='', back
                     shutil.copy2(cur_fp, bk_fp)
                     backed_up.append(rel)
 
+        created = []
         try:
             for rel in rel_to_copy:
                 sp = os.path.join(src_root, rel)
                 dp = os.path.join(target_dir, rel)
+                existed = os.path.exists(dp)
                 os.makedirs(os.path.dirname(dp), exist_ok=True)
                 shutil.copy2(sp, dp)
+                if not existed:
+                    created.append(rel)
         except Exception:
             if backup_dir:
                 for rel in backed_up:
                     bk_fp = os.path.join(backup_dir, rel)
                     if os.path.exists(bk_fp):
                         shutil.copy2(bk_fp, os.path.join(target_dir, rel))
+            # Новые модули из недокаченного обновления удаляем, чтобы откат был полным
+            for rel in created:
+                try:
+                    os.remove(os.path.join(target_dir, rel))
+                except OSError:
+                    pass
             raise
         return True
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
 
-def download_and_apply_update(update_info, target_dir=APP_DIR):
-    zip_url = (update_info or {}).get('zip_url') or ''
+UPDATE_ALLOWED_URL_PREFIXES = (
+    'https://github.com/',
+    'https://objects.githubusercontent.com/',
+    'https://release-assets.githubusercontent.com/',
+)
+_SHA256_HEX_RE = re.compile(r'^[0-9A-Fa-f]{64}$')
+
+
+def validate_update_info(update_info):
+    """Проверяет данные релиза перед скачиванием: только HTTPS-адрес GitHub и обязательный SHA-256.
+
+    Без контрольной суммы обновление не применяется (fail-closed): обновлённый hub.py
+    исполняется с правами пользователя, поэтому подмена архива = выполнение чужого кода."""
+    info = update_info or {}
+    zip_url = (info.get('zip_url') or '').strip()
     if not zip_url:
         raise RuntimeError('В релизе не найден ZIP-архив для обновления.')
+    if not zip_url.startswith(UPDATE_ALLOWED_URL_PREFIXES):
+        raise RuntimeError(f'Отклонён адрес загрузки обновления (разрешён только HTTPS GitHub): {zip_url}')
+    sha = (info.get('expected_sha256') or '').strip()
+    if not _SHA256_HEX_RE.match(sha):
+        raise RuntimeError(
+            'В релизе нет контрольной суммы SHA-256 архива — автообновление отменено из соображений '
+            'безопасности. Скачайте релиз вручную со страницы GitHub.'
+        )
+    return zip_url, sha.upper()
+
+
+def safe_asset_filename(name):
+    """Имя файла ассета без каталогов и спецсимволов (защита от '..\\' в имени от API)."""
+    base = os.path.basename((name or '').replace('\\', '/'))
+    base = re.sub(r'[^A-Za-z0-9._-]', '_', base).strip('.')
+    if not base.lower().endswith('.zip'):
+        base = (base or 'update') + '.zip'
+    return base[:120]
+
+
+def download_and_apply_update(update_info, target_dir=APP_DIR):
+    zip_url, expected_sha = validate_update_info(update_info)
     tmp_dir = tempfile.mkdtemp(prefix='cc_dl_')
     try:
-        zip_path = os.path.join(tmp_dir, update_info.get('zip_name') or 'update.zip')
+        zip_path = os.path.join(tmp_dir, safe_asset_filename(update_info.get('zip_name')))
         res = subprocess.run(
-            ['curl.exe', '-f', '-L', '-s', '--max-time', '60', '-o', zip_path, zip_url],
+            ['curl.exe', '-f', '-L', '-s', '--proto', '=https', '--proto-redir', '=https',
+             '--max-time', '120', '--max-filesize', str(UPDATE_MAX_UNCOMPRESSED_BYTES), '-o', zip_path, zip_url],
             stderr=subprocess.PIPE,
             creationflags=0x08000000,
         )
@@ -207,7 +253,7 @@ def download_and_apply_update(update_info, target_dir=APP_DIR):
         apply_update_from_zip(
             zip_path,
             target_dir=target_dir,
-            expected_sha256=(update_info or {}).get('expected_sha256') or '',
+            expected_sha256=expected_sha,
         )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

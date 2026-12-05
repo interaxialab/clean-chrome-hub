@@ -70,11 +70,16 @@ from core.chrome_engine import (
     load_app_config,
     load_profiles,
     lock_alive,
+    make_pid_lock_path,
     next_free_profile_dir,
     normalize_proxy_url,
     patch_prefs_dict,
     pid_alive,
+    pid_lock_glob,
+    proxy_conflict,
+    read_active_pid_locks,
     read_lock_info,
+    sanitize_app_config,
     resolve_windows_tz,
     save_app_config,
     set_tz,
@@ -371,8 +376,7 @@ class HubApp:
     def _get_home_tz(self):
         if self.cfg.get('home_tz'):
             return self.cfg['home_tz']
-        for lp in (LOCK_ALL, LOCK_PID):
-            meta = read_lock_info(lp)
+        for meta in [read_lock_info(LOCK_ALL)] + read_active_pid_locks():
             if meta and meta.get('orig_tz'):
                 return meta['orig_tz']
         cur = get_current_tz()
@@ -1160,13 +1164,11 @@ class HubApp:
                     f"Откройте его из списка, чтобы войти в Google-аккаунт."
                 )
 
-        tk.Button(
-            bar, text='Создать профиль', command=on_create,
-            bg=THEME['accent'], fg='#ffffff', relief='flat', padx=14, pady=7, font=('Segoe UI', 9, 'bold')
+        OledButton(
+            bar, text='Создать профиль', command=on_create, variant='primary', height=32, padx=12,
         ).pack(side='left')
-        tk.Button(
-            bar, text='Отмена', command=dlg.destroy,
-            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=14, pady=7, font=('Segoe UI', 9)
+        OledButton(
+            bar, text='Отмена', command=dlg.destroy, variant='secondary', height=32, padx=12,
         ).pack(side='right')
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
         dlg.bind('<Return>', lambda _e: on_create())
@@ -1521,24 +1523,20 @@ class HubApp:
             c_row.pack(fill='x', padx=16, pady=(0, 8))
             tk.Label(c_row, text='Открыть VPN-клиент:', bg=THEME['bg'], fg=THEME['muted'], font=('Segoe UI', 8, 'bold')).pack(side='left', padx=(0, 6))
             for cl in clients[:4]:
-                tk.Button(
-                    c_row, text=cl['name'], command=lambda p=cl['path']: launch_vpn_client(p),
-                    bg='#09192e', fg='#38bdf8', relief='flat', padx=8, pady=3, font=('Segoe UI', 8, 'bold')
+                OledButton(
+                    c_row, text=cl['name'], command=lambda p=cl['path']: launch_vpn_client(p), variant='accent_soft', height=28, padx=12, font=('Segoe UI', 8, 'bold'),
                 ).pack(side='left', padx=(0, 5))
 
         bar = tk.Frame(dlg, bg=THEME['bg'])
         bar.pack(fill='x', padx=16, pady=(0, 14))
-        tk.Button(
-            bar, text='Обновить адаптеры', command=fill_status,
-            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=12, pady=6, font=('Segoe UI', 9)
+        OledButton(
+            bar, text='Обновить адаптеры', command=fill_status, variant='secondary', height=32, padx=12,
         ).pack(side='left')
-        tk.Button(
-            bar, text='Параметры VPN Windows', command=open_windows_vpn_settings,
-            bg=THEME['btn_alt'], fg=THEME['muted'], relief='flat', padx=12, pady=6, font=('Segoe UI', 9)
+        OledButton(
+            bar, text='Параметры VPN Windows', command=open_windows_vpn_settings, variant='ghost', height=32, padx=12,
         ).pack(side='left', padx=(8, 0))
-        tk.Button(
-            bar, text='Закрыть', command=dlg.destroy,
-            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=14, pady=6, font=('Segoe UI', 9)
+        OledButton(
+            bar, text='Закрыть', command=dlg.destroy, variant='secondary', height=32, padx=12,
         ).pack(side='right')
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
@@ -1636,16 +1634,14 @@ class HubApp:
             add_var.set('')
             render_apps()
 
-        tk.Button(
-            add_row, text='+ Добавить .exe', command=on_add_exe,
-            bg=THEME['accent'], fg='#ffffff', relief='flat', padx=10, pady=4, font=('Segoe UI', 9, 'bold')
+        OledButton(
+            add_row, text='+ Добавить .exe', command=on_add_exe, variant='primary', height=32, padx=12,
         ).pack(side='right')
 
         bar = tk.Frame(dlg, bg=THEME['bg'])
         bar.pack(fill='x', padx=16, pady=(0, 14))
-        tk.Button(
-            bar, text='Закрыть', command=dlg.destroy,
-            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=16, pady=6, font=('Segoe UI', 9)
+        OledButton(
+            bar, text='Закрыть', command=dlg.destroy, variant='secondary', height=32, padx=12,
         ).pack(side='right')
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
@@ -1759,17 +1755,14 @@ class HubApp:
 
         bar = tk.Frame(dlg, bg=THEME['bg'])
         bar.pack(fill='x', padx=16, pady=(0, 14))
-        tk.Button(
-            bar, text='Восстановить выбранный', command=on_restore,
-            bg='#1c7c38', fg='#ffffff', relief='flat', padx=12, pady=6, font=('Segoe UI', 9, 'bold')
+        OledButton(
+            bar, text='Восстановить выбранный', command=on_restore, variant='emerald', height=32, padx=12,
         ).pack(side='left')
-        tk.Button(
-            bar, text='Удалить навсегда', command=on_perm_delete,
-            bg='#3d0c12', fg='#ffb4b4', relief='flat', padx=12, pady=6, font=('Segoe UI', 9)
+        OledButton(
+            bar, text='Удалить навсегда', command=on_perm_delete, variant='danger', height=32, padx=12,
         ).pack(side='left', padx=(8, 0))
-        tk.Button(
-            bar, text='Закрыть', command=dlg.destroy,
-            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=14, pady=6, font=('Segoe UI', 9)
+        OledButton(
+            bar, text='Закрыть', command=dlg.destroy, variant='secondary', height=32, padx=12,
         ).pack(side='right')
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
@@ -1838,13 +1831,11 @@ class HubApp:
             dlg.destroy()
             self._prepare_fresh_ip_then(lambda st, cur_ip: self._do_launch_selected(row, st, cur_ip, start_url=u))
 
-        tk.Button(
-            bar, text='Открыть в выбранном профиле', command=on_go,
-            bg=THEME['accent'], fg='#ffffff', relief='flat', padx=14, pady=7, font=('Segoe UI', 9, 'bold')
+        OledButton(
+            bar, text='Открыть в выбранном профиле', command=on_go, variant='primary', height=32, padx=12,
         ).pack(side='left')
-        tk.Button(
-            bar, text='Отмена', command=dlg.destroy,
-            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=14, pady=7, font=('Segoe UI', 9)
+        OledButton(
+            bar, text='Отмена', command=dlg.destroy, variant='secondary', height=32, padx=12,
         ).pack(side='right')
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
         dlg.bind('<Return>', lambda _e: on_go())
@@ -1858,9 +1849,10 @@ class HubApp:
             home_tz = tz
 
         meta_all = read_lock_info(LOCK_ALL)
-        meta_pid = read_lock_info(LOCK_PID)
+        pid_metas = read_active_pid_locks()
+        meta_pid = pid_metas[0] if pid_metas else None
         leg_all = lock_alive(LEGACY_LOCK_ALL)
-        leg_pid = lock_alive(LEGACY_LOCK_PID)
+        leg_pid = False
 
         extra = []
         if meta_all or leg_all:
@@ -2551,13 +2543,11 @@ class HubApp:
 
         bar = tk.Frame(win, bg=THEME['bg'])
         bar.pack(fill='x', padx=14, pady=(0, 14))
-        tk.Button(
-            bar, text='Открыть чат в Telegram', command=self.open_telegram_chat,
-            bg='#082330', fg='#38bdf8', relief='flat', padx=14, pady=6, font=('Segoe UI', 9, 'bold')
+        OledButton(
+            bar, text='Открыть чат в Telegram', command=self.open_telegram_chat, variant='accent_soft', height=32, padx=12,
         ).pack(side='left')
-        tk.Button(
-            bar, text='Закрыть', command=win.destroy,
-            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=16, pady=6, font=('Segoe UI', 9, 'bold')
+        OledButton(
+            bar, text='Закрыть', command=win.destroy, variant='secondary', height=32, padx=12,
         ).pack(side='right')
         win.bind('<Escape>', lambda _e: win.destroy())
 
@@ -2691,14 +2681,12 @@ class HubApp:
 
             threading.Thread(target=worker, daemon=True).start()
 
-        upd_btn = tk.Button(
-            bar, text='Скачать и установить', command=start_update,
-            bg='#1c7c38', fg='#ffffff', relief='flat', padx=14, pady=7, font=('Segoe UI', 9, 'bold')
+        upd_btn = OledButton(
+            bar, text='Скачать и установить', command=start_update, variant='emerald', height=32, padx=12,
         )
         upd_btn.pack(side='left')
-        close_btn = tk.Button(
-            bar, text='Позже', command=dlg.destroy,
-            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=14, pady=7, font=('Segoe UI', 9)
+        close_btn = OledButton(
+            bar, text='Позже', command=dlg.destroy, variant='secondary', height=32, padx=12,
         )
         close_btn.pack(side='right')
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
@@ -2803,11 +2791,19 @@ class HubApp:
 
     def _spawn_watcher(
         self, mode, orig_tz, reg, chrome_exe, clean_dir, chrome_args, expected_ip,
-        orig_geoid=None, target_geoid=None, watch_dir_token=''
+        orig_geoid=None, target_geoid=None, watch_dir_token='', proxy=''
     ):
         write_watcher()
-        my_lock = LOCK_ALL if mode == 'all' else LOCK_PID
-        peer_locks = [LOCK_PID, LEGACY_LOCK_PID] if mode == 'all' else [LOCK_ALL, LEGACY_LOCK_ALL]
+        token = watch_dir_token or 'AI_Isolated_Session'
+        # Каждый Сейф/изолированная сессия получает СВОЙ lock: пояс/GeoID возвращаются,
+        # только когда закрыт последний браузер Хаба (glob-шаблон проверяется в момент выхода).
+        pid_peers = [pid_lock_glob(), LOCK_PID, LEGACY_LOCK_PID]
+        if mode == 'all':
+            my_lock = LOCK_ALL
+            peer_locks = pid_peers
+        else:
+            my_lock = make_pid_lock_path(token)
+            peer_locks = [LOCK_ALL, LEGACY_LOCK_ALL] + pid_peers
         job_path = os.path.join(TEMP_DIR, f'clean_chrome_job_{mode}_{int(time.time() * 1000)}.json')
         job = {
             'mode': mode,
@@ -2818,8 +2814,9 @@ class HubApp:
             'recovery_path': RECOVERY_PATH,
             'chrome_exe': chrome_exe,
             'clean_dir': clean_dir,
-            'watch_dir_token': watch_dir_token or 'AI_Isolated_Session',
+            'watch_dir_token': token,
             'chrome_args': chrome_args,
+            'proxy': proxy or '',
             'kill_switch': bool(self.kill_switch_var.get()),
             'expected_ip': expected_ip if _valid_ip_str(expected_ip) else '',
             'expected_country': (self.ip_state or {}).get('ipinfo_country', reg['country']),
@@ -2878,7 +2875,17 @@ class HubApp:
             return
         is_vault = bool(row.get('is_vault'))
         prof_meta = self._get_profile_meta(row['dir'])
-        custom_proxy = (prof_meta.get('proxy_url') or '').strip()
+        try:
+            # Повторная нормализация (fail-closed): невалидный прокси из импорта/старого конфига
+            # Chrome проигнорировал бы и молча пошёл в сеть напрямую с реальным IP.
+            custom_proxy = normalize_proxy_url(prof_meta.get('proxy_url'))
+        except ValueError as e:
+            messagebox.showerror(
+                'Некорректный прокси профиля',
+                f"У профиля «{row['name']}» задан некорректный прокси:\n{prof_meta.get('proxy_url')}\n\n{e}\n\n"
+                f"Запуск отменён, чтобы не открыть профиль с реальным IP. Исправьте прокси в «Метка / прокси»."
+            )
+            return
         gw = None if custom_proxy else self._ensure_vpn_gateway()
         effective_proxy = custom_proxy or (gw.proxy_url if (gw and gw.is_running) else '')
         use_proxy = bool(effective_proxy)
@@ -2911,6 +2918,12 @@ class HubApp:
         )
 
         if is_vault:
+            vault_token = row.get('vault_id') or row['dir']
+            same_vault = [m for m in read_active_pid_locks() if m.get('token') == vault_token]
+            if same_vault and proxy_conflict(same_vault[0], effective_proxy):
+                if not self._confirm_proxy_restart(row, same_vault[0], effective_proxy):
+                    return
+                kill_pids(get_running_chrome_pids(exclude_iso=False, match_token=vault_token))
             orig_tz, orig_geo, target_geo = self._apply_region_os_state(reg)
             harden_user_data(
                 chrome_exe, row['user_data_dir'], target_profile='Default',
@@ -2918,7 +2931,8 @@ class HubApp:
             )
             self._spawn_watcher(
                 'pid', orig_tz, reg, chrome_exe, '', args, cur_ip,
-                orig_geoid=orig_geo, target_geoid=target_geo, watch_dir_token=row.get('vault_id') or row['dir']
+                orig_geoid=orig_geo, target_geoid=target_geo, watch_dir_token=vault_token,
+                proxy=effective_proxy,
             )
             self.root.after(1000, self.refresh_tz_label)
             self._refresh_protection_layers()
@@ -2936,7 +2950,20 @@ class HubApp:
                     f'Предыдущий Chrome закрыт для защиты. Нажмите «Открыть профиль» ещё раз для запуска под новым регионом.'
                 )
                 return
-            subprocess.Popen([chrome_exe] + args)
+            if not proxy_conflict(active_meta, effective_proxy):
+                subprocess.Popen([chrome_exe] + args)
+                return
+            # Chrome уже открыт Хабом с ДРУГИМ прокси: новый --proxy-server будет проигнорирован,
+            # и профиль молча пойдёт через чужой прокси (или напрямую). Только полный перезапуск.
+            if not self._confirm_proxy_restart(row, active_meta, effective_proxy):
+                return
+            kill_pids(get_running_chrome_pids(exclude_iso=True))
+            # Ждём завершения старого watcher: иначе он удалит НОВЫЙ LOCK_ALL и вернёт родной
+            # часовой пояс уже после запуска нового Chrome под VPN.
+            self._set_launch_buttons_state(False)
+            self._relaunch_when_lock_free(
+                LOCK_ALL, lambda: self._do_launch_selected(row, st, cur_ip, start_url=start_url)
+            )
             return
 
         running = get_running_chrome_pids(exclude_iso=True)
@@ -2953,10 +2980,41 @@ class HubApp:
         harden_user_data(chrome_exe, USER_DATA_DIR, region=reg, doh_enabled=bool(self.doh_var.get()))
         self._spawn_watcher(
             'all', orig_tz, reg, chrome_exe, '', args, cur_ip,
-            orig_geoid=orig_geo, target_geoid=target_geo
+            orig_geoid=orig_geo, target_geoid=target_geo, proxy=effective_proxy,
         )
         self.root.after(1000, self.refresh_tz_label)
         self._refresh_protection_layers()
+
+    def _relaunch_when_lock_free(self, lock_path, callback, timeout_s=15.0):
+        deadline = time.time() + timeout_s
+
+        def poll():
+            if lock_alive(lock_path) and time.time() < deadline:
+                self.root.after(300, poll)
+                return
+            self._set_launch_buttons_state(True)
+            if lock_alive(lock_path):
+                messagebox.showwarning(
+                    'Перезапуск Chrome',
+                    'Предыдущий Chrome ещё завершается. Подождите несколько секунд и нажмите «Открыть профиль» ещё раз.'
+                )
+                return
+            callback()
+
+        self.root.after(300, poll)
+
+    def _confirm_proxy_restart(self, row, active_meta, new_proxy):
+        def _fmt(px):
+            return px or 'напрямую (без прокси)'
+        old_px = active_meta.get('proxy') if 'proxy' in active_meta else 'неизвестно (запущен старой версией Хаба)'
+        return messagebox.askyesno(
+            'Chrome уже открыт с другим прокси',
+            f"Chrome уже запущен Хабом через: {_fmt(old_px)}.\n"
+            f"Профилю «{row['name']}» нужен: {_fmt(new_proxy)}.\n\n"
+            f"Прокси Chrome действует на ВЕСЬ процесс браузера: если открыть профиль сейчас, он пойдёт "
+            f"через чужой прокси (возможна утечка реального IP или смена страны аккаунта).\n\n"
+            f"Закрыть открытые окна этого Chrome и перезапустить с правильным прокси?"
+        )
 
     def launch_isolated(self):
         self._prepare_fresh_ip_then(lambda st, cur_ip: self._do_launch_isolated(st, cur_ip))
@@ -2992,7 +3050,8 @@ class HubApp:
         args.append('https://one.google.com/about/google-ai-plans/')
         self._spawn_watcher(
             'pid', orig_tz, reg, chrome_exe, ISO_DIR, args, cur_ip,
-            orig_geoid=orig_geo, target_geoid=target_geo, watch_dir_token='AI_Isolated_Session'
+            orig_geoid=orig_geo, target_geoid=target_geo, watch_dir_token='AI_Isolated_Session',
+            proxy=gw.proxy_url if use_proxy else '',
         )
         self.root.after(1000, self.refresh_tz_label)
         self._refresh_protection_layers()
@@ -3054,16 +3113,14 @@ class HubApp:
             confirmed[0] = False
             dlg.destroy()
 
-        ok_btn = tk.Button(
-            bar, text=confirm_label, command=on_confirm, state='disabled',
-            bg=accent_bg, fg=accent_fg, disabledforeground='#48484a',
-            relief='flat', padx=14, pady=8, font=('Segoe UI', 9, 'bold')
+        ok_btn = OledButton(
+            bar, text=confirm_label, command=on_confirm, variant='danger', height=32, padx=12,
         )
+        ok_btn.config(state='disabled')
         ok_btn.pack(side='left')
 
-        tk.Button(
-            bar, text='Отмена', command=on_cancel,
-            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=16, pady=8, font=('Segoe UI', 9)
+        OledButton(
+            bar, text='Отмена', command=on_cancel, variant='secondary', height=32, padx=12,
         ).pack(side='right')
 
         dlg.bind('<Escape>', lambda _e: on_cancel())

@@ -50,7 +50,7 @@
 - `USER_DATA_DIR`: `%LOCALAPPDATA%\Google\Chrome\User Data`
 - `ISO_DIR`: `%LOCALAPPDATA%\Google\Chrome\AI_Isolated_Session`
 - `CONFIG_DIR`: `%LOCALAPPDATA%\CleanChromeHub\` (`config.json`, `timezone_recovery.json`, `shield_backup.json`, `events.log`, `vaults\`, `trash\`, `backup_prev\`)
-- `WATCH_PY`: `%TEMP%\clean_chrome_watch.py` + lock-файлы `clean_chrome_tz_all.pid` / `clean_chrome_tz_pid.pid`
+- `WATCH_PY`: `%TEMP%\clean_chrome_watch.py` + lock-файлы `clean_chrome_tz_all.pid` (основной Chrome) и **уникальный на каждый Сейф/изолированную сессию** `clean_chrome_tz_pid_<token>_<id>.pid` (`make_pid_lock_path`); старый общий `clean_chrome_tz_pid.pid` только читается для совместимости. В lock пишется `proxy` — Хаб не откроет профиль в уже запущенном Chrome с другим прокси (`proxy_conflict`).
 
 ---
 

@@ -136,6 +136,7 @@ def recover_after_crash(recovery_path, watcher_alive_fn=None):
 
 # === Нативный системный трей Windows (Shell_NotifyIconW, 0 внешних зависимостей) ===
 WM_DESTROY = 0x0002
+WM_CLOSE = 0x0010
 WM_COMMAND = 0x0111
 WM_USER = 0x0400
 WM_TRAYICON = WM_USER + 20
@@ -195,6 +196,62 @@ if sys.platform == 'win32':
         ]
 
 
+def _tray_apis():
+    """Приватные WinDLL-экземпляры с корректными argtypes/restype (64-bit HANDLE/HINSTANCE
+    не обрезаются до c_int, глобальный ctypes.windll не мутируется)."""
+    user32 = ctypes.WinDLL('user32', use_last_error=True)
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    shell32 = ctypes.WinDLL('shell32', use_last_error=True)
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.DefWindowProcW.restype = LRESULT
+    user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+    user32.RegisterClassW.restype = wintypes.ATOM
+    user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    user32.UnregisterClassW.restype = wintypes.BOOL
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.restype = wintypes.BOOL
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+    user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    ]
+    user32.LoadImageW.restype = wintypes.HANDLE
+    user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPVOID]
+    user32.LoadIconW.restype = wintypes.HICON
+    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    user32.DestroyIcon.restype = wintypes.BOOL
+    user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterWindowMessageW.restype = wintypes.UINT
+    user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    user32.GetMessageW.restype = wintypes.BOOL
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.restype = LRESULT
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.CreatePopupMenu.restype = wintypes.HMENU
+    user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+    user32.AppendMenuW.restype = wintypes.BOOL
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.TrackPopupMenu.argtypes = [
+        wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND, wintypes.LPVOID,
+    ]
+    user32.TrackPopupMenu.restype = ctypes.c_int
+    user32.DestroyMenu.argtypes = [wintypes.HMENU]
+    user32.DestroyMenu.restype = wintypes.BOOL
+    shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+    shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+    return user32, kernel32, shell32
+
+
 class Win32TrayIcon:
     """Лёгкий значок в системном трее Windows без сторонних библиотек."""
 
@@ -208,6 +265,7 @@ class Win32TrayIcon:
         self._thread = None
         self._running = False
         self._wndproc_ref = None
+        self._apis = None
 
     def start(self):
         if sys.platform != 'win32' or self._running:
@@ -217,69 +275,85 @@ class Win32TrayIcon:
         self._thread.start()
         return True
 
+    def _make_nid(self, hwnd, flags=0):
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = hwnd
+        nid.uID = 1
+        nid.uFlags = flags
+        return nid
+
     def stop(self):
         self._running = False
-        if sys.platform == 'win32' and self._hwnd:
+        hwnd = self._hwnd
+        if sys.platform == 'win32' and hwnd and self._apis:
             try:
-                nid = NOTIFYICONDATAW()
-                nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
-                nid.hWnd = self._hwnd
-                nid.uID = 1
-                ctypes.windll.shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
-                ctypes.windll.user32.PostMessageW(self._hwnd, WM_DESTROY, 0, 0)
+                # WM_CLOSE -> DefWindowProc -> DestroyWindow -> WM_DESTROY -> PostQuitMessage:
+                # окно, класс и иконка освобождаются в потоке трея (finally в _run_loop).
+                self._apis[0].PostMessageW(hwnd, WM_CLOSE, 0, 0)
             except Exception:
                 pass
-            self._hwnd = None
 
     def update_tooltip(self, tooltip):
         self.tooltip = (tooltip or 'Чистый хром')[:120]
-        if sys.platform != 'win32' or not self._hwnd:
+        if sys.platform != 'win32' or not self._hwnd or not self._apis:
             return
         try:
-            nid = NOTIFYICONDATAW()
-            nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
-            nid.hWnd = self._hwnd
-            nid.uID = 1
-            nid.uFlags = NIF_TIP
+            nid = self._make_nid(self._hwnd, NIF_TIP)
             nid.szTip = self.tooltip
-            ctypes.windll.shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+            self._apis[2].Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
         except Exception:
             pass
 
+    def _add_icon(self, hwnd):
+        nid = self._make_nid(hwnd, NIF_MESSAGE | NIF_ICON | NIF_TIP)
+        nid.uCallbackMessage = WM_TRAYICON
+        nid.hIcon = self._hicon
+        nid.szTip = self.tooltip
+        return bool(self._apis[2].Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
+
     def _run_loop(self):
+        hwnd = None
+        hinst = None
+        cls_name = ''
+        icon_from_file = False
         try:
-            user32 = ctypes.windll.user32
-            kernel32 = ctypes.windll.kernel32
-            shell32 = ctypes.windll.shell32
-
-            user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-            user32.DefWindowProcW.restype = LRESULT
-
+            self._apis = _tray_apis()
+            user32, kernel32, shell32 = self._apis
             hinst = kernel32.GetModuleHandleW(None)
             cls_name = f'CleanChromeTray_{os.getpid()}_{int(time.time() * 1000)}'
+            # После перезапуска explorer.exe значок нужно добавить заново
+            taskbar_created = user32.RegisterWindowMessageW('TaskbarCreated')
 
-            def wnd_proc(hwnd, msg, wparam, lparam):
-                if msg == WM_TRAYICON:
-                    if lparam == WM_LBUTTONDBLCLK:
-                        if self.on_open:
-                            self.on_open()
+            def wnd_proc(hwnd_, msg, wparam, lparam):
+                try:
+                    if msg == WM_TRAYICON:
+                        if lparam == WM_LBUTTONDBLCLK:
+                            if self.on_open:
+                                self.on_open()
+                            return 0
+                        if lparam == WM_RBUTTONUP:
+                            self._show_menu(hwnd_)
+                            return 0
+                    elif taskbar_created and msg == taskbar_created:
+                        self._add_icon(hwnd_)
                         return 0
-                    if lparam == WM_RBUTTONUP:
-                        self._show_menu(hwnd)
+                    elif msg == WM_DESTROY:
+                        user32.PostQuitMessage(0)
                         return 0
-                elif msg == WM_DESTROY:
-                    user32.PostQuitMessage(0)
-                    return 0
-                return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+                except Exception:
+                    pass
+                return user32.DefWindowProcW(hwnd_, msg, wparam, lparam)
 
             self._wndproc_ref = WNDPROCTYPE(wnd_proc)
             wc = WNDCLASSW()
             wc.lpfnWndProc = self._wndproc_ref
             wc.hInstance = hinst
             wc.lpszClassName = cls_name
-            user32.RegisterClassW(ctypes.byref(wc))
+            if not user32.RegisterClassW(ctypes.byref(wc)):
+                return
 
-            hwnd = user32.CreateWindowExW(0, cls_name, 'CleanChromeTray', 0, 0, 0, 0, 0, 0, 0, hinst, None)
+            hwnd = user32.CreateWindowExW(0, cls_name, 'CleanChromeTray', 0, 0, 0, 0, 0, None, None, hinst, None)
             if not hwnd:
                 return
             self._hwnd = hwnd
@@ -287,19 +361,11 @@ class Win32TrayIcon:
             hicon = None
             if self.icon_path and os.path.exists(self.icon_path):
                 hicon = user32.LoadImageW(None, self.icon_path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE)
+                icon_from_file = bool(hicon)
             if not hicon:
-                hicon = user32.LoadIconW(None, ctypes.c_void_p(32512))  # IDI_APPLICATION
+                hicon = user32.LoadIconW(None, ctypes.c_void_p(32512))  # IDI_APPLICATION (общий, не освобождается)
             self._hicon = hicon
-
-            nid = NOTIFYICONDATAW()
-            nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
-            nid.hWnd = hwnd
-            nid.uID = 1
-            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
-            nid.uCallbackMessage = WM_TRAYICON
-            nid.hIcon = hicon
-            nid.szTip = self.tooltip
-            shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
+            self._add_icon(hwnd)
 
             msg = wintypes.MSG()
             while self._running and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -309,9 +375,35 @@ class Win32TrayIcon:
             pass
         finally:
             self._running = False
+            apis = self._apis
+            if apis:
+                user32, _k32, shell32 = apis
+                if hwnd:
+                    try:
+                        shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._make_nid(hwnd)))
+                    except Exception:
+                        pass
+                    try:
+                        user32.DestroyWindow(hwnd)  # no-op, если окно уже уничтожено через WM_CLOSE
+                    except Exception:
+                        pass
+                if icon_from_file and self._hicon:
+                    try:
+                        user32.DestroyIcon(self._hicon)
+                    except Exception:
+                        pass
+                if cls_name and hinst:
+                    try:
+                        user32.UnregisterClassW(cls_name, hinst)
+                    except Exception:
+                        pass
+            self._hwnd = None
+            self._hicon = None
 
     def _show_menu(self, hwnd):
-        user32 = ctypes.windll.user32
+        user32 = self._apis[0] if self._apis else None
+        if user32 is None:
+            return
         hmenu = user32.CreatePopupMenu()
         if not hmenu:
             return

@@ -248,6 +248,25 @@ def launch_vpn_client(exe_path):
         return False
 
 
+_HOP_BY_HOP_PREFIXES = (b'proxy-connection:', b'connection:', b'keep-alive:', b'proxy-authorization:')
+
+
+def build_forward_request_head(header_bytes, method, path, version='HTTP/1.1'):
+    """Готовит заголовки plain-HTTP запроса для пересылки на целевой сервер.
+
+    Всегда ставит 'Connection: close': Chrome переиспользует keep-alive соединение с прокси
+    для РАЗНЫХ хостов, а шлюз после первого запроса привязан к одному серверу — без этого
+    следующий запрос (с куками другого сайта) ушёл бы не тому серверу."""
+    lines = header_bytes.split(b'\r\n')
+    out = [f'{method} {path} {version}'.encode('latin-1')]
+    for ln in lines[1:]:
+        if not ln or ln.lower().startswith(_HOP_BY_HOP_PREFIXES):
+            continue
+        out.append(ln)
+    out.append(b'Connection: close')
+    return b'\r\n'.join(out) + b'\r\n\r\n'
+
+
 class VPNGatewayServer:
     """Локальный сокетный HTTP/HTTPS CONNECT-шлюз строго на 127.0.0.1.
     Привязывает каждый исходящий TCP-сокет к индексу TUN/VPN-адаптера (IP_UNICAST_IF)
@@ -280,7 +299,11 @@ class VPNGatewayServer:
         if not is_adapter_up(self.if_index):
             raise RuntimeError(f'VPN-адаптер ({self.adapter_name}) не активен.')
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # На Windows SO_REUSEADDR позволяет другому процессу перехватить тот же порт;
+        # SO_EXCLUSIVEADDRUSE гарантирует, что трафик Chrome получит только этот шлюз.
+        excl = getattr(socket, 'SO_EXCLUSIVEADDRUSE', None)
+        if sys.platform == 'win32' and excl is not None:
+            srv.setsockopt(socket.SOL_SOCKET, excl, 1)
         srv.bind(('127.0.0.1', 0))
         srv.listen(128)
         srv.settimeout(0.5)
@@ -341,12 +364,15 @@ class VPNGatewayServer:
                 return
 
     def _accept_loop(self):
-        while not self._stop.is_set() and self._srv is not None:
+        while not self._stop.is_set():
+            srv = self._srv  # локальная копия: stop() из другого потока обнуляет self._srv
+            if srv is None:
+                break
             try:
-                cli, _addr = self._srv.accept()
+                cli, _addr = srv.accept()
             except socket.timeout:
                 continue
-            except OSError:
+            except (OSError, AttributeError):
                 break
             if not self._tunnel_alive or self._stop.is_set():
                 try:
@@ -471,11 +497,8 @@ class VPNGatewayServer:
                     cli.sendall(b'HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
                     return
                 self._register_sock(rem)
-                hdr_lines = header_bytes.split(b'\r\n')
                 ver = parts[2] if len(parts) > 2 else 'HTTP/1.1'
-                hdr_lines[0] = f'{method} {path} {ver}'.encode('latin-1')
-                hdr_lines = [ln for ln in hdr_lines if not ln.lower().startswith(b'proxy-connection:')]
-                rem.sendall(b'\r\n'.join(hdr_lines) + b'\r\n\r\n' + rest)
+                rem.sendall(build_forward_request_head(header_bytes, method, path, ver) + rest)
                 cli.settimeout(None)
                 self._relay(cli, rem)
         except Exception:

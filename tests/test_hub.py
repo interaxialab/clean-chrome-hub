@@ -621,5 +621,308 @@ class TestCleanChromeHub(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(PROJECT_DIR, fname)), f'Отсутствует {fname}')
 
 
+class TestAuditFixesV141(unittest.TestCase):
+    """Регрессионные тесты на исправления аудита (прокси, lock-файлы, шлюз, апдейтер, Корзина, Win32)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='clean_chrome_audit_')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # --- per-profile прокси
+    def test_proxy_normalization_is_strict(self):
+        from core import chrome_engine as ce
+        self.assertEqual(ce.normalize_proxy_url('socks5h://127.0.0.1:1080'), 'socks5://127.0.0.1:1080')
+        self.assertEqual(ce.normalize_proxy_url('HTTP://Proxy.Local:8080/'), 'http://Proxy.Local:8080')
+        self.assertEqual(ce.normalize_proxy_url('socks5://[::1]:1080'), 'socks5://[::1]:1080')
+        for bad in (
+            'http://user:pass@127.0.0.1:8080',   # Chrome игнорирует логин/пароль
+            'http://127.0.0.1:8080;https=direct', # инъекция правил прокси
+            'http://a,b:1',
+            'socks5://127.0.0.1',                 # без порта
+            'http://127.0.0.1:70000',             # порт вне диапазона
+            'ftp://127.0.0.1:21',
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                ce.normalize_proxy_url(bad)
+
+    def test_proxy_conflict_detection(self):
+        from core import chrome_engine as ce
+        self.assertFalse(ce.proxy_conflict(None, 'socks5://127.0.0.1:1080'))
+        self.assertFalse(ce.proxy_conflict({'proxy': 'socks5://127.0.0.1:1080'}, 'SOCKS5://127.0.0.1:1080'))
+        self.assertTrue(ce.proxy_conflict({'proxy': ''}, 'socks5://127.0.0.1:1080'))
+        self.assertTrue(ce.proxy_conflict({'proxy': 'http://127.0.0.1:5000'}, ''))
+        # lock старой версии без поля proxy -> конфликт (fail-closed)
+        self.assertTrue(ce.proxy_conflict({'pid': 1}, ''))
+        self.assertIn("'proxy': job.get('proxy', '')", ce.WATCHER_SOURCE)
+
+    # --- lock-файлы watcher
+    def _load_watcher_helpers(self):
+        from core import chrome_engine as ce
+        src = ce.WATCHER_SOURCE.split('job_path = sys.argv[1]')[0]
+        ns = {}
+        exec(compile(src, 'watcher_helpers', 'exec'), ns)
+        return ns
+
+    def test_pid_locks_are_unique_and_peer_glob_excludes_self(self):
+        import subprocess
+        import sys
+        from core import chrome_engine as ce
+        a = ce.make_pid_lock_path('vault_ab12cd34', temp_dir=self.tmp)
+        b = ce.make_pid_lock_path('vault_ab12cd34', temp_dir=self.tmp)
+        self.assertNotEqual(a, b)
+        self.assertTrue(os.path.basename(a).startswith(ce.PID_LOCK_PREFIX))
+        evil = ce.make_pid_lock_path('..\\..\\x y', temp_dir=self.tmp)
+        self.assertEqual(os.path.dirname(evil), self.tmp)
+
+        dead = subprocess.Popen([sys.executable, '-c', 'pass'])
+        dead.wait()
+        with open(a, 'w', encoding='utf-8') as f:
+            lock_meta = {'proxy': ''}
+            lock_meta['token'] = os.path.basename(a)[len(ce.PID_LOCK_PREFIX):].rsplit('_', 1)[0]
+            f.write(f"{os.getpid()}\n{json.dumps(lock_meta)}\n")
+        with open(b, 'w', encoding='utf-8') as f:
+            f.write(f'{dead.pid}\n')
+        active = ce.read_active_pid_locks(temp_dir=self.tmp)
+        self.assertEqual([m['lock_path'] for m in active], [a])
+        self.assertEqual(active[0]['token'], 'vault_ab12cd34')
+
+        helpers = self._load_watcher_helpers()
+        pattern = ce.pid_lock_glob(self.tmp)
+        # Свой lock не считается «соседом»: иначе пояс не вернулся бы никогда
+        self.assertFalse(helpers['peer_lock_alive']([pattern], exclude=a))
+        # Живой lock другого Сейфа блокирует преждевременный возврат родного пояса
+        self.assertTrue(helpers['peer_lock_alive']([pattern], exclude=b))
+
+    # --- конфигурация
+    def test_config_sanitization_of_types(self):
+        from core import backup_manager, chrome_engine as ce
+        cfg_p = os.path.join(self.tmp, 'config.json')
+        with open(cfg_p, 'w', encoding='utf-8') as f:
+            json.dump({
+                'kill_switch': 'false', 'vpn_guard': 0, 'chrome_doh': 'yes',
+                'home_geoid': 'abc', 'home_tz': 'Tokyo Standard Time"; calc', 'region_mode': 'jp',
+                'profile_meta': {'Profile 1': {'color': 'blue'}, 'Profile 2': 'junk'},
+                'ai_guard_apps': ['not', 'a', 'dict'],
+            }, f)
+        cfg = ce.load_app_config(cfg_p)
+        self.assertIs(cfg['kill_switch'], False)
+        self.assertIs(cfg['vpn_guard'], False)
+        self.assertIs(cfg['chrome_doh'], True)
+        self.assertIsNone(cfg['home_geoid'])
+        self.assertEqual(cfg['home_tz'], '')
+        self.assertEqual(cfg['region_mode'], 'JP')
+        self.assertEqual(list(cfg['profile_meta']), ['Profile 1'])
+        self.assertIn('ChatGPT.exe', cfg['ai_guard_apps'])
+
+        imp_p = os.path.join(self.tmp, 'import.json')
+        with open(imp_p, 'w', encoding='utf-8') as f:
+            json.dump({'kill_switch': 'false', 'home_geoid': '122', 'region_mode': 'nonsense'}, f)
+        merged = backup_manager.import_settings_json(imp_p, ce.load_app_config(os.path.join(self.tmp, 'none.json')))
+        self.assertIs(merged['kill_switch'], False)
+        self.assertEqual(merged['home_geoid'], 122)
+        self.assertEqual(merged['region_mode'], 'AUTO')
+
+    def test_create_profile_writes_local_state_atomically(self):
+        from core import chrome_engine as ce
+        ud = os.path.join(self.tmp, 'User Data')
+        os.makedirs(ud)
+        with open(os.path.join(ud, 'Local State'), 'w', encoding='utf-8') as f:
+            json.dump({'profile': {'info_cache': {'Default': {'name': 'Main'}}}}, f)
+        ce.create_new_profile_dir('Новый', user_data_dir=ud)
+        with open(os.path.join(ud, 'Local State'), 'r', encoding='utf-8') as f:
+            ls = json.load(f)
+        self.assertEqual(set(ls['profile']['info_cache']), {'Default', 'Profile 1'})
+        self.assertFalse(os.path.exists(os.path.join(ud, 'Local State.tmp')))
+
+    # --- VPN-шлюз
+    def test_gateway_forward_head_forces_connection_close(self):
+        from core import win_net
+        head = (
+            b'GET http://a.example/x HTTP/1.1\r\nHost: a.example\r\nProxy-Connection: keep-alive\r\n'
+            b'Connection: keep-alive\r\nKeep-Alive: timeout=5\r\nCookie: sid=1'
+        )
+        out = win_net.build_forward_request_head(head, 'GET', '/x', 'HTTP/1.1')
+        self.assertTrue(out.startswith(b'GET /x HTTP/1.1\r\n'))
+        self.assertTrue(out.endswith(b'\r\n\r\n'))
+        low = out.lower()
+        self.assertEqual(low.count(b'connection:'), 1)
+        self.assertIn(b'Connection: close\r\n', out)
+        self.assertNotIn(b'keep-alive', low)
+        self.assertIn(b'Host: a.example', out)
+        self.assertIn(b'Cookie: sid=1', out)
+
+    def test_gateway_port_is_exclusive_and_stops_cleanly(self):
+        import socket
+        import sys
+        from core import win_net
+        adapters = win_net.list_active_adapters()
+        if sys.platform != 'win32' or not adapters:
+            self.skipTest('Нет активного сетевого адаптера Windows')
+        gw = win_net.VPNGatewayServer(if_index=adapters[0]['if_index'], adapter_name='ExclTest')
+        gw.start()
+        try:
+            hijack = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                hijack.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                with self.assertRaises(OSError):
+                    hijack.bind(('127.0.0.1', gw.port))
+            finally:
+                hijack.close()
+        finally:
+            gw.stop()
+        gw._accept_thread.join(3)
+        self.assertFalse(gw._accept_thread.is_alive())
+
+    # --- апдейтер
+    def test_updater_requires_sha256_and_https_github(self):
+        from core import updater
+        good = {'zip_url': 'https://github.com/o/r/releases/download/v1/CleanChrome_Setup.zip',
+                'expected_sha256': 'a' * 64}
+        self.assertEqual(updater.validate_update_info(good)[1], 'A' * 64)
+        for bad in (
+            dict(good, expected_sha256=''),
+            dict(good, expected_sha256='xyz'),
+            dict(good, zip_url='http://github.com/o/r/x.zip'),
+            dict(good, zip_url='https://evil.example/x.zip'),
+            dict(good, zip_url=''),
+        ):
+            with self.assertRaises(RuntimeError):
+                updater.validate_update_info(bad)
+        self.assertEqual(updater.safe_asset_filename('..\\..\\evil.bat'), 'evil.bat.zip')
+        self.assertEqual(updater.safe_asset_filename('CleanChrome_v1.4.1_Setup.zip'), 'CleanChrome_v1.4.1_Setup.zip')
+
+    def test_updater_rollback_removes_newly_created_files(self):
+        from unittest import mock
+        from core import updater
+        zp = os.path.join(self.tmp, 'upd.zip')
+        with zipfile.ZipFile(zp, 'w') as zf:
+            zf.writestr('pkg/hub.py', 'print(1)\n')
+            zf.writestr('pkg/core/zz_new_module.py', 'X = 1\n')
+        target = os.path.join(self.tmp, 'app')
+        real_copy = shutil.copy2
+        calls = {'n': 0}
+
+        def flaky_copy(src, dst, *a, **kw):
+            calls['n'] += 1
+            if calls['n'] == 2:
+                raise OSError('disk full (test)')
+            return real_copy(src, dst, *a, **kw)
+
+        with mock.patch.object(updater.shutil, 'copy2', side_effect=flaky_copy):
+            with self.assertRaises(OSError):
+                updater.apply_update_from_zip(zp, target_dir=target, backup_dir=os.path.join(self.tmp, 'bk'))
+        self.assertFalse(os.path.exists(os.path.join(target, 'hub.py')))
+        self.assertFalse(os.path.exists(os.path.join(target, 'core', 'zz_new_module.py')))
+
+    # --- Корзина и бэкапы
+    def test_trash_rejects_path_traversal_ids(self):
+        from core import vault_trash
+        trash = os.path.join(self.tmp, 'trash')
+        victim = os.path.join(self.tmp, 'victim')
+        os.makedirs(trash)
+        os.makedirs(victim)
+        for bad in ('..\\victim', '../victim', victim, '', None):
+            with self.assertRaises(ValueError):
+                vault_trash.restore_trash_item(trash, bad)
+            self.assertFalse(vault_trash.delete_trash_item_permanently(trash, bad))
+        self.assertTrue(os.path.isdir(victim))
+
+    def test_restore_zip_rejects_zip_bomb(self):
+        from core import backup_manager
+        zp = os.path.join(self.tmp, 'bomb.zip')
+        with zipfile.ZipFile(zp, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('profile_data/Default/Bookmarks', b'\0' * (4 * 1024 * 1024))
+        vaults = os.path.join(self.tmp, 'vaults')
+        with self.assertRaises(RuntimeError):
+            backup_manager.restore_profile_from_zip(zp, vaults)
+        self.assertEqual([d for d in os.listdir(vaults) if d.startswith('vault_')], [])
+
+    # --- журнал событий и фоновые потоки
+    def test_event_log_is_thread_safe(self):
+        import threading
+        from core import event_log
+        el = event_log.EventLog(os.path.join(self.tmp, 'events.log'), max_entries=500)
+
+        def worker(n):
+            for i in range(15):
+                el.record('t', f'{n}-{i}')
+
+        threads = [threading.Thread(target=worker, args=(n,)) for n in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(el.read_recent(1000)), 90)
+
+    def test_ai_guard_thread_survives_exceptions(self):
+        import time
+        from unittest import mock
+        from core import ai_guard
+        calls = {'n': 0}
+
+        def flaky_snapshot():
+            calls['n'] += 1
+            if calls['n'] in (2, 3):
+                raise OSError('snapshot failed (test)')
+            return []  # никаких реальных процессов: тест ничего не завершает
+
+        with mock.patch.object(ai_guard, 'snapshot_processes', side_effect=flaky_snapshot):
+            g = ai_guard.AIAppGuard(is_vpn_safe_fn=lambda: False, poll_interval=0.01)
+            g.set_enabled(True)
+            g.start()
+            try:
+                deadline = time.time() + 3
+                while calls['n'] < 6 and time.time() < deadline:
+                    time.sleep(0.02)
+            finally:
+                g.stop()
+                g._thread.join(2)
+        self.assertGreaterEqual(calls['n'], 6)
+
+    def test_win32_modules_do_not_mutate_global_windll(self):
+        import ctypes
+        import sys
+        if sys.platform != 'win32':
+            self.skipTest('Только Windows')
+        from core import ai_guard, privacy_shield, win_proc
+        ai_guard.snapshot_processes()
+        g = win_proc.SingleInstanceGuard(f'Local\\CleanChromeHub_TestMutex2_{os.getpid()}')
+        try:
+            self.assertTrue(g.acquire())
+        finally:
+            g.release()
+        privacy_shield.get_service_state('lfsvc')  # read-only опрос
+        k32 = ctypes.windll.kernel32
+        self.assertIs(k32.CreateToolhelp32Snapshot.restype, ctypes.c_int)
+        self.assertIsNone(k32.CreateMutexW.argtypes)
+        self.assertIsNone(ctypes.windll.advapi32.OpenSCManagerW.argtypes)
+
+    def test_tray_icon_stops_and_releases_thread(self):
+        import sys
+        import time
+        if sys.platform != 'win32':
+            self.skipTest('Только Windows')
+        from core import win_system
+        tray = win_system.Win32TrayIcon(None, 'CleanChrome test', lambda: [], None)
+        self.assertTrue(tray.start())
+        deadline = time.time() + 3
+        while not tray._hwnd and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(tray._hwnd)
+        tray.stop()
+        tray._thread.join(3)
+        self.assertFalse(tray._thread.is_alive())
+        self.assertIsNone(tray._hwnd)
+
+    # --- UI
+    def test_modal_dialogs_use_oled_buttons(self):
+        with open(HUB_PATH, 'r', encoding='utf-8') as f:
+            src = f.read()
+        # Единственный допустимый tk.Button — цветные свотчи меток (динамический bg)
+        self.assertEqual(src.count('tk.Button('), 1)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
