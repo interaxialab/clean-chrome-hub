@@ -1,0 +1,2 @@
+# .bat must be CRLF in every checkout (cmd.exe), regardless of core.autocrlf
+*.bat text eol=crlf
