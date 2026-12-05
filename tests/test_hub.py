@@ -2065,7 +2065,7 @@ class TestVisualsAndSeasonalTheme(unittest.TestCase):
             if started:
                 self.assertTrue(overlay.running)
                 self.assertIsNotNone(overlay.win)
-                self.assertEqual(overlay.win.attributes('-transparentcolor'), ui_seasonal.SNOW_KEY_COLOR)
+                self.assertEqual(str(overlay.win.attributes('-transparentcolor')), ui_seasonal.SNOW_KEY_COLOR)  # Tk 9 возвращает Tcl-объект цвета
                 overlay._tick()  # окно спрятано (withdrawn) — оверлей на паузе и скрыт
                 self.assertFalse(overlay._visible)
             overlay.stop()
