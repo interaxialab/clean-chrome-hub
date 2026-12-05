@@ -76,6 +76,8 @@ from core.chrome_engine import (
     make_pid_lock_path,
     next_free_profile_dir,
     normalize_proxy_url,
+    build_proxy_launch_args,
+    parse_windows_proxy_settings,
     patch_prefs_dict,
     pid_alive,
     pid_lock_glob,
@@ -215,6 +217,7 @@ from core.win_net import (
     close_doh_sessions,
     detect_vpn_clients,
     get_best_vpn_adapter,
+    read_windows_system_proxy,
     launch_vpn_client,
     list_vpn_adapters,
     open_windows_vpn_settings,
@@ -3188,7 +3191,25 @@ class HubApp:
                 return custom, True
         if self.vpn_guard_var.get() and self.vpn_gateway and self.vpn_gateway.is_running:
             return self.vpn_gateway.proxy_url, False
+        sys_px = self._pinned_system_proxy()
+        if sys_px:
+            return sys_px, True
         return '', False
+
+    def _pinned_system_proxy(self):
+        """L1: системный прокси Windows (v2rayN / Clash / Hiddify без TUN) для явного --proxy-server.
+
+        Закреплённый прокси не даёт открытому Chrome молча уйти на прямой IP, когда VPN-клиент
+        выключает системный прокси (fail-closed: ERR_PROXY_CONNECTION_FAILED). '' — если VPN Guard
+        сам поднимет шлюз по TUN-адаптеру, системный прокси выключен или задан PAC-скриптом."""
+        try:
+            if self.vpn_guard_var.get() and (
+                (self.vpn_gateway and self.vpn_gateway.is_running) or get_best_vpn_adapter()
+            ):
+                return ''
+            return parse_windows_proxy_settings(read_windows_system_proxy())
+        except Exception:
+            return ''
 
     def _prepare_fresh_ip_then(self, callback, proxy='', is_custom_proxy=False):
         if self._launching:
@@ -3326,7 +3347,8 @@ class HubApp:
             )
             return
 
-        active_proxy_geo = proxy_geo if custom_proxy else None
+        sys_proxy = '' if custom_proxy else self._pinned_system_proxy()
+        active_proxy_geo = proxy_geo if (custom_proxy or sys_proxy) else None
         if custom_proxy and active_proxy_geo is None:
             if not messagebox.askyesno(
                 'Прокси профиля не отвечает',
@@ -3345,8 +3367,8 @@ class HubApp:
         reg, _ = self._resolve_target_region(st, proxy_geo=active_proxy_geo)
         if not self._confirm_bound_country(row, reg):
             return
-        gw = None if custom_proxy else self._ensure_vpn_gateway()
-        effective_proxy = custom_proxy or (gw.proxy_url if (gw and gw.is_running) else '')
+        gw = None if (custom_proxy or sys_proxy) else self._ensure_vpn_gateway()
+        effective_proxy = custom_proxy or sys_proxy or (gw.proxy_url if (gw and gw.is_running) else '')
         use_proxy = bool(effective_proxy)
         expected_country = (
             (active_proxy_geo.get('country') if active_proxy_geo else '')
@@ -3372,12 +3394,12 @@ class HubApp:
             block_speech_api=bool(self.speech_block_var.get()),
         ))
         if use_proxy:
-            args.extend([f'--proxy-server={effective_proxy}', '--proxy-bypass-list=<-loopback>'])
+            args.extend(build_proxy_launch_args(effective_proxy))
         if start_url:
             args.append(start_url)
         proxy_tag = (
             f"custom:{active_proxy_geo['country']}" if (custom_proxy and active_proxy_geo)
-            else ('custom' if custom_proxy else ('vpn_guard' if use_proxy else 'direct'))
+            else ('custom' if custom_proxy else ('system' if sys_proxy else ('vpn_guard' if use_proxy else 'direct')))
         )
         self.event_log.record(
             'launch',
@@ -3568,7 +3590,7 @@ class HubApp:
             block_speech_api=bool(self.speech_block_var.get()),
         ))
         if use_proxy:
-            args.extend([f'--proxy-server={gw.proxy_url}', '--proxy-bypass-list=<-loopback>'])
+            args.extend(build_proxy_launch_args(gw.proxy_url))
         args.append('https://one.google.com/about/google-ai-plans/')
         self._spawn_watcher(
             'pid', orig_tz, reg, chrome_exe, ISO_DIR, args, cur_ip,
