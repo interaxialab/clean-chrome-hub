@@ -36,7 +36,7 @@
 ├── VERSION                 # Версия релиза (синхронизирована с core.constants.APP_VERSION)
 ├── LICENSE                 # MIT License
 ├── CONTRIBUTING.md         # Рецепты кастомизации для пользователей и ИИ-агентов
-├── docs/ROADMAP_V1_5.md    # Подробное ТЗ на следующую итерацию v1.5 (задачи V15-1..V15-9)
+├── docs/ROADMAP_V1_5.md    # ТЗ v1.5 (V15-1..9, L1..L7, RU-1..5) и таблица статусов пунктов после ревью
 ├── .cursorrules / CLAUDE.md
 ├── .github/workflows/      # ci.yml — тесты и сборка на каждом PR; release.yml — релиз по тегу vX.Y.Z
 ├── build_release.py        # Автоматически пакует hub.py + все core/*.py в ZIP и iexpress EXE
