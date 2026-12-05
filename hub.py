@@ -1,31 +1,38 @@
+"""Чистый хром — Universal AI Hub (главное окно и UI-контроллер).
+
+Вся системная, сетевая, профильная и анти-слив логика вынесена в модули `core/`:
+- `core/constants.py`      — константы, пути, профили стран, маппинг часовых поясов
+- `core/chrome_engine.py`  — запуск Chrome, 3x WebRTC/DoH/TTS харденинг, watcher, очистка
+- `core/ip_checker.py`     — параллельная проверка IP, Google Terms/One/YT/Search и 6 AI
+- `core/updater.py`        — защищённый автообновлятор с SHA-256 и откатом
+- `core/event_log.py`      — журнал событий и анонимная диагностика для чата/Issues
+- `core/win_system.py`     — GeoID, crash-recovery, нативный Win32 системный трей
+- `core/win_net.py`        — Win32 TUN/VPN адаптеры, поиск VPN-клиентов, сокетный шлюз (0 мс)
+- `core/win_proc.py`       — Win32 PEB поиск chrome.exe (< 10 мс), Single-Instance и IPC
+- `core/ai_guard.py`       — Win32-сторож настольных AI-программ
+- `core/privacy_shield.py` — read-only аудит утечек и обратимый HKCU user-щит (без UAC)
+- `core/vault_trash.py`    — изолированные Сейфы и обратимая 30-дневная Корзина
+- `core/backup_manager.py` — 1-клик экспорт/импорт настроек (.json) и бэкап профилей (.zip)
+- `core/ui_oled.py`        — минималистичная дизайн-система Obsidian True OLED (HiDPI)
+"""
+
 import ctypes
-import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import tkinter as tk
 import webbrowser
-import zipfile
-from concurrent.futures import ThreadPoolExecutor
-from ctypes import wintypes
 from tkinter import filedialog, messagebox, ttk
 
-APP_VERSION = '1.3.0'
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
-ICON_PATH = os.path.join(APP_DIR, 'icon.ico')
-GITHUB_REPO = 'interaxialab/clean-chrome-hub'
-GITHUB_LATEST_RELEASE_API = f'https://api.github.com/repos/{GITHUB_REPO}/releases/latest'
-TELEGRAM_CHAT_URL = 'https://t.me/+73KogL_TiNg0NTYy'
-TELEGRAM_TOPIC_URL = 'https://t.me/c/5784026794/2'
 
+# Реэкспорт всех публичных констант и функций из core/ (100% обратная совместимость)
 from core.ai_guard import (
     AIAppGuard,
     DEFAULT_AI_GUARD_APPS,
@@ -38,6 +45,105 @@ from core.backup_manager import (
     export_settings_json,
     import_settings_json,
     restore_profile_from_zip,
+)
+from core.chrome_engine import (
+    WATCHER_SOURCE,
+    _atomic_write_json,
+    build_chrome_hardening_args,
+    build_region_config,
+    clean_profile_dir,
+    consume_kill_event,
+    country_code_to_chrome_id,
+    create_new_profile_dir,
+    find_chrome,
+    get_chrome_user_agent,
+    get_chrome_version,
+    get_country_display_name,
+    get_current_tz,
+    get_running_chrome_pids,
+    harden_user_data,
+    has_pending_chrome_update,
+    kill_all_chrome_processes,
+    kill_pids,
+    list_profile_dirs,
+    list_windows_timezones,
+    load_app_config,
+    load_profiles,
+    lock_alive,
+    next_free_profile_dir,
+    normalize_proxy_url,
+    patch_prefs_dict,
+    pid_alive,
+    read_lock_info,
+    resolve_windows_tz,
+    save_app_config,
+    set_tz,
+    write_watcher,
+    any_watcher_alive,
+)
+from core.constants import (
+    APP_VERSION,
+    BACKUP_DIR,
+    BLOCKED_AI_COUNTRIES,
+    BLOCKED_TERMS_KEYWORDS,
+    CHROME_CANDIDATES,
+    CONFIG_DIR,
+    CONFIG_PATH,
+    COUNTRY_PROFILES,
+    DEFAULT_DOH_TEMPLATE,
+    DEFAULT_SAFE_COUNTRY,
+    EEA_RESTRICTED_COUNTRIES,
+    EVENT_LOG_PATH,
+    GEO_HARDEN_DISABLE_FEATURES,
+    GITHUB_LATEST_RELEASE_API,
+    GITHUB_REPO,
+    GLIC_DISABLE,
+    GLIC_FEATURES,
+    IANA_TO_WINDOWS_TZ,
+    ICON_PATH,
+    IPC_SIGNAL_PATH,
+    ISO_DIR,
+    KILL_EVENT_PATH,
+    KNOWN_CURRENCIES,
+    LEGACY_LOCK_ALL,
+    LEGACY_LOCK_PID,
+    LOCK_ALL,
+    LOCK_PID,
+    MANUAL_REGION_CHOICES,
+    PROFILE_COLORS,
+    PROFILE_COLOR_ORDER,
+    PROFILE_SOFT_DIRS,
+    PROFILE_SOFT_FILES,
+    PROFILE_TRACE_DIRS,
+    PROFILE_TRACE_FILES,
+    RECOVERY_PATH,
+    SHIELD_BACKUP_PATH,
+    TELEGRAM_CHAT_URL,
+    TELEGRAM_TOPIC_URL,
+    TEMP_DIR,
+    THEME,
+    TRASH_DIR,
+    USER_DATA_DIR,
+    VAULTS_DIR,
+    WATCH_PY,
+)
+from core.event_log import EventLog, anonymize_text, build_anonymous_support_report
+from core.ip_checker import (
+    _classify_google_region,
+    _curl_request,
+    _google_terms_matches_country,
+    _has_geo_block_redirect,
+    _is_cf_challenge,
+    _parse_cf_trace,
+    _parse_google_one_country,
+    _parse_google_one_currency,
+    _parse_google_search_captcha,
+    _parse_google_terms_country,
+    _parse_youtube_gl,
+    _short_terms_code,
+    _valid_ip_str,
+    check_ip_and_ai_services,
+    quick_check_ip,
 )
 from core.privacy_shield import (
     apply_user_shield,
@@ -57,6 +163,15 @@ from core.ui_oled import (
     enable_hidpi,
     make_oled_menu,
     resolve_fonts,
+)
+from core.updater import (
+    UPDATE_ALLOWED_EXTS,
+    UPDATE_MAX_UNCOMPRESSED_BYTES,
+    _sha256_file,
+    apply_update_from_zip,
+    check_github_update,
+    download_and_apply_update,
+    parse_semver,
 )
 from core.vault_trash import (
     create_vault_profile,
@@ -93,81 +208,6 @@ from core.win_system import (
     write_recovery_state,
 )
 
-CHROME_CANDIDATES = [
-    r'C:\Program Files\Google\Chrome\Application\chrome.exe',
-    r'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe',
-    os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Google', 'Chrome', 'Application', 'chrome.exe'),
-]
-USER_DATA_DIR = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Google', 'Chrome', 'User Data')
-ISO_DIR = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Google', 'Chrome', 'AI_Isolated_Session')
-TEMP_DIR = tempfile.gettempdir()
-CONFIG_DIR = os.path.join(os.environ.get('LOCALAPPDATA') or TEMP_DIR, 'CleanChromeHub')
-CONFIG_PATH = os.path.join(CONFIG_DIR, 'config.json')
-RECOVERY_PATH = os.path.join(CONFIG_DIR, 'timezone_recovery.json')
-SHIELD_BACKUP_PATH = os.path.join(CONFIG_DIR, 'shield_backup.json')
-VAULTS_DIR = os.path.join(CONFIG_DIR, 'vaults')
-TRASH_DIR = os.path.join(CONFIG_DIR, 'trash')
-BACKUP_DIR = os.path.join(CONFIG_DIR, 'backup_prev')
-IPC_SIGNAL_PATH = os.path.join(TEMP_DIR, 'clean_chrome_ipc.json')
-
-GEO_HARDEN_DISABLE_FEATURES = 'WinrtGeolocationImplementation,SensorExtraClasses,GenericSensorExtraClasses'
-DEFAULT_DOH_TEMPLATE = 'https://cloudflare-dns.com/dns-query'
-
-LOCK_ALL = os.path.join(TEMP_DIR, 'clean_chrome_tz_all.pid')
-LOCK_PID = os.path.join(TEMP_DIR, 'clean_chrome_tz_pid.pid')
-LEGACY_LOCK_ALL = os.path.join(TEMP_DIR, 'interaxia_tz_all.pid')
-LEGACY_LOCK_PID = os.path.join(TEMP_DIR, 'interaxia_tz_pid.pid')
-WATCH_PY = os.path.join(TEMP_DIR, 'clean_chrome_watch.py')
-KILL_EVENT_PATH = os.path.join(TEMP_DIR, 'clean_chrome_kill_event.json')
-
-BLOCKED_AI_COUNTRIES = {'RU', 'BY', 'CN', 'KP', 'IR', 'SY', 'CU'}
-BLOCKED_TERMS_KEYWORDS = ('russia', 'belarus', 'china', 'north korea', 'iran', 'syria', 'cuba')
-EEA_RESTRICTED_COUNTRIES = {
-    'AT', 'BE', 'BG', 'HR', 'CY', 'CZ', 'DK', 'EE', 'FI', 'FR', 'DE', 'GR', 'HU',
-    'IE', 'IT', 'LV', 'LT', 'LU', 'MT', 'NL', 'PL', 'PT', 'RO', 'SK', 'SI', 'ES',
-    'SE', 'IS', 'LI', 'NO', 'GB', 'CH', 'NG',
-}
-KNOWN_CURRENCIES = {
-    'USD', 'JPY', 'EUR', 'GBP', 'SGD', 'SEK', 'NOK', 'DKK', 'CHF', 'CAD', 'AUD',
-    'NZD', 'KRW', 'HKD', 'TWD', 'INR', 'AED', 'ILS', 'BRL', 'MXN', 'ARS', 'CLP',
-    'PLN', 'CZK', 'HUF', 'RON', 'BGN', 'TRY', 'UAH', 'KZT', 'GEL', 'AMD', 'ZAR',
-    'VND', 'THB', 'MYR', 'IDR', 'PHP', 'NGN', 'RUB', 'BYN', 'CNY',
-}
-DEFAULT_SAFE_COUNTRY = 'US'
-
-THEME = {
-    'bg': OLED_TOKENS['bg'],
-    'card': OLED_TOKENS['card'],
-    'surface': OLED_TOKENS['surface'],
-    'border': OLED_TOKENS['border'],
-    'border_strong': OLED_TOKENS['border_strong'],
-    'btn': OLED_TOKENS['btn'],
-    'btn_alt': OLED_TOKENS['btn_alt'],
-    'btn_hover': OLED_TOKENS['btn_hover'],
-    'fg': OLED_TOKENS['fg'],
-    'fg_sec': OLED_TOKENS['fg_sec'],
-    'muted': OLED_TOKENS['muted'],
-    'accent': OLED_TOKENS['accent'],
-    'accent_fg': OLED_TOKENS['accent_fg'],
-    'good': OLED_TOKENS['good'],
-    'warn': OLED_TOKENS['warn'],
-    'bad': OLED_TOKENS['bad'],
-    'badge_good_bg': OLED_TOKENS['good_bg'],
-    'badge_warn_bg': OLED_TOKENS['warn_bg'],
-    'badge_bad_bg': OLED_TOKENS['bad_bg'],
-}
-
-PROFILE_COLORS = {
-    k: {
-        'name': v['label'],
-        'bg': v['pill_bg'],
-        'fg': v['pill_fg'],
-        'dot': v['dot'],
-    }
-    for k, v in OLED_TAG_COLORS.items()
-}
-PROFILE_COLOR_ORDER = ('none', 'green', 'blue', 'yellow', 'orange', 'red', 'purple', 'cyan')
-
 
 def apply_oled_titlebar(win):
     if os.path.exists(ICON_PATH):
@@ -186,1990 +226,12 @@ def apply_oled_titlebar(win):
         val_dark = ctypes.c_int(1)
         for attr in (20, 19):
             dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val_dark), ctypes.sizeof(val_dark))
-        # DWMWA_CAPTION_COLOR = 35 (pure OLED black #000000), DWMWA_BORDER_COLOR = 34 (#1a1f2c)
         cap_color = ctypes.c_int(0x00000000)
         dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(cap_color), ctypes.sizeof(cap_color))
         brd_color = ctypes.c_int(0x002C1F1A)
         dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(brd_color), ctypes.sizeof(brd_color))
     except Exception:
         pass
-
-COUNTRY_PROFILES = {
-    'JP': {'name': 'Япония', 'lang': 'en-US', 'accept_lang': 'en-US,ja-JP,ja,en', 'default_tz': 'Tokyo Standard Time', 'terms': ('japan',)},
-    'US': {'name': 'США', 'lang': 'en-US', 'accept_lang': 'en-US,en', 'default_tz': 'Eastern Standard Time', 'terms': ('united states',)},
-    'GB': {'name': 'Великобритания', 'lang': 'en-GB', 'accept_lang': 'en-GB,en-US,en', 'default_tz': 'GMT Standard Time', 'terms': ('united kingdom',)},
-    'NL': {'name': 'Нидерланды', 'lang': 'en-US', 'accept_lang': 'en-US,nl-NL,nl,en', 'default_tz': 'W. Europe Standard Time', 'terms': ('netherlands',)},
-    'DE': {'name': 'Германия', 'lang': 'en-US', 'accept_lang': 'en-US,de-DE,de,en', 'default_tz': 'W. Europe Standard Time', 'terms': ('germany',)},
-    'FR': {'name': 'Франция', 'lang': 'en-US', 'accept_lang': 'en-US,fr-FR,fr,en', 'default_tz': 'Romance Standard Time', 'terms': ('france',)},
-    'SG': {'name': 'Сингапур', 'lang': 'en-US', 'accept_lang': 'en-US,en-SG,en', 'default_tz': 'Singapore Standard Time', 'terms': ('singapore',)},
-    'FI': {'name': 'Финляндия', 'lang': 'en-US', 'accept_lang': 'en-US,fi-FI,fi,en', 'default_tz': 'FLE Standard Time', 'terms': ('finland',)},
-    'CA': {'name': 'Канада', 'lang': 'en-US', 'accept_lang': 'en-CA,en-US,en', 'default_tz': 'Eastern Standard Time', 'terms': ('canada',)},
-    'CH': {'name': 'Швейцария', 'lang': 'en-US', 'accept_lang': 'en-US,de-CH,fr-CH,en', 'default_tz': 'W. Europe Standard Time', 'terms': ('switzerland',)},
-    'SE': {'name': 'Швеция', 'lang': 'en-US', 'accept_lang': 'en-US,sv-SE,sv,en', 'default_tz': 'W. Europe Standard Time', 'terms': ('sweden',)},
-    'NO': {'name': 'Норвегия', 'lang': 'en-US', 'accept_lang': 'en-US,nb-NO,no,en', 'default_tz': 'W. Europe Standard Time', 'terms': ('norway',)},
-    'AT': {'name': 'Австрия', 'lang': 'en-US', 'accept_lang': 'en-US,de-AT,de,en', 'default_tz': 'W. Europe Standard Time', 'terms': ('austria',)},
-    'PL': {'name': 'Польша', 'lang': 'en-US', 'accept_lang': 'en-US,pl-PL,pl,en', 'default_tz': 'Central European Standard Time', 'terms': ('poland',)},
-    'CZ': {'name': 'Чехия', 'lang': 'en-US', 'accept_lang': 'en-US,cs-CZ,cs,en', 'default_tz': 'Central Europe Standard Time', 'terms': ('czech',)},
-    'SK': {'name': 'Словакия', 'lang': 'en-US', 'accept_lang': 'en-US,sk-SK,en', 'default_tz': 'Central Europe Standard Time', 'terms': ('slovakia',)},
-    'ES': {'name': 'Испания', 'lang': 'en-US', 'accept_lang': 'en-US,es-ES,es,en', 'default_tz': 'Romance Standard Time', 'terms': ('spain',)},
-    'IT': {'name': 'Италия', 'lang': 'en-US', 'accept_lang': 'en-US,it-IT,it,en', 'default_tz': 'W. Europe Standard Time', 'terms': ('italy',)},
-    'IE': {'name': 'Ирландия', 'lang': 'en-IE', 'accept_lang': 'en-IE,en-US,en', 'default_tz': 'GMT Standard Time', 'terms': ('ireland',)},
-    'PT': {'name': 'Португалия', 'lang': 'en-US', 'accept_lang': 'en-US,pt-PT,pt,en', 'default_tz': 'GMT Standard Time', 'terms': ('portugal',)},
-    'BE': {'name': 'Бельгия', 'lang': 'en-US', 'accept_lang': 'en-US,nl-BE,fr-BE,en', 'default_tz': 'Romance Standard Time', 'terms': ('belgium',)},
-    'LU': {'name': 'Люксембург', 'lang': 'en-US', 'accept_lang': 'en-US,fr-LU,de-LU,en', 'default_tz': 'W. Europe Standard Time', 'terms': ('luxembourg',)},
-    'DK': {'name': 'Дания', 'lang': 'en-US', 'accept_lang': 'en-US,da-DK,da,en', 'default_tz': 'Romance Standard Time', 'terms': ('denmark',)},
-    'EE': {'name': 'Эстония', 'lang': 'en-US', 'accept_lang': 'en-US,et-EE,et,en', 'default_tz': 'FLE Standard Time', 'terms': ('estonia',)},
-    'LV': {'name': 'Латвия', 'lang': 'en-US', 'accept_lang': 'en-US,lv-LV,lv,en', 'default_tz': 'FLE Standard Time', 'terms': ('latvia',)},
-    'LT': {'name': 'Литва', 'lang': 'en-US', 'accept_lang': 'en-US,lt-LT,lt,en', 'default_tz': 'FLE Standard Time', 'terms': ('lithuania',)},
-    'RO': {'name': 'Румыния', 'lang': 'en-US', 'accept_lang': 'en-US,ro-RO,ro,en', 'default_tz': 'GTB Standard Time', 'terms': ('romania',)},
-    'BG': {'name': 'Болгария', 'lang': 'en-US', 'accept_lang': 'en-US,bg-BG,bg,en', 'default_tz': 'FLE Standard Time', 'terms': ('bulgaria',)},
-    'HU': {'name': 'Венгрия', 'lang': 'en-US', 'accept_lang': 'en-US,hu-HU,hu,en', 'default_tz': 'Central Europe Standard Time', 'terms': ('hungary',)},
-    'GR': {'name': 'Греция', 'lang': 'en-US', 'accept_lang': 'en-US,el-GR,el,en', 'default_tz': 'GTB Standard Time', 'terms': ('greece',)},
-    'CY': {'name': 'Кипр', 'lang': 'en-US', 'accept_lang': 'en-US,el-CY,en', 'default_tz': 'GTB Standard Time', 'terms': ('cyprus',)},
-    'HR': {'name': 'Хорватия', 'lang': 'en-US', 'accept_lang': 'en-US,hr-HR,en', 'default_tz': 'Central European Standard Time', 'terms': ('croatia',)},
-    'RS': {'name': 'Сербия', 'lang': 'en-US', 'accept_lang': 'en-US,sr-RS,en', 'default_tz': 'Central Europe Standard Time', 'terms': ('serbia',)},
-    'MD': {'name': 'Молдова', 'lang': 'en-US', 'accept_lang': 'en-US,ro-MD,en', 'default_tz': 'E. Europe Standard Time', 'terms': ('moldova',)},
-    'SI': {'name': 'Словения', 'lang': 'en-US', 'accept_lang': 'en-US,sl-SI,en', 'default_tz': 'Central European Standard Time', 'terms': ('slovenia',)},
-    'MT': {'name': 'Мальта', 'lang': 'en-MT', 'accept_lang': 'en-MT,en-US,en', 'default_tz': 'W. Europe Standard Time', 'terms': ('malta',)},
-    'LI': {'name': 'Лихтенштейн', 'lang': 'en-US', 'accept_lang': 'en-US,de-LI,en', 'default_tz': 'W. Europe Standard Time', 'terms': ('liechtenstein',)},
-    'NG': {'name': 'Нигерия', 'lang': 'en-NG', 'accept_lang': 'en-NG,en-US,en', 'default_tz': 'W. Central Africa Standard Time', 'terms': ('nigeria',)},
-    'IS': {'name': 'Исландия', 'lang': 'en-US', 'accept_lang': 'en-US,is-IS,en', 'default_tz': 'Greenwich Standard Time', 'terms': ('iceland',)},
-    'TR': {'name': 'Турция', 'lang': 'en-US', 'accept_lang': 'en-US,tr-TR,tr,en', 'default_tz': 'Turkey Standard Time', 'terms': ('turkey', 'türkiye')},
-    'KR': {'name': 'Южная Корея', 'lang': 'en-US', 'accept_lang': 'en-US,ko-KR,ko,en', 'default_tz': 'Korea Standard Time', 'terms': ('south korea', 'korea')},
-    'TW': {'name': 'Тайвань', 'lang': 'en-US', 'accept_lang': 'en-US,zh-TW,en', 'default_tz': 'Taipei Standard Time', 'terms': ('taiwan',)},
-    'HK': {'name': 'Гонконг', 'lang': 'en-US', 'accept_lang': 'en-US,zh-HK,en', 'default_tz': 'China Standard Time', 'terms': ('hong kong',)},
-    'AU': {'name': 'Австралия', 'lang': 'en-AU', 'accept_lang': 'en-AU,en-US,en', 'default_tz': 'AUS Eastern Standard Time', 'terms': ('australia',)},
-    'NZ': {'name': 'Новая Зеландия', 'lang': 'en-NZ', 'accept_lang': 'en-NZ,en-US,en', 'default_tz': 'New Zealand Standard Time', 'terms': ('new zealand',)},
-    'IN': {'name': 'Индия', 'lang': 'en-IN', 'accept_lang': 'en-IN,en-US,en', 'default_tz': 'India Standard Time', 'terms': ('india',)},
-    'AE': {'name': 'ОАЭ', 'lang': 'en-US', 'accept_lang': 'en-US,ar-AE,en', 'default_tz': 'Arabian Standard Time', 'terms': ('united arab emirates',)},
-    'IL': {'name': 'Израиль', 'lang': 'en-US', 'accept_lang': 'en-US,he-IL,en', 'default_tz': 'Israel Standard Time', 'terms': ('israel',)},
-    'BR': {'name': 'Бразилия', 'lang': 'en-US', 'accept_lang': 'en-US,pt-BR,pt,en', 'default_tz': 'E. South America Standard Time', 'terms': ('brazil',)},
-    'MX': {'name': 'Мексика', 'lang': 'en-US', 'accept_lang': 'en-US,es-MX,es,en', 'default_tz': 'Central Standard Time (Mexico)', 'terms': ('mexico',)},
-    'AR': {'name': 'Аргентина', 'lang': 'en-US', 'accept_lang': 'en-US,es-AR,es,en', 'default_tz': 'Argentina Standard Time', 'terms': ('argentina',)},
-    'CL': {'name': 'Чили', 'lang': 'en-US', 'accept_lang': 'en-US,es-CL,es,en', 'default_tz': 'Pacific SA Standard Time', 'terms': ('chile',)},
-    'UA': {'name': 'Украина', 'lang': 'en-US', 'accept_lang': 'en-US,uk-UA,en', 'default_tz': 'FLE Standard Time', 'terms': ('ukraine',)},
-    'KZ': {'name': 'Казахстан', 'lang': 'en-US', 'accept_lang': 'en-US,kk-KZ,en', 'default_tz': 'West Asia Standard Time', 'terms': ('kazakhstan',)},
-    'GE': {'name': 'Грузия', 'lang': 'en-US', 'accept_lang': 'en-US,ka-GE,en', 'default_tz': 'Georgian Standard Time', 'terms': ('georgia',)},
-    'AM': {'name': 'Армения', 'lang': 'en-US', 'accept_lang': 'en-US,hy-AM,en', 'default_tz': 'Caucasus Standard Time', 'terms': ('armenia',)},
-    'ZA': {'name': 'ЮАР', 'lang': 'en-ZA', 'accept_lang': 'en-ZA,en-US,en', 'default_tz': 'South Africa Standard Time', 'terms': ('south africa',)},
-    'VN': {'name': 'Вьетнам', 'lang': 'en-US', 'accept_lang': 'en-US,vi-VN,en', 'default_tz': 'SE Asia Standard Time', 'terms': ('vietnam',)},
-    'TH': {'name': 'Таиланд', 'lang': 'en-US', 'accept_lang': 'en-US,th-TH,en', 'default_tz': 'SE Asia Standard Time', 'terms': ('thailand',)},
-    'MY': {'name': 'Малайзия', 'lang': 'en-US', 'accept_lang': 'en-US,ms-MY,en', 'default_tz': 'Singapore Standard Time', 'terms': ('malaysia',)},
-    'ID': {'name': 'Индонезия', 'lang': 'en-US', 'accept_lang': 'en-US,id-ID,en', 'default_tz': 'SE Asia Standard Time', 'terms': ('indonesia',)},
-    'PH': {'name': 'Филиппины', 'lang': 'en-US', 'accept_lang': 'en-US,en-PH,en', 'default_tz': 'Singapore Standard Time', 'terms': ('philippines',)},
-}
-
-MANUAL_REGION_CHOICES = ('JP', 'US', 'NL', 'DE', 'GB', 'SG', 'FI', 'FR', 'CA', 'CH', 'SE', 'PL', 'KR', 'AU', 'TR')
-
-IANA_TO_WINDOWS_TZ = {
-    # Americas
-    'America/New_York': 'Eastern Standard Time',
-    'America/Detroit': 'Eastern Standard Time',
-    'America/Indiana/Indianapolis': 'US Eastern Standard Time',
-    'America/Toronto': 'Eastern Standard Time',
-    'America/Montreal': 'Eastern Standard Time',
-    'America/Chicago': 'Central Standard Time',
-    'America/Winnipeg': 'Central Standard Time',
-    'America/Denver': 'Mountain Standard Time',
-    'America/Edmonton': 'Mountain Standard Time',
-    'America/Phoenix': 'US Mountain Standard Time',
-    'America/Los_Angeles': 'Pacific Standard Time',
-    'America/Vancouver': 'Pacific Standard Time',
-    'America/Anchorage': 'Alaskan Standard Time',
-    'Pacific/Honolulu': 'Hawaiian Standard Time',
-    'America/Halifax': 'Atlantic Standard Time',
-    'America/St_Johns': 'Newfoundland Standard Time',
-    'America/Mexico_City': 'Central Standard Time (Mexico)',
-    'America/Sao_Paulo': 'E. South America Standard Time',
-    'America/Buenos_Aires': 'Argentina Standard Time',
-    'America/Argentina/Buenos_Aires': 'Argentina Standard Time',
-    'America/Santiago': 'Pacific SA Standard Time',
-    'America/Bogota': 'SA Pacific Standard Time',
-    'America/Lima': 'SA Pacific Standard Time',
-    # Europe
-    'Europe/London': 'GMT Standard Time',
-    'Europe/Dublin': 'GMT Standard Time',
-    'Europe/Lisbon': 'GMT Standard Time',
-    'Atlantic/Reykjavik': 'Greenwich Standard Time',
-    'Europe/Amsterdam': 'W. Europe Standard Time',
-    'Europe/Berlin': 'W. Europe Standard Time',
-    'Europe/Zurich': 'W. Europe Standard Time',
-    'Europe/Vienna': 'W. Europe Standard Time',
-    'Europe/Stockholm': 'W. Europe Standard Time',
-    'Europe/Oslo': 'W. Europe Standard Time',
-    'Europe/Rome': 'W. Europe Standard Time',
-    'Europe/Luxembourg': 'W. Europe Standard Time',
-    'Europe/Paris': 'Romance Standard Time',
-    'Europe/Brussels': 'Romance Standard Time',
-    'Europe/Madrid': 'Romance Standard Time',
-    'Europe/Copenhagen': 'Romance Standard Time',
-    'Europe/Warsaw': 'Central European Standard Time',
-    'Europe/Zagreb': 'Central European Standard Time',
-    'Europe/Prague': 'Central Europe Standard Time',
-    'Europe/Budapest': 'Central Europe Standard Time',
-    'Europe/Bratislava': 'Central Europe Standard Time',
-    'Europe/Belgrade': 'Central Europe Standard Time',
-    'Europe/Ljubljana': 'Central Europe Standard Time',
-    'Europe/Helsinki': 'FLE Standard Time',
-    'Europe/Tallinn': 'FLE Standard Time',
-    'Europe/Riga': 'FLE Standard Time',
-    'Europe/Vilnius': 'FLE Standard Time',
-    'Europe/Sofia': 'FLE Standard Time',
-    'Europe/Kyiv': 'FLE Standard Time',
-    'Europe/Kiev': 'FLE Standard Time',
-    'Europe/Bucharest': 'GTB Standard Time',
-    'Europe/Athens': 'GTB Standard Time',
-    'Asia/Nicosia': 'GTB Standard Time',
-    'Europe/Chisinau': 'E. Europe Standard Time',
-    'Europe/Istanbul': 'Turkey Standard Time',
-    'Europe/Moscow': 'Russian Standard Time',
-    'Europe/Minsk': 'Belarus Standard Time',
-    # Asia & Middle East
-    'Asia/Tokyo': 'Tokyo Standard Time',
-    'Asia/Seoul': 'Korea Standard Time',
-    'Asia/Singapore': 'Singapore Standard Time',
-    'Asia/Kuala_Lumpur': 'Singapore Standard Time',
-    'Asia/Manila': 'Singapore Standard Time',
-    'Asia/Hong_Kong': 'China Standard Time',
-    'Asia/Shanghai': 'China Standard Time',
-    'Asia/Taipei': 'Taipei Standard Time',
-    'Asia/Bangkok': 'SE Asia Standard Time',
-    'Asia/Ho_Chi_Minh': 'SE Asia Standard Time',
-    'Asia/Jakarta': 'SE Asia Standard Time',
-    'Asia/Kolkata': 'India Standard Time',
-    'Asia/Calcutta': 'India Standard Time',
-    'Asia/Dubai': 'Arabian Standard Time',
-    'Asia/Jerusalem': 'Israel Standard Time',
-    'Asia/Almaty': 'West Asia Standard Time',
-    'Asia/Tashkent': 'West Asia Standard Time',
-    'Asia/Tbilisi': 'Georgian Standard Time',
-    'Asia/Yerevan': 'Caucasus Standard Time',
-    'Asia/Baku': 'Azerbaijan Standard Time',
-    'Asia/Yekaterinburg': 'Ekaterinburg Standard Time',
-    'Asia/Novosibirsk': 'N. Central Asia Standard Time',
-    'Asia/Krasnoyarsk': 'North Asia Standard Time',
-    'Asia/Irkutsk': 'North Asia East Standard Time',
-    'Asia/Vladivostok': 'Vladivostok Standard Time',
-    # Oceania & Africa
-    'Australia/Sydney': 'AUS Eastern Standard Time',
-    'Australia/Melbourne': 'AUS Eastern Standard Time',
-    'Australia/Brisbane': 'E. Australia Standard Time',
-    'Australia/Adelaide': 'Cen. Australia Standard Time',
-    'Australia/Perth': 'W. Australia Standard Time',
-    'Pacific/Auckland': 'New Zealand Standard Time',
-    'Africa/Johannesburg': 'South Africa Standard Time',
-    'Africa/Cairo': 'Egypt Standard Time',
-    'UTC': 'UTC',
-    'Etc/UTC': 'UTC',
-}
-
-PROFILE_SOFT_FILES = (
-    os.path.join('Network', 'Network Persistent State'),
-    os.path.join('Network', 'Reporting and NEL'),
-    os.path.join('Network', 'Reporting and NEL-journal'),
-    'DIPS',
-    'DIPS-wal',
-    'DIPS-shm',
-    'Network Action Predictor',
-    'Network Action Predictor-journal',
-)
-
-PROFILE_SOFT_DIRS = (
-    'Service Worker',
-    'GPUCache',
-    'Cache',
-    'Code Cache',
-)
-
-PROFILE_TRACE_FILES = (
-    'Cookies',
-    'Cookies-journal',
-    os.path.join('Network', 'Cookies'),
-    os.path.join('Network', 'Cookies-journal'),
-    os.path.join('Network', 'Device Bound Sessions'),
-    os.path.join('Network', 'Device Bound Sessions-journal'),
-    os.path.join('Network', 'Trust Tokens'),
-    os.path.join('Network', 'Trust Tokens-journal'),
-    'Extension Cookies',
-    'Extension Cookies-journal',
-) + PROFILE_SOFT_FILES
-
-PROFILE_TRACE_DIRS = (
-    'Session Storage',
-    'Local Storage',
-    'IndexedDB',
-    'WebStorage',
-) + PROFILE_SOFT_DIRS
-
-GLIC_FEATURES = (
-    'Glic,GEiC,SidePanelCompanion,GlicToolbarButton,ToolbarGlicButton,'
-    'TabStripGlicButton,GlicHorizontalTabToolbarButton,PinnedGlicButton,GlicShowForSignedOut'
-)
-GLIC_DISABLE = (
-    'GlicCountryFiltering,GlicLocaleFiltering,GlicUserStatusCheck,GlicUseSessionCountryForFiltering'
-)
-
-WATCHER_SOURCE = r'''import ctypes, json, os, re, shutil, subprocess, sys, threading, time
-from ctypes import wintypes
-
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
-ENUM_CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-user32.EnumWindows.argtypes = [ENUM_CB, wintypes.LPARAM]
-user32.IsWindowVisible.argtypes = [wintypes.HWND]
-user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
-user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-
-CREATE_NO_WINDOW = 0x08000000
-IP_RE = re.compile(r'^[\da-fA-F\.:]+$')
-
-def pid_alive(pid):
-    h = kernel32.OpenProcess(0x1000, False, int(pid))
-    if not h:
-        return False
-    try:
-        code = wintypes.DWORD()
-        return bool(kernel32.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == 259)
-    finally:
-        kernel32.CloseHandle(h)
-
-def get_exe(pid):
-    h = kernel32.OpenProcess(0x1000, False, int(pid))
-    if not h:
-        return ''
-    try:
-        buf = ctypes.create_unicode_buffer(512)
-        sz = wintypes.DWORD(512)
-        if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
-            return buf.value
-        return ''
-    finally:
-        kernel32.CloseHandle(h)
-
-def get_iso_browser_pids(token='AI_Isolated_Session'):
-    safe_tok = re.sub(r'[^A-Za-z0-9_-]', '', token or 'AI_Isolated_Session') or 'AI_Isolated_Session'
-    try:
-        out = subprocess.check_output(
-            ['powershell', '-NoProfile', '-Command',
-             f"Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | Where-Object {{ $_.CommandLine -like '*{safe_tok}*' -and $_.CommandLine -notlike '*--type=*' }} | Select-Object -ExpandProperty ProcessId"],
-            stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW
-        ).decode('utf-8', 'ignore')
-        return {int(x) for x in out.split() if x.strip().isdigit()}
-    except Exception:
-        return set()
-
-def has_visible_chrome(target_pids=None):
-    found = []
-    def cb(hwnd, lp):
-        if user32.IsWindowVisible(hwnd) and user32.GetWindowTextLengthW(hwnd) > 0:
-            cls = ctypes.create_unicode_buffer(64)
-            user32.GetClassNameW(hwnd, cls, 64)
-            if cls.value == 'Chrome_WidgetWin_1':
-                pid = wintypes.DWORD()
-                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                if target_pids is not None:
-                    if pid.value in target_pids:
-                        found.append(pid.value)
-                else:
-                    if get_exe(pid.value).lower().endswith('\\chrome.exe'):
-                        found.append(pid.value)
-        return True
-    user32.EnumWindows(ENUM_CB(cb), 0)
-    return bool(found)
-
-def _valid_ip(val):
-    s = (val or '').strip()
-    return bool(s and ('.' in s or ':' in s) and IP_RE.match(s))
-
-def quick_check_ip(timeout=2):
-    for url, is_trace in (
-        ('https://1.1.1.1/cdn-cgi/trace', True),
-        ('https://www.cloudflare.com/cdn-cgi/trace', True),
-        ('https://icanhazip.com', False),
-        ('https://api.ipify.org', False),
-    ):
-        try:
-            out = subprocess.check_output(
-                ['curl.exe', '-s', '--max-time', str(timeout), url],
-                stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW
-            ).decode('utf-8', 'ignore').strip()
-        except Exception:
-            continue
-        if not out:
-            continue
-        if is_trace:
-            ip_val, loc_val = '', ''
-            for ln in out.splitlines():
-                if '=' in ln:
-                    k, v = ln.split('=', 1)
-                    k = k.strip()
-                    if k == 'ip':
-                        ip_val = v.strip()
-                    elif k == 'loc':
-                        loc_val = v.strip().upper()
-            if _valid_ip(ip_val):
-                return ip_val, loc_val
-        else:
-            first = out.splitlines()[0].strip()
-            if _valid_ip(first):
-                return first, ''
-    return None, ''
-
-def kill_all_chrome():
-    subprocess.run(
-        ['taskkill', '/F', '/IM', 'chrome.exe', '/T'],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW
-    )
-
-def has_any_chrome_process():
-    try:
-        out = subprocess.check_output(
-            ['tasklist', '/FI', 'IMAGENAME eq chrome.exe', '/NH'],
-            stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW
-        ).decode('utf-8', 'ignore').lower()
-        return 'chrome.exe' in out
-    except Exception:
-        return False
-
-def has_pending_update(chrome_exe_path):
-    try:
-        return bool(chrome_exe_path and os.path.exists(os.path.join(os.path.dirname(chrome_exe_path), 'new_chrome.exe')))
-    except Exception:
-        return False
-
-def write_kill_event(path, payload):
-    if not path:
-        return
-    try:
-        tmp = path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(payload, f, ensure_ascii=False)
-        os.replace(tmp, path)
-    except Exception:
-        pass
-
-def peer_lock_alive(paths):
-    for p in paths:
-        if not p or not os.path.exists(p):
-            continue
-        try:
-            with open(p, encoding='utf-8') as pf:
-                first = pf.readline().strip()
-            if first.isdigit() and pid_alive(int(first)):
-                return True
-        except Exception:
-            pass
-    return False
-
-job_path = sys.argv[1]
-with open(job_path, 'r', encoding='utf-8') as jf:
-    job = json.load(jf)
-
-mode = job['mode']
-orig_tz = job['orig_tz']
-target_tz = job.get('target_tz', '')
-orig_geoid = job.get('orig_geoid')
-target_geoid = job.get('target_geoid')
-recovery_path = job.get('recovery_path', '')
-chrome_exe = job['chrome_exe']
-clean_dir = job.get('clean_dir', '')
-watch_dir_token = job.get('watch_dir_token') or 'AI_Isolated_Session'
-chrome_args = job.get('chrome_args', [])
-kill_switch = bool(job.get('kill_switch', True))
-expected_ip = (job.get('expected_ip') or '').strip()
-expected_country = (job.get('expected_country') or '').strip().upper()
-poll_interval = float(job.get('poll_interval', 2.0))
-kill_event_path = job.get('kill_event_path', '')
-my_lock = job['my_lock']
-peer_locks = job.get('peer_locks', [])
-
-def _restore_tz_and_geo(force=False):
-    if orig_tz:
-        try:
-            cur_tz = subprocess.check_output(['tzutil', '/g'], stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW).decode('utf-8', 'ignore').strip()
-        except Exception:
-            cur_tz = ''
-        if force or not target_tz or cur_tz.lower() == target_tz.lower():
-            subprocess.run(['tzutil', '/s', orig_tz], creationflags=CREATE_NO_WINDOW)
-    if orig_geoid:
-        try:
-            cur_geo = int(kernel32.GetUserGeoID(16))
-            if force or not target_geoid or cur_geo == int(target_geoid):
-                kernel32.SetUserGeoID(int(orig_geoid))
-        except Exception:
-            pass
-    if recovery_path and os.path.exists(recovery_path):
-        try:
-            os.remove(recovery_path)
-        except OSError:
-            pass
-
-lock_meta = {
-    'pid': os.getpid(),
-    'mode': mode,
-    'orig_tz': orig_tz,
-    'target_tz': target_tz,
-    'expected_ip': expected_ip,
-    'expected_country': expected_country,
-    'kill_switch': kill_switch,
-}
-with open(my_lock, 'w', encoding='utf-8') as f:
-    f.write(f"{os.getpid()}\n{json.dumps(lock_meta, ensure_ascii=False)}\n")
-
-stop_event = threading.Event()
-killed_by_ks = [False]
-
-def kill_switch_loop():
-    if not kill_switch or not _valid_ip(expected_ip):
-        return
-    wait_sec = poll_interval
-    while not stop_event.wait(wait_sec):
-        cur_ip, cur_loc = quick_check_ip(timeout=2)
-        if not cur_ip:
-            # Сеть временно пропала / VPN переподключается — проверяем чаще
-            wait_sec = 0.5
-            continue
-        wait_sec = poll_interval
-        if cur_ip != expected_ip:
-            killed_by_ks[0] = True
-            kill_all_chrome()
-            _restore_tz_and_geo(force=True)
-            write_kill_event(kill_event_path, {
-                'reason': 'ip_changed',
-                'old_ip': expected_ip,
-                'new_ip': cur_ip,
-                'old_country': expected_country,
-                'new_country': cur_loc,
-                'ts': time.time(),
-            })
-            stop_event.set()
-            return
-
-ks_thread = threading.Thread(target=kill_switch_loop, daemon=True)
-if kill_switch and _valid_ip(expected_ip):
-    ks_thread.start()
-
-proc = None
-try:
-    proc = subprocess.Popen([chrome_exe] + chrome_args)
-    target_pids = {proc.pid} if mode == 'pid' else None
-    seen_window = False
-    for i in range(120):
-        if stop_event.is_set():
-            break
-        if mode == 'pid' and proc.poll() is not None:
-            extra = get_iso_browser_pids(watch_dir_token)
-            if extra:
-                target_pids = extra
-            elif i > 16:
-                break
-        elif mode == 'all' and proc.poll() is not None and i > 16:
-            break
-        if has_visible_chrome(target_pids):
-            seen_window = True
-            break
-        stop_event.wait(0.25)
-
-    if seen_window and not stop_event.is_set():
-        closed_streak = 0
-        while not stop_event.is_set():
-            if stop_event.wait(1.0):
-                break
-            if mode == 'pid' and proc.poll() is not None and not get_iso_browser_pids(watch_dir_token):
-                break
-            if has_visible_chrome(target_pids):
-                closed_streak = 0
-            else:
-                closed_streak += 1
-                # При автообновлении Chrome ("Перезапустить для обновления") окна исчезают на 3–6 сек,
-                # пока new_chrome.exe заменяет chrome.exe: держим пояс и Kill-Switch до 10 сек.
-                if mode == 'all' and (has_pending_update(chrome_exe) or has_any_chrome_process()):
-                    max_streak = 10
-                else:
-                    max_streak = 2
-                if closed_streak >= max_streak:
-                    break
-finally:
-    stop_event.set()
-    if killed_by_ks[0] or not peer_lock_alive(peer_locks):
-        _restore_tz_and_geo(force=killed_by_ks[0])
-    for fp in (my_lock, job_path):
-        try:
-            if fp and os.path.exists(fp):
-                os.remove(fp)
-        except OSError:
-            pass
-    if clean_dir:
-        time.sleep(0.8)
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:
-                pass
-        def_d = os.path.join(clean_dir, 'Default')
-        for rel in ('Cookies', os.path.join('Network', 'Cookies')):
-            fp = os.path.join(def_d, rel)
-            if os.path.exists(fp):
-                try:
-                    os.remove(fp)
-                except OSError:
-                    pass
-        for rel in ('Session Storage', 'Local Storage', 'IndexedDB', 'WebStorage'):
-            dp = os.path.join(def_d, rel)
-            if os.path.isdir(dp):
-                shutil.rmtree(dp, ignore_errors=True)
-'''
-
-_WIN_TZ_CACHE = None
-
-
-def country_code_to_chrome_id(cc):
-    cc = (cc or '').strip().upper()
-    if len(cc) == 2 and cc.isalpha():
-        return (ord(cc[0]) << 8) | ord(cc[1])
-    return (ord('J') << 8) | ord('P')
-
-
-def get_country_display_name(cc):
-    cc = (cc or '').strip().upper()
-    prof = COUNTRY_PROFILES.get(cc)
-    if prof:
-        return prof['name']
-    return cc if cc and cc != '?' else 'Неизвестно'
-
-
-def list_windows_timezones():
-    global _WIN_TZ_CACHE
-    if _WIN_TZ_CACHE is not None:
-        return _WIN_TZ_CACHE
-    valid_ids = set()
-    offset_map = {}
-    try:
-        out = subprocess.check_output(
-            ['tzutil', '/l'], stderr=subprocess.DEVNULL, creationflags=0x08000000
-        ).decode('utf-8', 'ignore')
-        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-        i = 0
-        while i + 1 < len(lines):
-            disp = lines[i]
-            tz_id = lines[i + 1]
-            if disp.startswith('(UTC'):
-                valid_ids.add(tz_id)
-                m = re.match(r'^\(UTC([+-])(\d{2}):(\d{2})\)', disp)
-                if m:
-                    sign = 1 if m.group(1) == '+' else -1
-                    mins = sign * (int(m.group(2)) * 60 + int(m.group(3)))
-                    offset_map.setdefault(mins, tz_id)
-                elif disp.startswith('(UTC)'):
-                    offset_map.setdefault(0, tz_id)
-                i += 2
-            else:
-                i += 1
-    except Exception:
-        pass
-    _WIN_TZ_CACHE = (valid_ids, offset_map)
-    return _WIN_TZ_CACHE
-
-
-def resolve_windows_tz(iana_tz=None, country_code=None, utc_offset=None, valid_tz_ids=None, offset_map=None):
-    if valid_tz_ids is None or offset_map is None:
-        cached_ids, cached_offsets = list_windows_timezones()
-        if valid_tz_ids is None:
-            valid_tz_ids = cached_ids
-        if offset_map is None:
-            offset_map = cached_offsets
-
-    def _is_ok(tz_id):
-        if not tz_id:
-            return False
-        if not valid_tz_ids:
-            return True
-        return tz_id in valid_tz_ids
-
-    iana_s = (iana_tz or '').strip()
-    if iana_s:
-        cand = IANA_TO_WINDOWS_TZ.get(iana_s)
-        if _is_ok(cand):
-            return cand
-
-    cc = (country_code or '').strip().upper()
-    prof = COUNTRY_PROFILES.get(cc)
-    if prof and _is_ok(prof.get('default_tz')):
-        return prof['default_tz']
-
-    if isinstance(utc_offset, (int, float)):
-        mins = int(round(utc_offset / 60.0))
-        cand = offset_map.get(mins)
-        if _is_ok(cand):
-            return cand
-
-    if _is_ok('UTC'):
-        return 'UTC'
-    return prof['default_tz'] if prof else 'UTC'
-
-
-def build_region_config(country_code='JP', iana_tz=None, utc_offset=None, city=None):
-    cc = (country_code or '').strip().upper()
-    if len(cc) != 2 or not cc.isalpha():
-        cc = DEFAULT_SAFE_COUNTRY
-    prof = COUNTRY_PROFILES.get(cc, {})
-    lang = prof.get('lang', 'en-US')
-    accept_lang = prof.get('accept_lang', 'en-US,en')
-    win_tz = resolve_windows_tz(iana_tz=iana_tz, country_code=cc, utc_offset=utc_offset)
-    return {
-        'country': cc,
-        'country_lower': cc.lower(),
-        'name': prof.get('name', cc),
-        'city': (city or '').strip(),
-        'chrome_country_id': country_code_to_chrome_id(cc),
-        'lang': lang,
-        'accept_lang': accept_lang,
-        'iana_tz': (iana_tz or '').strip(),
-        'win_tz': win_tz,
-    }
-
-
-def load_app_config(config_path=CONFIG_PATH):
-    defaults = {
-        'home_tz': '',
-        'home_geoid': None,
-        'sync_win_geoid': True,
-        'kill_switch': True,
-        'vpn_guard': True,
-        'ai_guard_enabled': False,
-        'ai_guard_apps': dict(DEFAULT_AI_GUARD_APPS),
-        'region_mode': 'AUTO',
-        'glic_enabled': True,
-        'chrome_doh': True,
-        'block_speech_api': True,
-        'profile_meta': {},
-    }
-    if not os.path.exists(config_path):
-        return defaults
-    try:
-        with open(config_path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            defaults.update(data)
-    except Exception:
-        pass
-    if not isinstance(defaults.get('profile_meta'), dict):
-        defaults['profile_meta'] = {}
-    defaults['ai_guard_apps'] = normalize_guard_apps(defaults.get('ai_guard_apps'))
-    return defaults
-
-
-def save_app_config(cfg, config_path=CONFIG_PATH):
-    try:
-        os.makedirs(os.path.dirname(config_path), exist_ok=True)
-        tmp = config_path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, config_path)
-    except Exception:
-        pass
-
-
-def find_chrome():
-    for p in CHROME_CANDIDATES:
-        if p and os.path.exists(p):
-            return p
-    return None
-
-
-def get_chrome_version(chrome_exe, local_state_data=None):
-    ls = local_state_data if isinstance(local_state_data, dict) else {}
-    if chrome_exe:
-        app_dir = os.path.dirname(chrome_exe)
-        vers = [x for x in os.listdir(app_dir) if re.match(r'^\d+\.\d+\.\d+\.\d+$', x)] if os.path.isdir(app_dir) else []
-        if vers:
-            return sorted(vers, key=lambda s: [int(t) for t in s.split('.')])[-1]
-    return (ls.get('variations_permanent_consistency_country') or ['136.0.0.0'])[0]
-
-
-def has_pending_chrome_update(chrome_exe=None):
-    exe = chrome_exe or find_chrome()
-    if not exe:
-        return False
-    return os.path.exists(os.path.join(os.path.dirname(exe), 'new_chrome.exe'))
-
-
-_CACHED_CHROME_UA = None
-
-
-def get_chrome_user_agent(chrome_exe=None):
-    global _CACHED_CHROME_UA
-    if chrome_exe is None and _CACHED_CHROME_UA:
-        return _CACHED_CHROME_UA
-    exe = chrome_exe or find_chrome()
-    ver = get_chrome_version(exe, {}) if exe else '136.0.0.0'
-    major = ver.split('.')[0] if ver and ver.split('.')[0].isdigit() else '136'
-    ua = f'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36'
-    if chrome_exe is None:
-        _CACHED_CHROME_UA = ua
-    return ua
-
-
-def pid_alive(pid):
-    kernel32 = ctypes.windll.kernel32
-    h = kernel32.OpenProcess(0x1000, False, int(pid))
-    if not h:
-        return False
-    try:
-        code = wintypes.DWORD()
-        return bool(kernel32.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == 259)
-    finally:
-        kernel32.CloseHandle(h)
-
-
-def read_lock_info(lock_path):
-    if not os.path.exists(lock_path):
-        return None
-    try:
-        with open(lock_path, encoding='utf-8') as f:
-            lines = f.read().splitlines()
-        if not lines or not lines[0].strip().isdigit():
-            return None
-        pid = int(lines[0].strip())
-        if not pid_alive(pid):
-            return None
-        if len(lines) > 1 and lines[1].strip().startswith('{'):
-            meta = json.loads(lines[1].strip())
-            if isinstance(meta, dict):
-                meta['pid'] = pid
-                return meta
-        return {'pid': pid}
-    except Exception:
-        return None
-
-
-def lock_alive(lock_path):
-    return read_lock_info(lock_path) is not None
-
-
-def any_watcher_alive():
-    return any(lock_alive(p) for p in (LOCK_ALL, LOCK_PID, LEGACY_LOCK_ALL, LEGACY_LOCK_PID))
-
-
-def get_current_tz():
-    try:
-        return subprocess.check_output(['tzutil', '/g'], creationflags=0x08000000).decode('utf-8', 'ignore').strip()
-    except Exception:
-        return ''
-
-
-def set_tz(tz_name):
-    if not tz_name:
-        return
-    subprocess.run(['tzutil', '/s', tz_name], creationflags=0x08000000)
-
-
-def get_running_chrome_pids(exclude_iso=True, match_token=None):
-    """Мгновенный поиск процессов chrome.exe через нативный Win32 (< 3 мс, без PowerShell)."""
-    try:
-        if match_token:
-            return get_chrome_pids(include_substrings=(match_token,))
-        if exclude_iso:
-            return get_chrome_pids(exclude_substrings=('ai_isolated_session', 'cleanchromehub\\vaults'))
-        return get_chrome_pids()
-    except Exception:
-        return []
-
-
-def kill_pids(pids):
-    if not pids:
-        return
-    args = ['taskkill', '/F']
-    for p in pids:
-        args.extend(['/PID', str(p)])
-    subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
-    time.sleep(1.5)
-
-
-def kill_all_chrome_processes():
-    subprocess.run(
-        ['taskkill', '/F', '/IM', 'chrome.exe', '/T'],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000
-    )
-
-
-def list_profile_dirs(user_data_dir=USER_DATA_DIR):
-    if not os.path.isdir(user_data_dir):
-        return []
-    dirs = [
-        x for x in os.listdir(user_data_dir)
-        if os.path.isdir(os.path.join(user_data_dir, x)) and (x == 'Default' or x.startswith('Profile '))
-    ]
-    def sort_key(name):
-        m = re.match(r'^Profile (\d+)$', name)
-        if name == 'Default':
-            return (0, 0, '')
-        if m:
-            return (1, int(m.group(1)), '')
-        return (2, 0, name)
-    return sorted(dirs, key=sort_key)
-
-
-def next_free_profile_dir(user_data_dir=USER_DATA_DIR):
-    used = set(list_profile_dirs(user_data_dir))
-    ls_path = os.path.join(user_data_dir, 'Local State')
-    if os.path.exists(ls_path):
-        try:
-            with open(ls_path, 'r', encoding='utf-8') as f:
-                ls = json.load(f)
-            used.update(ls.get('profile', {}).get('info_cache', {}).keys())
-        except Exception:
-            pass
-    max_num = 0
-    for name in used:
-        m = re.match(r'^Profile (\d+)$', name)
-        if m:
-            max_num = max(max_num, int(m.group(1)))
-    return f'Profile {max_num + 1}'
-
-
-def create_new_profile_dir(display_name, user_data_dir=USER_DATA_DIR, region=None, update_local_state=True):
-    os.makedirs(user_data_dir, exist_ok=True)
-    pdir = next_free_profile_dir(user_data_dir)
-    clean_name = (display_name or '').strip() or pdir
-    full_dir = os.path.join(user_data_dir, pdir)
-    os.makedirs(full_dir, exist_ok=True)
-
-    prefs = {'profile': {'name': clean_name}}
-    patch_prefs_dict(prefs, region=region)
-    with open(os.path.join(full_dir, 'Preferences'), 'w', encoding='utf-8') as f:
-        json.dump(prefs, f, ensure_ascii=False)
-
-    if update_local_state:
-        ls_path = os.path.join(user_data_dir, 'Local State')
-        try:
-            if os.path.exists(ls_path):
-                with open(ls_path, 'r', encoding='utf-8') as f:
-                    ls = json.load(f)
-            else:
-                ls = {}
-            cache = ls.setdefault('profile', {}).setdefault('info_cache', {})
-            cache[pdir] = {
-                'name': clean_name,
-                'user_name': '',
-                'is_using_default_name': False,
-                'active_time': time.time(),
-            }
-            with open(ls_path, 'w', encoding='utf-8') as f:
-                json.dump(ls, f, ensure_ascii=False)
-        except Exception:
-            pass
-
-    return {'dir': pdir, 'email': '(без аккаунта)', 'name': clean_name}
-
-
-def load_profiles(user_data_dir=USER_DATA_DIR):
-    ls_path = os.path.join(user_data_dir, 'Local State')
-    cache = {}
-    if os.path.exists(ls_path):
-        try:
-            with open(ls_path, 'r', encoding='utf-8') as f:
-                ls = json.load(f)
-            cache = ls.get('profile', {}).get('info_cache', {}) or {}
-        except Exception:
-            cache = {}
-
-    all_dirs = set(cache.keys()) | set(list_profile_dirs(user_data_dir))
-    rows = []
-    for pdir in all_dirs:
-        info = cache.get(pdir) or {}
-        email = (info.get('user_name') or '').strip()
-        name = (info.get('gaia_name') or info.get('name') or '').strip()
-        pref_p = os.path.join(user_data_dir, pdir, 'Preferences')
-        if (not email or not name) and os.path.exists(pref_p):
-            try:
-                with open(pref_p, 'r', encoding='utf-8') as f:
-                    pr = json.load(f)
-                if not email:
-                    accts = pr.get('account_info') or []
-                    if accts:
-                        email = ', '.join(a.get('email', '') for a in accts if a.get('email'))
-                if not name:
-                    name = (pr.get('profile', {}).get('name') or '').strip()
-            except Exception:
-                pass
-        rows.append({'dir': pdir, 'email': email or '(без аккаунта)', 'name': name or pdir})
-    def sort_key(r):
-        m = re.match(r'^Profile (\d+)$', r['dir'])
-        if r['dir'] == 'Default':
-            return (0, 0, '')
-        if m:
-            return (1, int(m.group(1)), '')
-        return (2, 0, r['dir'])
-    return sorted(rows, key=sort_key)
-
-
-def _atomic_write_json(path, data):
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    tmp = path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False)
-    os.replace(tmp, path)
-
-
-def build_chrome_hardening_args(reg, enable_glic=True, block_quic=False, block_speech_api=True):
-    """Единый набор анти-слив флагов запуска Chrome (WebRTC 3x, WinRT Geo, Speech TTS, QUIC)."""
-    args = [
-        f"--lang={reg['lang']}",
-        f"--accept-lang={reg['accept_lang']}",
-        '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
-        '--enforce-webrtc-ip-permission-check',
-        '--disable-background-mode',
-    ]
-    if block_speech_api:
-        args.append('--disable-speech-api')
-    if block_quic:
-        args.append('--disable-quic')
-    else:
-        args.append('--enable-quic')
-
-    disable_feats = [GEO_HARDEN_DISABLE_FEATURES]
-    if enable_glic:
-        args.append(f'--enable-features={GLIC_FEATURES}')
-        disable_feats.append(GLIC_DISABLE)
-    args.append('--disable-features=' + ','.join(disable_feats))
-    return args
-
-
-def patch_prefs_dict(p, region=None):
-    reg = region or build_region_config('JP')
-    cc_up = (reg.get('country') or 'JP').upper()
-    p['countryid_at_install'] = reg['chrome_country_id']
-    intl = p.setdefault('intl', {})
-    intl['selected_languages'] = reg['accept_lang']
-    intl['accept_languages'] = reg['accept_lang']
-    acc_vals = p.get('account_values')
-    if isinstance(acc_vals, dict):
-        acc_intl = acc_vals.setdefault('intl', {})
-        if isinstance(acc_intl, dict):
-            acc_intl['selected_languages'] = reg['accept_lang']
-            acc_intl['accept_languages'] = reg['accept_lang']
-
-    # Выравниваем словари орфографии и список языков перевода под регион VPN (без утечки 'ru')
-    if cc_up not in BLOCKED_AI_COUNTRIES:
-        sc = p.setdefault('spellcheck', {})
-        if isinstance(sc, dict):
-            sc['dictionaries'] = [reg['lang']]
-        tbl = p.get('translate_blocked_languages')
-        if isinstance(tbl, list):
-            cleaned_tbl = [x for x in tbl if str(x).lower() not in ('ru', 'ru-ru', 'be', 'be-by')]
-            primary_lang = reg['lang'].split('-')[0].lower()
-            if primary_lang and primary_lang not in [str(x).lower() for x in cleaned_tbl]:
-                cleaned_tbl.insert(0, primary_lang)
-            p['translate_blocked_languages'] = cleaned_tbl
-
-    # Жёсткий запрет геолокации, датчиков, Bluetooth и перечисления локальных шрифтов + очистка исключений Allow
-    prof_obj = p.setdefault('profile', {})
-    cs = prof_obj.setdefault('default_content_setting_values', {})
-    cs['geolocation'] = 2
-    cs['sensors'] = 2
-    cs['bluetooth_guard'] = 2
-    cs['local_fonts'] = 2
-    exc = prof_obj.get('content_settings', {}).get('exceptions', {})
-    if isinstance(exc, dict) and isinstance(exc.get('geolocation'), dict):
-        geo_exc = exc['geolocation']
-        for site_key in list(geo_exc.keys()):
-            entry = geo_exc.get(site_key)
-            if isinstance(entry, dict) and entry.get('setting') == 1:
-                del geo_exc[site_key]
-
-    # Полный 3-ключевой блок WebRTC (STUN UDP, multiple_routes, nonproxied_udp)
-    wr = p.setdefault('webrtc', {})
-    wr['ip_handling_policy'] = 'disable_non_proxied_udp'
-    wr['multiple_routes_enabled'] = False
-    wr['nonproxied_udp_enabled'] = False
-
-    # Запрет спекулятивной предзагрузки DNS
-    net = p.setdefault('net', {})
-    if isinstance(net, dict):
-        net['network_prediction_options'] = 2
-    alt_err = p.setdefault('alternate_error_pages', {})
-    if isinstance(alt_err, dict):
-        alt_err['enabled'] = False
-
-    dsp = p.get('default_search_provider_data', {})
-    if isinstance(dsp.get('template_url_data'), dict):
-        dsp['template_url_data']['send_x_geo_header'] = False
-    if isinstance(dsp.get('mirrored_template_url_data'), dict):
-        dsp['mirrored_template_url_data']['send_x_geo_header'] = False
-    return p
-
-
-def harden_user_data(
-    chrome_exe, user_data_dir=USER_DATA_DIR, target_profile=None, region=None,
-    doh_enabled=True, doh_template=DEFAULT_DOH_TEMPLATE,
-):
-    reg = region or build_region_config('JP')
-    cc_low = reg['country_lower']
-    ls_p = os.path.join(user_data_dir, 'Local State')
-    if os.path.exists(ls_p):
-        with open(ls_p, 'r', encoding='utf-8') as f:
-            d = json.load(f)
-    else:
-        os.makedirs(user_data_dir, exist_ok=True)
-        d = {}
-    ver = get_chrome_version(chrome_exe, d) if chrome_exe else (
-        (d.get('variations_permanent_consistency_country') or ['158.0.8127.37'])[0]
-    )
-    d['variations_country'] = cc_low
-    d['variations_geo_level1'] = ''
-    d['variations_permanent_consistency_country'] = [ver, cc_low]
-    d.pop('variations_country_consistency_country', None)
-    d['variations_safe_seed_permanent_consistency_country'] = cc_low
-    d['variations_safe_seed_session_consistency_country'] = cc_low
-    d['variations_safe_seed_locale'] = reg['lang']
-
-    ls_intl = d.setdefault('intl', {})
-    if isinstance(ls_intl, dict):
-        ls_intl['app_locale'] = reg['lang']
-
-    # Отключаем фоновый режим Chrome, чтобы браузер не висел и не ходил в сеть до VPN
-    bg_mode = d.setdefault('background_mode', {})
-    if isinstance(bg_mode, dict):
-        bg_mode['enabled'] = False
-
-    # Встроенный Secure DNS (DoH поверх HTTPS/443 внутри VPN в обход Windows SMHNR)
-    if doh_enabled:
-        d['dns_over_https'] = {'mode': 'secure', 'templates': doh_template or DEFAULT_DOH_TEMPLATE}
-    elif isinstance(d.get('dns_over_https'), dict) and d['dns_over_https'].get('mode') == 'secure':
-        d['dns_over_https'] = {'mode': 'automatic', 'templates': ''}
-
-    _atomic_write_json(ls_p, d)
-
-    dirs = [target_profile] if target_profile else list_profile_dirs(user_data_dir)
-    for pdir in dirs:
-        pr_dir = os.path.join(user_data_dir, pdir)
-        os.makedirs(pr_dir, exist_ok=True)
-        pr_p = os.path.join(pr_dir, 'Preferences')
-        try:
-            if os.path.exists(pr_p):
-                with open(pr_p, 'r', encoding='utf-8') as f:
-                    p = json.load(f)
-            else:
-                p = {}
-            patch_prefs_dict(p, region=reg)
-            _atomic_write_json(pr_p, p)
-        except Exception:
-            pass
-
-
-def clean_profile_dir(pdir, mode='full'):
-    removed = 0
-    failed = 0
-    if not os.path.isdir(pdir):
-        return removed, failed
-    files_to_clean = PROFILE_SOFT_FILES if mode == 'soft' else PROFILE_TRACE_FILES
-    dirs_to_clean = PROFILE_SOFT_DIRS if mode == 'soft' else PROFILE_TRACE_DIRS
-    for rel in files_to_clean:
-        fp = os.path.join(pdir, rel)
-        if os.path.exists(fp):
-            try:
-                os.remove(fp)
-                removed += 1
-            except OSError:
-                failed += 1
-    for rel in dirs_to_clean:
-        dp = os.path.join(pdir, rel)
-        if os.path.isdir(dp):
-            had_err = [False]
-            def on_err(func, path, exc_info):
-                had_err[0] = True
-            shutil.rmtree(dp, onerror=on_err)
-            if had_err[0] and os.path.isdir(dp):
-                failed += 1
-            else:
-                removed += 1
-    return removed, failed
-
-
-def _valid_ip_str(val):
-    s = (val or '').strip()
-    return bool(s and ('.' in s or ':' in s) and re.match(r'^[\da-fA-F\.:]+$', s))
-
-
-def quick_check_ip(timeout=2):
-    for url, is_trace in (
-        ('https://1.1.1.1/cdn-cgi/trace', True),
-        ('https://www.cloudflare.com/cdn-cgi/trace', True),
-        ('https://icanhazip.com', False),
-        ('https://api.ipify.org', False),
-    ):
-        try:
-            out = subprocess.check_output(
-                ['curl.exe', '-s', '--max-time', str(timeout), url],
-                stderr=subprocess.DEVNULL, creationflags=0x08000000
-            ).decode('utf-8', 'ignore').strip()
-        except Exception:
-            continue
-        if not out:
-            continue
-        if is_trace:
-            tr = _parse_cf_trace(out)
-            ip_val = tr.get('ip', '')
-            if _valid_ip_str(ip_val):
-                return ip_val, tr.get('loc', '').upper()
-        else:
-            first = out.splitlines()[0].strip()
-            if _valid_ip_str(first):
-                return first, ''
-    return None, ''
-
-
-def _curl_request(url, method='GET', headers=None, data=None, follow=True, timeout=5):
-    ua = get_chrome_user_agent()
-    cmd = ['curl.exe', '-s', '-i', '--max-time', str(timeout), '-A', ua]
-    if follow:
-        cmd.append('-L')
-    if method and method != 'GET':
-        cmd.extend(['-X', method])
-
-    req_headers = {
-        'Cache-Control': 'no-cache',
-        'Pragma': 'no-cache',
-    }
-    if headers:
-        for k, v in headers.items():
-            req_headers[k] = v
-    for k, v in req_headers.items():
-        cmd.extend(['-H', f'{k}: {v}'])
-
-    if data is not None:
-        cmd.extend(['-d', data])
-    cmd.extend(['-w', '\n__CC_TTFB__:%{time_starttransfer}', url])
-
-    t0 = time.perf_counter()
-    try:
-        raw = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, creationflags=0x08000000).decode('utf-8', 'ignore')
-    except Exception as e:
-        elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
-        return {'status': 0, 'headers': {}, 'locations': [], 'body': '', 'ttfb_ms': elapsed_ms, 'error': str(e)}
-
-    ttfb_ms = int(round((time.perf_counter() - t0) * 1000))
-    marker = '\n__CC_TTFB__:'
-    idx_m = raw.rfind(marker)
-    if idx_m != -1:
-        ttfb_raw = raw[idx_m + len(marker):].strip().replace(',', '.')
-        raw = raw[:idx_m]
-        try:
-            val_s = float(ttfb_raw)
-            if val_s > 0:
-                ttfb_ms = int(round(val_s * 1000))
-        except Exception:
-            pass
-
-    blocks = re.split(r'\r?\n\r?\n', raw)
-    header_blocks = []
-    body_start = 0
-    for idx, blk in enumerate(blocks):
-        first = blk.lstrip().splitlines()[0] if blk.strip() else ''
-        if first.startswith('HTTP/'):
-            header_blocks.append(blk)
-            body_start = idx + 1
-        else:
-            break
-    body = '\n\n'.join(blocks[body_start:]) if body_start < len(blocks) else ''
-    locations = []
-    last_status = 0
-    last_headers = {}
-    for hb in header_blocks:
-        lines = hb.splitlines()
-        if not lines:
-            continue
-        m = re.match(r'^HTTP/\S+\s+(\d{3})', lines[0].strip())
-        code = int(m.group(1)) if m else 0
-        if 'connection established' in lines[0].lower():
-            continue
-        last_status = code
-        hdrs = {}
-        for ln in lines[1:]:
-            if ':' in ln:
-                hk, hv = ln.split(':', 1)
-                hk_l = hk.strip().lower()
-                hv_s = hv.strip()
-                hdrs[hk_l] = hv_s
-                if hk_l == 'location':
-                    locations.append(hv_s)
-        last_headers = hdrs
-    return {
-        'status': last_status,
-        'headers': last_headers,
-        'locations': locations,
-        'body': body,
-        'ttfb_ms': ttfb_ms,
-        'error': '',
-    }
-
-
-def _parse_cf_trace(body):
-    res = {}
-    for ln in (body or '').splitlines():
-        if '=' in ln:
-            k, v = ln.split('=', 1)
-            res[k.strip()] = v.strip()
-    return res
-
-
-def _is_cf_challenge(resp):
-    body = (resp.get('body') or '').lower()
-    hdrs = resp.get('headers') or {}
-    return (
-        hdrs.get('cf-mitigated', '').lower() == 'challenge'
-        or '<title>just a moment...</title>' in body
-        or 'attention required! | cloudflare' in body
-    )
-
-
-def _google_terms_matches_country(g_terms, country_code):
-    gt_l = (g_terms or '').strip().lower()
-    if not gt_l or gt_l == 'unknown':
-        return False
-    if any(w in gt_l for w in BLOCKED_TERMS_KEYWORDS):
-        return False
-    cc = (country_code or '').strip().upper()
-    prof = COUNTRY_PROFILES.get(cc)
-    if prof and prof.get('terms'):
-        return any(t in gt_l for t in prof['terms'])
-    return True
-
-
-def _short_terms_code(g_terms):
-    gt_l = (g_terms or '').strip().lower()
-    if not gt_l or gt_l == 'unknown':
-        return '?'
-    if 'russia' in gt_l:
-        return 'RU'
-    if 'belarus' in gt_l:
-        return 'BY'
-    if 'china' in gt_l:
-        return 'CN'
-    for cc, prof in COUNTRY_PROFILES.items():
-        if any(t in gt_l for t in prof.get('terms', ())):
-            return cc
-    return g_terms[:8]
-
-
-def _parse_google_terms_country(body):
-    m = re.search(r'Country version:(?:<[^>]+>|\s)*([A-Za-z][A-Za-z &\-\'\.]{1,40})', body or '')
-    if not m:
-        return 'unknown'
-    return re.sub(r'\s+', ' ', m.group(1)).strip(' .,:;')
-
-
-def _parse_google_one_country(body):
-    m = re.search(r'country="([A-Z]{2})"', body or '')
-    return m.group(1) if m else 'unknown'
-
-
-def _parse_google_one_currency(body):
-    txt = body or ''
-    if not txt:
-        return 'unknown'
-    # 1. Приоритет: массив тарифов AF_initDataCallback вида ["JPY", 290000000] / ["SGD", ...] / ["SEK", ...]
-    counts = {}
-    for code in re.findall(r'\["([A-Z]{3})",\s*\d', txt):
-        if code in KNOWN_CURRENCIES:
-            counts[code] = counts.get(code, 0) + 1
-    if counts:
-        return max(counts.items(), key=lambda kv: kv[1])[0]
-
-    # 2. Видимые цены на карточках тарифов (игнорируя статический JSON-LD "priceCurrency": "USD")
-    sym_rules = (
-        (r'(?:S\$|SGD)\s*\d', 'SGD'),
-        (r'(?:HK\$|HKD)\s*\d', 'HKD'),
-        (r'(?:NT\$|TWD)\s*\d', 'TWD'),
-        (r'(?:A\$|AUD)\s*\d', 'AUD'),
-        (r'(?:CA\$|C\$|CAD)\s*\d', 'CAD'),
-        (r'(?:NZ\$|NZD)\s*\d', 'NZD'),
-        (r'(?:¥|￥|JPY)\s*\d', 'JPY'),
-        (r'(?:€|EUR)\s*\d|\d[\d,\.\s]*€', 'EUR'),
-        (r'(?:£|GBP)\s*\d', 'GBP'),
-        (r'(?:CHF)\s*\d|\d[\d,\.\s]*CHF', 'CHF'),
-        (r'(?:SEK)\s*\d|\d[\d,\.\s]*SEK', 'SEK'),
-        (r'(?:NOK)\s*\d|\d[\d,\.\s]*NOK', 'NOK'),
-        (r'(?:DKK)\s*\d|\d[\d,\.\s]*DKK', 'DKK'),
-        (r'(?:₹|INR)\s*\d', 'INR'),
-        (r'(?:₩|KRW)\s*\d', 'KRW'),
-        (r'(?:₽|RUB)\s*\d', 'RUB'),
-        (r'(?:₺|TRY)\s*\d', 'TRY'),
-        (r'(?:zł|PLN)\s*\d|\d[\d,\.\s]*zł', 'PLN'),
-        (r'(?:R\$|BRL)\s*\d', 'BRL'),
-        (r'(?:US\$|\$)\s*\d[\d,\.]*\s*(?:/mo|/month|per month)', 'USD'),
-    )
-    for pat, code in sym_rules:
-        if re.search(pat, txt, re.I):
-            return code
-    if re.search(r'\d[\d,\.\s]*kr\s*(?:/mo|/mån|/month)', txt, re.I):
-        return 'SEK'
-    return 'unknown'
-
-
-def _parse_youtube_gl(body):
-    m = re.search(r'"GL"\s*:\s*"([A-Z]{2})"', body or '')
-    return m.group(1) if m else 'unknown'
-
-
-def _parse_google_search_captcha(resp):
-    status = resp.get('status', 0)
-    locs = ' '.join(resp.get('locations') or []).lower()
-    body = (resp.get('body') or '').lower()
-    if status == 0:
-        return 'error', 'Нет сети', f'HTTP 0 ({resp.get("ttfb_ms", 0)} ms)'
-    if '/sorry/' in locs or 'sorry/index' in body or 'unusual traffic from your computer network' in body or status == 429:
-        return 'warn', 'Капча (/sorry/)', f'HTTP {status} → /sorry/ ({resp.get("ttfb_ms", 0)} ms)'
-    if status == 200:
-        return 'good', 'Без капчи', f'HTTP 200 ({resp.get("ttfb_ms", 0)} ms)'
-    if status in (301, 302, 303, 307, 308):
-        if 'consent.google.' in locs:
-            return 'good', 'Без капчи (consent)', f'HTTP {status} → consent ({resp.get("ttfb_ms", 0)} ms)'
-        return 'warn', f'Редирект {status}', f'HTTP {status} ({resp.get("ttfb_ms", 0)} ms)'
-    return 'warn', f'HTTP {status}', f'HTTP {status} ({resp.get("ttfb_ms", 0)} ms)'
-
-
-def _classify_google_region(g_terms, g_terms_code):
-    gt_l = (g_terms or '').strip().lower()
-    code = (g_terms_code or '').strip().upper()
-    if any(w in gt_l for w in BLOCKED_TERMS_KEYWORDS) or code in BLOCKED_AI_COUNTRIES:
-        return 'bad', f'Заблокированный регион Google ({g_terms})'
-    if code in EEA_RESTRICTED_COUNTRIES:
-        return 'warn', f'ЕЭЗ/ограниченный регион ({g_terms}): часть функций Gemini (Задачи и др.) может быть недоступна'
-    if not gt_l or gt_l == 'unknown':
-        return 'warn', 'Не удалось определить регион в Google Terms'
-    return 'good', ''
-
-
-def _has_geo_block_redirect(resp):
-    locs = ' '.join(resp.get('locations') or []).lower()
-    return any(w in locs for w in ('unsupported', 'notavailable', 'not-available', 'available_regions', '/blocked', 'country-not-supported'))
-
-
-def check_ip_and_ai_services():
-    with ThreadPoolExecutor(max_workers=20) as ex:
-        f_ipinfo = ex.submit(_curl_request, 'https://ipinfo.io/json', 'GET', None, None, True, 5)
-        f_ipquery = ex.submit(_curl_request, 'https://api.ipquery.io/?format=json', 'GET', None, None, True, 5)
-        f_ipapi = ex.submit(
-            _curl_request,
-            'http://ip-api.com/json/?fields=status,countryCode,city,timezone,offset,isp,org,as,proxy,hosting,mobile',
-            'GET', None, None, True, 5
-        )
-        f_cf_fast = ex.submit(_curl_request, 'https://1.1.1.1/cdn-cgi/trace', 'GET', None, None, True, 4)
-
-        # Раздельная проверка реальной геолокации в Google (устойчиво к сплит-роутингу / WARP)
-        f_g_terms = ex.submit(_curl_request, 'https://policies.google.com/terms?hl=en', 'GET', None, None, True, 5)
-        f_g_one = ex.submit(_curl_request, 'https://one.google.com/', 'GET', None, None, True, 5)
-        f_g_plans = ex.submit(
-            _curl_request, 'https://one.google.com/about/plans', 'GET',
-            {'Accept-Language': 'en-US,en;q=0.9'}, None, True, 5
-        )
-        f_yt = ex.submit(_curl_request, 'https://www.youtube.com/', 'GET', None, None, True, 5)
-        f_g_search = ex.submit(_curl_request, 'https://www.google.com/search?q=weather', 'GET', None, None, False, 5)
-        f_g_gemini = ex.submit(_curl_request, 'https://gemini.google.com/app', 'GET', None, None, False, 5)
-        f_g_aistudio = ex.submit(_curl_request, 'https://aistudio.google.com/', 'GET', None, None, False, 5)
-
-        # AI-сервисы и скорость отклика (TTFB)
-        f_oai_api = ex.submit(_curl_request, 'https://api.openai.com/v1/models', 'GET', None, None, True, 5)
-        f_oai_web = ex.submit(_curl_request, 'https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27', 'GET', None, None, True, 5)
-        f_oai_trace = ex.submit(_curl_request, 'https://chatgpt.com/cdn-cgi/trace', 'GET', None, None, True, 5)
-
-        f_cl_api = ex.submit(
-            _curl_request, 'https://api.anthropic.com/v1/messages', 'POST',
-            {'Content-Type': 'application/json', 'anthropic-version': '2023-06-01'}, '{}', True, 5
-        )
-        f_cl_trace = ex.submit(_curl_request, 'https://claude.ai/cdn-cgi/trace', 'GET', None, None, True, 5)
-
-        f_gr_api = ex.submit(_curl_request, 'https://api.x.ai/v1/models', 'GET', None, None, True, 5)
-        f_gr_trace = ex.submit(_curl_request, 'https://grok.com/cdn-cgi/trace', 'GET', None, None, True, 5)
-
-        f_px_api = ex.submit(
-            _curl_request, 'https://api.perplexity.ai/chat/completions', 'POST',
-            {'Content-Type': 'application/json'}, '{}', True, 5
-        )
-        f_px_trace = ex.submit(_curl_request, 'https://www.perplexity.ai/cdn-cgi/trace', 'GET', None, None, True, 5)
-
-        f_ms_api = ex.submit(_curl_request, 'https://api.mistral.ai/v1/models', 'GET', None, None, True, 5)
-
-        r_ipinfo = f_ipinfo.result()
-        r_ipquery = f_ipquery.result()
-        r_ipapi = f_ipapi.result()
-        r_cf_fast = f_cf_fast.result()
-
-        info = {}
-        if r_ipinfo['body'].strip().startswith('{'):
-            try:
-                info = json.loads(r_ipinfo['body'])
-            except Exception:
-                pass
-        iq = {}
-        if r_ipquery['body'].strip().startswith('{'):
-            try:
-                iq = json.loads(r_ipquery['body'])
-            except Exception:
-                pass
-        ia = {}
-        if r_ipapi['body'].strip().startswith('{'):
-            try:
-                ia = json.loads(r_ipapi['body'])
-            except Exception:
-                pass
-        cf_tr = _parse_cf_trace(r_cf_fast['body'])
-
-        ip = info.get('ip') or iq.get('ip') or cf_tr.get('ip') or '?'
-        r_pcheck = {'body': ''}
-        if ip and ip != '?' and _valid_ip_str(ip):
-            r_pcheck = _curl_request(f'https://proxycheck.io/v2/{ip}?vpn=1&asn=1&risk=1', timeout=5)
-        pc_data = {}
-        if r_pcheck['body'].strip().startswith('{'):
-            try:
-                pc_raw = json.loads(r_pcheck['body'])
-                if pc_raw.get('status') == 'ok' and isinstance(pc_raw.get(ip), dict):
-                    pc_data = pc_raw[ip]
-            except Exception:
-                pass
-
-        r_g_terms = f_g_terms.result()
-        r_g_one = f_g_one.result()
-        r_g_plans = f_g_plans.result()
-        r_yt = f_yt.result()
-        r_g_search = f_g_search.result()
-        r_g_gemini = f_g_gemini.result()
-        r_g_aistudio = f_g_aistudio.result()
-        r_oai_api = f_oai_api.result()
-        r_oai_web = f_oai_web.result()
-        r_oai_trace = f_oai_trace.result()
-        r_cl_api = f_cl_api.result()
-        r_cl_trace = f_cl_trace.result()
-        r_gr_api = f_gr_api.result()
-        r_gr_trace = f_gr_trace.result()
-        r_px_api = f_px_api.result()
-        r_px_trace = f_px_trace.result()
-        r_ms_api = f_ms_api.result()
-
-    country = (
-        info.get('country')
-        or iq.get('location', {}).get('country_code')
-        or ia.get('countryCode')
-        or cf_tr.get('loc')
-        or '?'
-    ).upper()
-    city = info.get('city') or iq.get('location', {}).get('city') or ia.get('city') or '?'
-    org_full = info.get('org') or (
-        f"{iq.get('isp', {}).get('asn', '')} {iq.get('isp', {}).get('org', '')}".strip()
-    ) or ia.get('as') or '?'
-    m_asn = re.search(r'\b(AS\d+)\b', org_full or '')
-    asn = m_asn.group(1) if m_asn else (iq.get('isp', {}).get('asn') or pc_data.get('asn') or '?')
-    org_name = re.sub(r'^AS\d+\s*', '', org_full or '').strip() or ia.get('org') or ia.get('isp') or '?'
-    iana_tz = info.get('timezone') or iq.get('location', {}).get('timezone') or ia.get('timezone') or ''
-    utc_offset = ia.get('offset') if isinstance(ia.get('offset'), (int, float)) else None
-    win_tz = resolve_windows_tz(iana_tz=iana_tz, country_code=country, utc_offset=utc_offset)
-    country_name = get_country_display_name(country)
-
-    iq_risk = iq.get('risk') if isinstance(iq.get('risk'), dict) else {}
-    is_tor = bool(iq_risk.get('is_tor'))
-    is_vpn = bool(iq_risk.get('is_vpn')) or (str(pc_data.get('type', '')).upper() == 'VPN') or (pc_data.get('proxy') == 'yes')
-    is_proxy = bool(iq_risk.get('is_proxy')) or bool(ia.get('proxy'))
-    is_dc = bool(iq_risk.get('is_datacenter')) or bool(ia.get('hosting')) or ('host' in str(pc_data.get('type', '')).lower())
-    is_mobile = bool(iq_risk.get('is_mobile')) or bool(ia.get('mobile'))
-
-    scores = []
-    if isinstance(pc_data.get('risk'), (int, float)):
-        scores.append(int(pc_data['risk']))
-    if isinstance(iq_risk.get('risk_score'), (int, float)):
-        scores.append(int(iq_risk['risk_score']))
-    risk_score = max(scores) if scores else None
-
-    flags = []
-    if is_tor:
-        flags.append('Tor')
-    if is_vpn:
-        flags.append('VPN')
-    if is_proxy:
-        flags.append('Proxy')
-    if is_dc:
-        flags.append('Datacenter/Hosting')
-    if is_mobile:
-        flags.append('Mobile')
-    if not flags and ip != '?':
-        flags.append('Residential')
-    ip_type = 'Datacenter/Hosting' if is_dc else ('Tor' if is_tor else ('VPN' if is_vpn else ('Proxy' if is_proxy else ('Mobile' if is_mobile else ('Residential' if ip != '?' else '?')))))
-    ip_short_type = 'VPS' if is_dc else ('VPN' if is_vpn else ('Proxy' if is_proxy else ('Tor' if is_tor else ('Mobile' if is_mobile else 'Res'))))
-
-    if ip == '?' or country in BLOCKED_AI_COUNTRIES or is_tor or (risk_score is not None and risk_score >= 67):
-        clean_level = 'bad'
-    elif is_vpn or is_proxy or is_dc or (risk_score is not None and risk_score >= 33):
-        clean_level = 'warn'
-    else:
-        clean_level = 'good'
-
-    if clean_level == 'good':
-        clean_label = f"Чистый (риск {risk_score if risk_score is not None else 0}/100, {ip_type})"
-    elif clean_level == 'warn':
-        r_txt = f"риск {risk_score}/100, " if risk_score is not None else ''
-        clean_label = f"Средний ({r_txt}{', '.join(flags)})"
-    else:
-        r_txt = f"риск {risk_score}/100, " if risk_score is not None else ''
-        why = 'страна в блоке' if country in BLOCKED_AI_COUNTRIES else (', '.join(flags) or 'нет сети')
-        clean_label = f"Грязный ({r_txt}{why})"
-
-    # --- 1. Google AI + раздельная геолокация (сплит-роутинг / WARP) ---
-    g_terms = _parse_google_terms_country(r_g_terms['body'])
-    g_terms_code = _short_terms_code(g_terms)
-    g_one = _parse_google_one_country(r_g_one['body'])
-    if g_one == 'unknown':
-        g_one = _parse_google_one_country(r_g_plans['body'])
-    g_one_currency = _parse_google_one_currency(r_g_plans['body'])
-    yt_gl = _parse_youtube_gl(r_yt['body'])
-    g_search_level, g_search_label, g_search_detail = _parse_google_search_captcha(r_g_search)
-
-    gem_locs = ' '.join(r_g_gemini['locations']).lower()
-    gem_ok = r_g_gemini['status'] in (200, 301, 302, 303, 307, 308) and not any(
-        w in gem_locs for w in ('/faq', 'unsupported', 'notavailable', 'not-available')
-    )
-    ais_locs = ' '.join(r_g_aistudio['locations']).lower()
-    ais_ok = r_g_aistudio['status'] in (200, 301, 302, 303, 307, 308) and not any(
-        w in ais_locs for w in ('available_regions', 'unsupported', 'notavailable')
-    )
-
-    g_reg_level, g_reg_warning = _classify_google_region(g_terms, g_terms_code)
-    g_one_blocked = g_one in BLOCKED_AI_COUNTRIES
-    g_one_restricted = g_one in EEA_RESTRICTED_COUNTRIES
-    if not g_reg_warning and g_one_restricted:
-        g_reg_warning = f'Google One в ограниченном/ЕЭЗ регионе ({g_one}): часть функций Gemini может быть ограничена'
-
-    # Сплит-роутинг: базовый IP (ipinfo) != реальная страна в Google Terms / Google One
-    known_google_cc = g_terms_code if (len(g_terms_code) == 2 and g_terms_code.isalpha()) else (g_one if g_one != 'unknown' else '')
-    split_routing = bool(
-        country not in ('?', '')
-        and known_google_cc
-        and (
-            (len(g_terms_code) == 2 and g_terms_code != country)
-            or (g_one != 'unknown' and g_one != country)
-        )
-    )
-
-    if (
-        g_reg_level == 'bad'
-        or g_one_blocked
-        or not gem_ok
-        or not ais_ok
-        or r_g_terms['status'] == 0
-    ):
-        g_level = 'bad'
-        g_short = 'БЛОК' if (g_reg_level == 'bad' or g_one_blocked or not gem_ok or not ais_ok) else 'Ошибка'
-    elif g_reg_level == 'warn' or g_one_restricted:
-        g_level = 'warn'
-        g_short = f"ЕЭЗ ({g_terms_code})" if g_terms_code in EEA_RESTRICTED_COUNTRIES else f"Огр. ({g_terms_code})"
-    elif known_google_cc and (g_one == 'unknown' or g_one == known_google_cc):
-        g_level = 'good'
-        g_short = f'OK ({known_google_cc})'
-    else:
-        g_level = 'warn'
-        g_short = f"{g_terms_code}/One:{g_one}"
-
-    g_ttfb = r_g_gemini['ttfb_ms']
-    one_cur_txt = f"{g_one} ({g_one_currency})" if g_one_currency != 'unknown' else g_one
-    g_detail = (
-        f"Terms: {g_terms} [{g_terms_code}] | One: {one_cur_txt} | YT: {yt_gl} | "
-        f"Search: {g_search_label} | "
-        f"Gemini: {'OK' if gem_ok else 'Блок/редирект'} (HTTP {r_g_gemini['status']}, {r_g_gemini['ttfb_ms']} ms) | "
-        f"AI Studio: {'OK' if ais_ok else 'Блок/редирект'} (HTTP {r_g_aistudio['status']}, {r_g_aistudio['ttfb_ms']} ms)"
-    )
-
-    # --- 2. ChatGPT / OpenAI ---
-    oai_tr = _parse_cf_trace(r_oai_trace['body'])
-    oai_loc = oai_tr.get('loc', '?')
-    oai_api_body = r_oai_api['body'].lower()
-    oai_web_body = r_oai_web['body'].lower()
-    oai_geo_block = (
-        'unsupported_country' in oai_api_body
-        or 'unsupported_country' in oai_web_body
-        or _has_geo_block_redirect(r_oai_api)
-        or _has_geo_block_redirect(r_oai_web)
-        or oai_loc in BLOCKED_AI_COUNTRIES
-    )
-    oai_api_ok = r_oai_api['status'] in (200, 401) and not oai_geo_block
-    oai_web_ok = r_oai_web['status'] in (200, 401) and not oai_geo_block
-    oai_web_cf = _is_cf_challenge(r_oai_web)
-    if oai_geo_block or r_oai_api['status'] in (403, 451):
-        oai_level, oai_short = 'bad', f"БЛОК ({oai_loc})"
-    elif oai_api_ok and oai_web_ok:
-        oai_level, oai_short = 'good', f"OK ({oai_loc})"
-    elif oai_api_ok and oai_web_cf:
-        oai_level, oai_short = 'warn', f"CF-чек ({oai_loc})"
-    elif r_oai_api['status'] == 0:
-        oai_level, oai_short = 'bad', 'Нет сети'
-    else:
-        oai_level, oai_short = 'warn', f"HTTP {r_oai_api['status']}/{r_oai_web['status']}"
-    oai_ttfb = r_oai_api['ttfb_ms']
-    oai_detail = (
-        f"CF: {oai_loc} ({oai_tr.get('colo', '?')}) | "
-        f"API: HTTP {r_oai_api['status']} ({r_oai_api['ttfb_ms']} ms) | "
-        f"Web: HTTP {r_oai_web['status']} ({'OK' if oai_web_ok else ('CF-капча' if oai_web_cf else 'блок/ошибка')}, {r_oai_web['ttfb_ms']} ms)"
-    )
-
-    # --- 3. Claude / Anthropic ---
-    cl_tr = _parse_cf_trace(r_cl_trace['body'])
-    cl_loc = cl_tr.get('loc', '?')
-    cl_body = r_cl_api['body'].lower()
-    cl_geo_block = (
-        r_cl_api['status'] in (403, 451)
-        or _has_geo_block_redirect(r_cl_api)
-        or 'not available' in cl_body
-        or 'region' in cl_body
-        or cl_loc in BLOCKED_AI_COUNTRIES
-    )
-    cl_ok = r_cl_api['status'] in (200, 400, 401) and not cl_geo_block
-    if cl_geo_block:
-        cl_level, cl_short = 'bad', f"БЛОК ({cl_loc})"
-    elif cl_ok:
-        cl_level, cl_short = 'good', f"OK ({cl_loc})"
-    elif r_cl_api['status'] == 0:
-        cl_level, cl_short = 'bad', 'Нет сети'
-    else:
-        cl_level, cl_short = 'warn', f"HTTP {r_cl_api['status']}"
-    cl_ttfb = r_cl_api['ttfb_ms']
-    cl_detail = (
-        f"CF: {cl_loc} ({cl_tr.get('colo', '?')}) | "
-        f"API: HTTP {r_cl_api['status']} ({'OK' if cl_ok else 'блок/ошибка'}, {cl_ttfb} ms)"
-    )
-
-    # --- 4. Grok / xAI ---
-    gr_tr = _parse_cf_trace(r_gr_trace['body'])
-    gr_loc = gr_tr.get('loc', '?')
-    gr_geo_block = r_gr_api['status'] in (403, 451) or _has_geo_block_redirect(r_gr_api) or gr_loc in BLOCKED_AI_COUNTRIES
-    gr_ok = r_gr_api['status'] in (200, 401) and not gr_geo_block
-    if gr_geo_block:
-        gr_level, gr_short = 'bad', f"БЛОК ({gr_loc})"
-    elif gr_ok:
-        gr_level, gr_short = 'good', f"OK ({gr_loc})"
-    elif r_gr_api['status'] == 0:
-        gr_level, gr_short = 'bad', 'Нет сети'
-    else:
-        gr_level, gr_short = 'warn', f"HTTP {r_gr_api['status']}"
-    gr_ttfb = r_gr_api['ttfb_ms']
-    gr_detail = (
-        f"CF: {gr_loc} ({gr_tr.get('colo', '?')}) | "
-        f"API: HTTP {r_gr_api['status']} ({'OK' if gr_ok else 'блок/ошибка'}, {gr_ttfb} ms)"
-    )
-
-    # --- 5. Perplexity ---
-    px_tr = _parse_cf_trace(r_px_trace['body'])
-    px_loc = px_tr.get('loc', '?')
-    px_cf = _is_cf_challenge(r_px_api)
-    px_geo_block = (
-        (r_px_api['status'] in (403, 451) and not px_cf)
-        or _has_geo_block_redirect(r_px_api)
-        or px_loc in BLOCKED_AI_COUNTRIES
-    )
-    px_ok = r_px_api['status'] in (200, 400, 401) and not px_geo_block
-    if px_geo_block:
-        px_level, px_short = 'bad', f"БЛОК ({px_loc})"
-    elif px_ok:
-        px_level, px_short = 'good', f"OK ({px_loc})"
-    elif px_cf:
-        px_level, px_short = 'warn', f"CF-чек ({px_loc})"
-    elif r_px_api['status'] == 0:
-        px_level, px_short = 'bad', 'Нет сети'
-    else:
-        px_level, px_short = 'warn', f"HTTP {r_px_api['status']}"
-    px_ttfb = r_px_api['ttfb_ms']
-    px_detail = (
-        f"CF: {px_loc} ({px_tr.get('colo', '?')}) | "
-        f"API: HTTP {r_px_api['status']} ({'OK' if px_ok else ('CF-капча' if px_cf else 'блок/ошибка')}, {px_ttfb} ms)"
-    )
-
-    # --- 6. Mistral ---
-    ms_geo_block = r_ms_api['status'] in (403, 451) or _has_geo_block_redirect(r_ms_api) or country in BLOCKED_AI_COUNTRIES
-    ms_ok = r_ms_api['status'] in (200, 401) and not ms_geo_block
-    if ms_geo_block:
-        ms_level, ms_short = 'bad', 'БЛОК'
-    elif ms_ok:
-        ms_level, ms_short = 'good', 'OK'
-    elif r_ms_api['status'] == 0:
-        ms_level, ms_short = 'bad', 'Нет сети'
-    else:
-        ms_level, ms_short = 'warn', f"HTTP {r_ms_api['status']}"
-    ms_ttfb = r_ms_api['ttfb_ms']
-    ms_detail = f"API: HTTP {r_ms_api['status']} ({'OK' if ms_ok else 'блок/ошибка'}, {ms_ttfb} ms)"
-
-    services = [
-        {'key': 'google', 'name': 'Google AI', 'level': g_level, 'short': g_short, 'region': known_google_cc or g_terms_code, 'ttfb_ms': g_ttfb, 'detail': g_detail},
-        {'key': 'chatgpt', 'name': 'ChatGPT', 'level': oai_level, 'short': oai_short, 'region': oai_loc, 'ttfb_ms': oai_ttfb, 'detail': oai_detail},
-        {'key': 'claude', 'name': 'Claude', 'level': cl_level, 'short': cl_short, 'region': cl_loc, 'ttfb_ms': cl_ttfb, 'detail': cl_detail},
-        {'key': 'grok', 'name': 'Grok', 'level': gr_level, 'short': gr_short, 'region': gr_loc, 'ttfb_ms': gr_ttfb, 'detail': gr_detail},
-        {'key': 'perplexity', 'name': 'Perplexity', 'level': px_level, 'short': px_short, 'region': px_loc, 'ttfb_ms': px_ttfb, 'detail': px_detail},
-        {'key': 'mistral', 'name': 'Mistral', 'level': ms_level, 'short': ms_short, 'region': country, 'ttfb_ms': ms_ttfb, 'detail': ms_detail},
-    ]
-
-    any_service_bad = any(s['level'] == 'bad' for s in services)
-    overall_ok = (g_level == 'good' and not any_service_bad and clean_level != 'bad' and country not in BLOCKED_AI_COUNTRIES)
-
-    return {
-        'ok': overall_ok,
-        'ip': ip,
-        'ipinfo_country': country,
-        'country_name': country_name,
-        'city': city,
-        'asn': asn,
-        'org_name': org_name,
-        'org': org_full,
-        'ip_type': ip_type,
-        'ip_short_type': ip_short_type,
-        'iana_tz': iana_tz,
-        'utc_offset': utc_offset,
-        'win_tz': win_tz,
-        'g_terms': g_terms,
-        'g_terms_code': g_terms_code,
-        'g_terms_ms': r_g_terms['ttfb_ms'],
-        'g_one': g_one,
-        'g_one_ms': r_g_one['ttfb_ms'],
-        'g_one_currency': g_one_currency,
-        'g_plans_ms': r_g_plans['ttfb_ms'],
-        'yt_gl': yt_gl,
-        'yt_ms': r_yt['ttfb_ms'],
-        'g_search_level': g_search_level,
-        'g_search_label': g_search_label,
-        'g_search_detail': g_search_detail,
-        'g_search_status': r_g_search['status'],
-        'g_search_ms': r_g_search['ttfb_ms'],
-        'g_gemini_status': r_g_gemini['status'],
-        'g_gemini_ok': gem_ok,
-        'g_gemini_ms': r_g_gemini['ttfb_ms'],
-        'g_aistudio_status': r_g_aistudio['status'],
-        'g_aistudio_ok': ais_ok,
-        'g_aistudio_ms': r_g_aistudio['ttfb_ms'],
-        'g_region_level': g_reg_level,
-        'g_region_warning': g_reg_warning,
-        'split_routing': split_routing,
-        'clean_level': clean_level,
-        'clean_label': clean_label,
-        'risk_score': risk_score,
-        'flags': flags,
-        'pc_type': pc_data.get('type', '?'),
-        'pc_proxy': pc_data.get('proxy', '?'),
-        'pc_risk': pc_data.get('risk', '?'),
-        'iq_risk': iq_risk.get('risk_score', '?'),
-        'services': services,
-        'any_service_bad': any_service_bad,
-    }
-
-
-def write_watcher():
-    with open(WATCH_PY, 'w', encoding='utf-8') as f:
-        f.write(WATCHER_SOURCE)
-
-
-def consume_kill_event(path=KILL_EVENT_PATH):
-    if not os.path.exists(path):
-        return None
-    try:
-        with open(path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
-
-
-def parse_semver(ver_str):
-    s = (ver_str or '').strip().lstrip('vV.')
-    nums = [int(x) for x in re.findall(r'\d+', s)[:4]]
-    while len(nums) < 3:
-        nums.append(0)
-    return tuple(nums)
-
-
-def check_github_update(current_version=APP_VERSION, api_url=GITHUB_LATEST_RELEASE_API):
-    resp = _curl_request(
-        api_url,
-        headers={
-            'Accept': 'application/vnd.github+json',
-            'X-GitHub-Api-Version': '2022-11-28',
-        },
-        timeout=8,
-    )
-    if resp['status'] != 200 or not resp['body'].strip().startswith('{'):
-        err = resp.get('error') or f"HTTP {resp.get('status', 0)}"
-        return {'ok': False, 'error': err, 'current_version': current_version}
-    try:
-        data = json.loads(resp['body'])
-    except Exception as e:
-        return {'ok': False, 'error': str(e), 'current_version': current_version}
-
-    tag = (data.get('tag_name') or '').strip()
-    latest_ver = tag.lstrip('vV')
-    if not latest_ver:
-        return {'ok': False, 'error': 'Не удалось определить версию релиза.', 'current_version': current_version}
-
-    assets = data.get('assets') or []
-    zip_asset = None
-    for a in assets:
-        name = (a.get('name') or '').lower()
-        if name.endswith('.zip') and 'setup' in name:
-            zip_asset = a
-            break
-    if not zip_asset:
-        for a in assets:
-            if (a.get('name') or '').lower().endswith('.zip'):
-                zip_asset = a
-                break
-
-    zip_url = (zip_asset or {}).get('browser_download_url') or ''
-    zip_name = (zip_asset or {}).get('name') or ''
-    digest = ((zip_asset or {}).get('digest') or '').strip()
-    expected_sha256 = digest.split(':', 1)[1].strip().upper() if digest.lower().startswith('sha256:') else ''
-    update_avail = parse_semver(latest_ver) > parse_semver(current_version)
-
-    return {
-        'ok': True,
-        'update_available': update_avail,
-        'current_version': current_version,
-        'latest_version': latest_ver,
-        'tag': tag,
-        'zip_url': zip_url,
-        'zip_name': zip_name,
-        'expected_sha256': expected_sha256,
-        'release_url': data.get('html_url') or f'https://github.com/{GITHUB_REPO}/releases/latest',
-        'notes': (data.get('body') or '').strip(),
-    }
-
-
-def _sha256_file(path):
-    h = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for chunk in iter(lambda: f.read(65536), b''):
-            h.update(chunk)
-    return h.hexdigest().upper()
-
-
-UPDATE_ALLOWED_EXTS = frozenset({'.py', '.ico', '.md', '.bat', '.ps1', '.json', ''})
-UPDATE_MAX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
-
-
-def apply_update_from_zip(zip_path, target_dir=APP_DIR, expected_sha256='', backup_dir=BACKUP_DIR):
-    if not os.path.exists(zip_path):
-        raise FileNotFoundError(f'Архив обновления не найден: {zip_path}')
-    if expected_sha256:
-        actual = _sha256_file(zip_path)
-        if actual != expected_sha256.upper():
-            raise RuntimeError(f'Ошибка SHA-256: ожидалось {expected_sha256}, получено {actual}')
-
-    stage = tempfile.mkdtemp(prefix='cc_upd_')
-    try:
-        stage_real = os.path.realpath(stage)
-        total_size = 0
-        with zipfile.ZipFile(zip_path, 'r') as zf:
-            for info in zf.infolist():
-                norm_name = info.filename.replace('\\', '/')
-                if norm_name.startswith('/') or '..' in norm_name.split('/'):
-                    raise RuntimeError(f'Заблокирован Zip-Slip путь в архиве: {info.filename}')
-                dest_real = os.path.realpath(os.path.join(stage_real, info.filename))
-                if not (dest_real == stage_real or dest_real.startswith(stage_real + os.sep)):
-                    raise RuntimeError(f'Заблокирован выход за пределы каталога: {info.filename}')
-                total_size += max(0, info.file_size)
-                if total_size > UPDATE_MAX_UNCOMPRESSED_BYTES:
-                    raise RuntimeError('Превышен допустимый размер архива обновления (Zip-Bomb защита).')
-                if not info.is_dir():
-                    base = os.path.basename(norm_name)
-                    _, ext = os.path.splitext(base.lower())
-                    if ext not in UPDATE_ALLOWED_EXTS and base != 'VERSION':
-                        raise RuntimeError(f'Запрещённый тип файла в архиве обновления: {base}')
-            zf.extractall(stage_real)
-
-        src_root = None
-        for root_dir, _dirs, files in os.walk(stage_real):
-            if 'hub.py' in files:
-                src_root = root_dir
-                break
-        if not src_root:
-            raise RuntimeError('В архиве обновления не найден hub.py')
-
-        # Проверяем синтаксис ВСЕХ .py файлов до копирования
-        py_files = []
-        for rdir, _ds, fs in os.walk(src_root):
-            for fn in fs:
-                if fn.endswith('.py'):
-                    fp = os.path.join(rdir, fn)
-                    py_files.append(fp)
-                    with open(fp, 'r', encoding='utf-8') as f:
-                        compile(f.read(), fp, 'exec')
-
-        rel_to_copy = []
-        for base_rel in (
-            'hub.py', 'icon.ico', 'README.md', 'VERSION',
-            'Запустить_Хаб.bat', 'Установить.bat', 'Удалить.bat',
-            os.path.join('installer', 'install.ps1'),
-            os.path.join('installer', 'uninstall.ps1'),
-        ):
-            if os.path.exists(os.path.join(src_root, base_rel)):
-                rel_to_copy.append(base_rel)
-        core_src = os.path.join(src_root, 'core')
-        if os.path.isdir(core_src):
-            for fn in sorted(os.listdir(core_src)):
-                if fn.endswith('.py'):
-                    rel_to_copy.append(os.path.join('core', fn))
-
-        os.makedirs(target_dir, exist_ok=True)
-        # Бэкап перед обновлением с откатом при ошибке
-        backed_up = []
-        if backup_dir:
-            shutil.rmtree(backup_dir, ignore_errors=True)
-            os.makedirs(backup_dir, exist_ok=True)
-            for rel in rel_to_copy:
-                cur_fp = os.path.join(target_dir, rel)
-                if os.path.exists(cur_fp):
-                    bk_fp = os.path.join(backup_dir, rel)
-                    os.makedirs(os.path.dirname(bk_fp), exist_ok=True)
-                    shutil.copy2(cur_fp, bk_fp)
-                    backed_up.append(rel)
-
-        try:
-            for rel in rel_to_copy:
-                sp = os.path.join(src_root, rel)
-                dp = os.path.join(target_dir, rel)
-                os.makedirs(os.path.dirname(dp), exist_ok=True)
-                shutil.copy2(sp, dp)
-        except Exception:
-            if backup_dir:
-                for rel in backed_up:
-                    bk_fp = os.path.join(backup_dir, rel)
-                    if os.path.exists(bk_fp):
-                        shutil.copy2(bk_fp, os.path.join(target_dir, rel))
-            raise
-        return True
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
-
-
-def download_and_apply_update(update_info, target_dir=APP_DIR):
-    zip_url = (update_info or {}).get('zip_url') or ''
-    if not zip_url:
-        raise RuntimeError('В релизе не найден ZIP-архив для обновления.')
-    tmp_dir = tempfile.mkdtemp(prefix='cc_dl_')
-    try:
-        zip_path = os.path.join(tmp_dir, update_info.get('zip_name') or 'update.zip')
-        res = subprocess.run(
-            ['curl.exe', '-f', '-L', '-s', '--max-time', '60', '-o', zip_path, zip_url],
-            stderr=subprocess.PIPE,
-            creationflags=0x08000000,
-        )
-        if res.returncode != 0 or not os.path.exists(zip_path) or os.path.getsize(zip_path) < 1024:
-            raise RuntimeError('Не удалось скачать архив обновления с GitHub.')
-        apply_update_from_zip(
-            zip_path,
-            target_dir=target_dir,
-            expected_sha256=(update_info or {}).get('expected_sha256') or '',
-        )
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 class HubApp:
@@ -2184,8 +246,12 @@ class HubApp:
         apply_oled_titlebar(self.root)
 
         self.cfg = load_app_config()
+        self.event_log = EventLog(EVENT_LOG_PATH)
+        self.event_log.record('hub', f'Старт Хаба v.{APP_VERSION}')
         # Аварийный откат пояса/GeoID после неожиданного выключения ПК
         self._crash_recovery = recover_after_crash(RECOVERY_PATH, watcher_alive_fn=any_watcher_alive)
+        if self._crash_recovery.get('recovered'):
+            self.event_log.record('recovery', 'Аварийное восстановление пояса/GeoID после прошлого сбоя', level='warn')
         purge_expired_trash(TRASH_DIR)
         self._init_home_tz()
 
@@ -2794,6 +860,7 @@ class HubApp:
         )
         menu.add_separator()
         menu.add_command(label='Аудит утечек и User-Щит (без UAC)...', command=self.show_leak_audit_dialog)
+        menu.add_command(label='Журнал событий и диагностика...', command=self.show_event_log_dialog)
         menu.add_command(label='Настроить AI Guard (настольные AI)...', command=self.show_ai_guard_dialog)
         menu.add_command(label='VPN Guard и список VPN-клиентов...', command=self.show_vpn_guard_dialog)
         menu.add_separator()
@@ -2851,16 +918,17 @@ class HubApp:
         all_meta = self.cfg.get('profile_meta') or {}
         m = all_meta.get(pdir)
         if not isinstance(m, dict):
-            return {'color': 'none', 'note': '', 'home_country': ''}
+            return {'color': 'none', 'note': '', 'home_country': '', 'proxy_url': ''}
         color = m.get('color', 'none')
         if color not in PROFILE_COLORS:
             color = 'none'
         hc = (m.get('home_country') or '').strip().upper()
         if len(hc) != 2 or not hc.isalpha():
             hc = ''
-        return {'color': color, 'note': (m.get('note') or '').strip(), 'home_country': hc}
+        px = (m.get('proxy_url') or '').strip()
+        return {'color': color, 'note': (m.get('note') or '').strip(), 'home_country': hc, 'proxy_url': px}
 
-    def _set_profile_meta(self, pdir, color=None, note=None, home_country=None):
+    def _set_profile_meta(self, pdir, color=None, note=None, home_country=None, proxy_url=None):
         all_meta = self.cfg.setdefault('profile_meta', {})
         cur = self._get_profile_meta(pdir)
         new_color = cur['color'] if color is None else (color if color in PROFILE_COLORS else 'none')
@@ -2868,12 +936,15 @@ class HubApp:
         new_hc = cur['home_country'] if home_country is None else (home_country or '').strip().upper()
         if len(new_hc) != 2 or not new_hc.isalpha():
             new_hc = ''
-        if new_color == 'none' and not new_note and not new_hc:
+        new_px = cur['proxy_url'] if proxy_url is None else (proxy_url or '').strip()
+        if new_color == 'none' and not new_note and not new_hc and not new_px:
             all_meta.pop(pdir, None)
         else:
             entry = {'color': new_color, 'note': new_note}
             if new_hc:
                 entry['home_country'] = new_hc
+            if new_px:
+                entry['proxy_url'] = new_px
             all_meta[pdir] = entry
         save_app_config(self.cfg)
         self.refresh_list(select_dir=pdir)
@@ -3108,9 +1179,9 @@ class HubApp:
         cur_meta = self._get_profile_meta(target['dir'])
 
         dlg = tk.Toplevel(self.root)
-        dlg.title(f"Метка, цвет и страна — {target['dir']}")
-        dlg.geometry('520x385')
-        dlg.minsize(470, 355)
+        dlg.title(f"Метка, страна и прокси — {target['dir']}")
+        dlg.geometry('540x450')
+        dlg.minsize(490, 420)
         dlg.configure(bg=THEME['bg'])
         dlg.transient(self.root)
         dlg.grab_set()
@@ -3151,7 +1222,17 @@ class HubApp:
             dlg, textvariable=bound_var, state='readonly',
             values=[lbl for _, lbl in bound_items], style='Dark.TCombobox', font=('Segoe UI', 9)
         )
-        bound_cb.pack(fill='x', padx=16, pady=(4, 12))
+        bound_cb.pack(fill='x', padx=16, pady=(4, 10))
+
+        tk.Label(
+            dlg, text='Свой прокси профиля (необязательно, например socks5://127.0.0.1:10808):',
+            bg=THEME['bg'], fg=THEME['fg'], font=('Segoe UI', 9), anchor='w'
+        ).pack(fill='x', padx=16)
+        proxy_var = tk.StringVar(value=cur_meta.get('proxy_url', ''))
+        tk.Entry(
+            dlg, textvariable=proxy_var, bg=THEME['card'], fg='#ffffff', insertbackground='#ffffff',
+            relief='flat', font=(self.fonts['mono'], 9), highlightbackground=THEME['border'], highlightcolor=THEME['accent'], highlightthickness=1
+        ).pack(fill='x', padx=16, pady=(4, 10), ipady=5)
 
         tk.Label(dlg, text='Цвет маркировки:', bg=THEME['bg'], fg=THEME['fg'], font=('Segoe UI', 9), anchor='w').pack(fill='x', padx=16, pady=(0, 4))
         sw_holder = tk.Frame(dlg, bg=THEME['bg'])
@@ -3162,16 +1243,22 @@ class HubApp:
         bar.pack(fill='x', padx=16, pady=(0, 14))
 
         def on_save():
+            try:
+                clean_px = normalize_proxy_url(proxy_var.get())
+            except ValueError as e:
+                messagebox.showerror('Некорректный прокси', str(e), parent=dlg)
+                return
             self._set_profile_meta(
                 target['dir'],
                 color=picked_color[0],
                 note=note_var.get(),
                 home_country=lbl_to_cc.get(bound_var.get(), ''),
+                proxy_url=clean_px,
             )
             dlg.destroy()
 
         def on_clear():
-            self._set_profile_meta(target['dir'], color='none', note='', home_country='')
+            self._set_profile_meta(target['dir'], color='none', note='', home_country='', proxy_url='')
             dlg.destroy()
 
         OledButton(bar, text='Сохранить', command=on_save, variant='primary', height=32, padx=14, bg_parent=THEME['bg']).pack(side='left')
@@ -3252,6 +1339,7 @@ class HubApp:
         return bool(get_best_vpn_adapter())
 
     def _on_ai_app_blocked(self, exe_name):
+        self.event_log.record('ai_guard', f'Заблокирован запуск {exe_name} без VPN', level='warn')
         self._show_alert_banner(
             f'AI GUARD ЗАБЛОКИРОВАЛ ЗАПУСК {exe_name} — VPN не активен или IP в блокируемой стране! Включите VPN.'
         )
@@ -3334,6 +1422,7 @@ class HubApp:
 
     def _on_vpn_tunnel_dropped(self, _if_index, adapter_name):
         def handle():
+            self.event_log.record('vpn_guard', f'Обрыв туннеля {adapter_name} — трафик перекрыт (0 мс)', level='bad')
             if self.kill_switch_var.get():
                 kill_all_chrome_processes()
                 self.restore_home_tz()
@@ -4056,8 +2145,69 @@ class HubApp:
             bar, text='Аудит утечек и Щит', command=lambda: (win.destroy(), self.show_leak_audit_dialog()),
             variant='accent_soft', height=32, padx=12, bg_parent=THEME['bg']
         ).pack(side='left', padx=(8, 0))
+        OledButton(
+            bar, text='Журнал', command=lambda: (win.destroy(), self.show_event_log_dialog()),
+            variant='ghost', height=32, padx=10, bg_parent=THEME['bg']
+        ).pack(side='left', padx=(6, 0))
         OledButton(bar, text='Закрыть', command=win.destroy, variant='ghost', height=32, padx=12, bg_parent=THEME['bg']).pack(side='right')
         win.bind('<Escape>', lambda _e: win.destroy())
+
+    def show_event_log_dialog(self):
+        dlg = tk.Toplevel(self.root)
+        dlg.title('Журнал событий и анонимная диагностика')
+        dlg.geometry('760x540')
+        dlg.minsize(640, 440)
+        dlg.configure(bg=THEME['bg'])
+        dlg.transient(self.root)
+        apply_oled_titlebar(dlg)
+
+        tk.Label(
+            dlg, text='Журнал событий Хаба (email и имя пользователя Windows скрываются автоматически)',
+            bg=THEME['bg'], fg=THEME['accent'], font=(self.fonts['ui'], 10, 'bold'), anchor='w'
+        ).pack(fill='x', padx=16, pady=(14, 8))
+
+        wrap = tk.Frame(dlg, bg=THEME['card'], highlightbackground=THEME['border'], highlightthickness=1)
+        wrap.pack(fill='both', expand=True, padx=16, pady=(0, 10))
+        sb = ttk.Scrollbar(wrap, orient='vertical', style='OLED.Vertical.TScrollbar')
+        sb.pack(side='right', fill='y')
+        txt = tk.Text(
+            wrap, bg=THEME['card'], fg=THEME['fg'], relief='flat',
+            font=(self.fonts['mono'], 9), wrap='word', padx=12, pady=10, yscrollcommand=sb.set
+        )
+        txt.pack(side='left', fill='both', expand=True)
+        sb.config(command=txt.yview)
+
+        def reload_log():
+            txt.config(state='normal')
+            txt.delete('1.0', 'end')
+            txt.insert('1.0', self.event_log.format_text(limit=120))
+            txt.config(state='disabled')
+
+        reload_log()
+
+        bar = tk.Frame(dlg, bg=THEME['bg'])
+        bar.pack(fill='x', padx=16, pady=(0, 14))
+
+        def on_copy_anon():
+            chrome_exe = find_chrome()
+            chrome_ver = get_chrome_version(chrome_exe, {}) if chrome_exe else ''
+            bundle = build_anonymous_support_report(
+                APP_VERSION, chrome_ver, self._build_report_text(), self.event_log.format_text(limit=40)
+            )
+            self.root.clipboard_clear()
+            self.root.clipboard_append(bundle)
+            copy_btn.config(text='Скопировано (анонимно)!')
+            dlg.after(1800, lambda: dlg.winfo_exists() and copy_btn.config(text='Копировать для чата (анонимно)'))
+
+        def on_clear():
+            self.event_log.clear()
+            reload_log()
+
+        copy_btn = OledButton(bar, text='Копировать для чата (анонимно)', command=on_copy_anon, variant='primary', height=32, padx=12, bg_parent=THEME['bg'])
+        copy_btn.pack(side='left')
+        OledButton(bar, text='Очистить', command=on_clear, variant='danger', height=32, padx=10, bg_parent=THEME['bg']).pack(side='left', padx=(8, 0))
+        OledButton(bar, text='Закрыть', command=dlg.destroy, variant='ghost', height=32, padx=12, bg_parent=THEME['bg']).pack(side='right')
+        dlg.bind('<Escape>', lambda _e: dlg.destroy())
 
     def show_leak_audit_dialog(self):
         row = self._selected_profile()
@@ -4727,8 +2877,11 @@ class HubApp:
         if not self._confirm_bound_country(row, reg):
             return
         is_vault = bool(row.get('is_vault'))
-        gw = self._ensure_vpn_gateway()
-        use_proxy = bool(gw and gw.is_running)
+        prof_meta = self._get_profile_meta(row['dir'])
+        custom_proxy = (prof_meta.get('proxy_url') or '').strip()
+        gw = None if custom_proxy else self._ensure_vpn_gateway()
+        effective_proxy = custom_proxy or (gw.proxy_url if (gw and gw.is_running) else '')
+        use_proxy = bool(effective_proxy)
 
         args = []
         if is_vault:
@@ -4748,9 +2901,14 @@ class HubApp:
             block_speech_api=bool(self.speech_block_var.get()),
         ))
         if use_proxy:
-            args.extend([f'--proxy-server={gw.proxy_url}', '--proxy-bypass-list=<-loopback>'])
+            args.extend([f'--proxy-server={effective_proxy}', '--proxy-bypass-list=<-loopback>'])
         if start_url:
             args.append(start_url)
+        self.event_log.record(
+            'launch',
+            f"Запуск {'Сейфа' if is_vault else row['dir']} (регион={reg['country']}, proxy={'custom' if custom_proxy else ('vpn_guard' if use_proxy else 'direct')})",
+            level='good',
+        )
 
         if is_vault:
             orig_tz, orig_geo, target_geo = self._apply_region_os_state(reg)

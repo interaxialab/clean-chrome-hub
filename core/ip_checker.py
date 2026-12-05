@@ -1,0 +1,688 @@
+"""Параллельная диагностика внешнего IP, чистоты, сплит-роутинга Google
+(Terms, One, валюта тарифов, YouTube GL, Search CAPTCHA) и доступности/TTFB 6 AI-сервисов."""
+
+import json
+import re
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from core.chrome_engine import get_chrome_user_agent, get_country_display_name, resolve_windows_tz
+from core.constants import (
+    BLOCKED_AI_COUNTRIES,
+    BLOCKED_TERMS_KEYWORDS,
+    COUNTRY_PROFILES,
+    EEA_RESTRICTED_COUNTRIES,
+    KNOWN_CURRENCIES,
+)
+
+
+def _valid_ip_str(val):
+    s = (val or '').strip()
+    return bool(s and ('.' in s or ':' in s) and re.match(r'^[\da-fA-F\.:]+$', s))
+
+
+def quick_check_ip(timeout=2):
+    for url, is_trace in (
+        ('https://1.1.1.1/cdn-cgi/trace', True),
+        ('https://www.cloudflare.com/cdn-cgi/trace', True),
+        ('https://icanhazip.com', False),
+        ('https://api.ipify.org', False),
+    ):
+        try:
+            out = subprocess.check_output(
+                ['curl.exe', '-s', '--max-time', str(timeout), url],
+                stderr=subprocess.DEVNULL, creationflags=0x08000000
+            ).decode('utf-8', 'ignore').strip()
+        except Exception:
+            continue
+        if not out:
+            continue
+        if is_trace:
+            tr = _parse_cf_trace(out)
+            ip_val = tr.get('ip', '')
+            if _valid_ip_str(ip_val):
+                return ip_val, tr.get('loc', '').upper()
+        else:
+            first = out.splitlines()[0].strip()
+            if _valid_ip_str(first):
+                return first, ''
+    return None, ''
+
+
+def _curl_request(url, method='GET', headers=None, data=None, follow=True, timeout=5):
+    ua = get_chrome_user_agent()
+    cmd = ['curl.exe', '-s', '-i', '--max-time', str(timeout), '-A', ua]
+    if follow:
+        cmd.append('-L')
+    if method and method != 'GET':
+        cmd.extend(['-X', method])
+
+    req_headers = {
+        'Cache-Control': 'no-cache',
+        'Pragma': 'no-cache',
+    }
+    if headers:
+        for k, v in headers.items():
+            req_headers[k] = v
+    for k, v in req_headers.items():
+        cmd.extend(['-H', f'{k}: {v}'])
+
+    if data is not None:
+        cmd.extend(['-d', data])
+    cmd.extend(['-w', '\n__CC_TTFB__:%{time_starttransfer}', url])
+
+    t0 = time.perf_counter()
+    try:
+        raw = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, creationflags=0x08000000).decode('utf-8', 'ignore')
+    except Exception as e:
+        elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+        return {'status': 0, 'headers': {}, 'locations': [], 'body': '', 'ttfb_ms': elapsed_ms, 'error': str(e)}
+
+    ttfb_ms = int(round((time.perf_counter() - t0) * 1000))
+    marker = '\n__CC_TTFB__:'
+    idx_m = raw.rfind(marker)
+    if idx_m != -1:
+        ttfb_raw = raw[idx_m + len(marker):].strip().replace(',', '.')
+        raw = raw[:idx_m]
+        try:
+            val_s = float(ttfb_raw)
+            if val_s > 0:
+                ttfb_ms = int(round(val_s * 1000))
+        except Exception:
+            pass
+
+    blocks = re.split(r'\r?\n\r?\n', raw)
+    header_blocks = []
+    body_start = 0
+    for idx, blk in enumerate(blocks):
+        first = blk.lstrip().splitlines()[0] if blk.strip() else ''
+        if first.startswith('HTTP/'):
+            header_blocks.append(blk)
+            body_start = idx + 1
+        else:
+            break
+    body = '\n\n'.join(blocks[body_start:]) if body_start < len(blocks) else ''
+    locations = []
+    last_status = 0
+    last_headers = {}
+    for hb in header_blocks:
+        lines = hb.splitlines()
+        if not lines:
+            continue
+        m = re.match(r'^HTTP/\S+\s+(\d{3})', lines[0].strip())
+        code = int(m.group(1)) if m else 0
+        if 'connection established' in lines[0].lower():
+            continue
+        last_status = code
+        hdrs = {}
+        for ln in lines[1:]:
+            if ':' in ln:
+                hk, hv = ln.split(':', 1)
+                hk_l = hk.strip().lower()
+                hv_s = hv.strip()
+                hdrs[hk_l] = hv_s
+                if hk_l == 'location':
+                    locations.append(hv_s)
+        last_headers = hdrs
+    return {
+        'status': last_status,
+        'headers': last_headers,
+        'locations': locations,
+        'body': body,
+        'ttfb_ms': ttfb_ms,
+        'error': '',
+    }
+
+
+def _parse_cf_trace(body):
+    res = {}
+    for ln in (body or '').splitlines():
+        if '=' in ln:
+            k, v = ln.split('=', 1)
+            res[k.strip()] = v.strip()
+    return res
+
+
+def _is_cf_challenge(resp):
+    body = (resp.get('body') or '').lower()
+    hdrs = resp.get('headers') or {}
+    return (
+        hdrs.get('cf-mitigated', '').lower() == 'challenge'
+        or '<title>just a moment...</title>' in body
+        or 'attention required! | cloudflare' in body
+    )
+
+
+def _google_terms_matches_country(g_terms, country_code):
+    gt_l = (g_terms or '').strip().lower()
+    if not gt_l or gt_l == 'unknown':
+        return False
+    if any(w in gt_l for w in BLOCKED_TERMS_KEYWORDS):
+        return False
+    cc = (country_code or '').strip().upper()
+    prof = COUNTRY_PROFILES.get(cc)
+    if prof and prof.get('terms'):
+        return any(t in gt_l for t in prof['terms'])
+    return True
+
+
+def _short_terms_code(g_terms):
+    gt_l = (g_terms or '').strip().lower()
+    if not gt_l or gt_l == 'unknown':
+        return '?'
+    if 'russia' in gt_l:
+        return 'RU'
+    if 'belarus' in gt_l:
+        return 'BY'
+    if 'china' in gt_l:
+        return 'CN'
+    for cc, prof in COUNTRY_PROFILES.items():
+        if any(t in gt_l for t in prof.get('terms', ())):
+            return cc
+    return g_terms[:8]
+
+
+def _parse_google_terms_country(body):
+    m = re.search(r'Country version:(?:<[^>]+>|\s)*([A-Za-z][A-Za-z &\-\'\.]{1,40})', body or '')
+    if not m:
+        return 'unknown'
+    return re.sub(r'\s+', ' ', m.group(1)).strip(' .,:;')
+
+
+def _parse_google_one_country(body):
+    m = re.search(r'country="([A-Z]{2})"', body or '')
+    return m.group(1) if m else 'unknown'
+
+
+def _parse_google_one_currency(body):
+    txt = body or ''
+    if not txt:
+        return 'unknown'
+    # 1. Приоритет: массив тарифов AF_initDataCallback вида ["JPY", 290000000] / ["SGD", ...] / ["SEK", ...]
+    counts = {}
+    for code in re.findall(r'\["([A-Z]{3})",\s*\d', txt):
+        if code in KNOWN_CURRENCIES:
+            counts[code] = counts.get(code, 0) + 1
+    if counts:
+        return max(counts.items(), key=lambda kv: kv[1])[0]
+
+    # 2. Видимые цены на карточках тарифов (игнорируя статический JSON-LD "priceCurrency": "USD")
+    sym_rules = (
+        (r'(?:S\$|SGD)\s*\d', 'SGD'),
+        (r'(?:HK\$|HKD)\s*\d', 'HKD'),
+        (r'(?:NT\$|TWD)\s*\d', 'TWD'),
+        (r'(?:A\$|AUD)\s*\d', 'AUD'),
+        (r'(?:CA\$|C\$|CAD)\s*\d', 'CAD'),
+        (r'(?:NZ\$|NZD)\s*\d', 'NZD'),
+        (r'(?:¥|￥|JPY)\s*\d', 'JPY'),
+        (r'(?:€|EUR)\s*\d|\d[\d,\.\s]*€', 'EUR'),
+        (r'(?:£|GBP)\s*\d', 'GBP'),
+        (r'(?:CHF)\s*\d|\d[\d,\.\s]*CHF', 'CHF'),
+        (r'(?:SEK)\s*\d|\d[\d,\.\s]*SEK', 'SEK'),
+        (r'(?:NOK)\s*\d|\d[\d,\.\s]*NOK', 'NOK'),
+        (r'(?:DKK)\s*\d|\d[\d,\.\s]*DKK', 'DKK'),
+        (r'(?:₹|INR)\s*\d', 'INR'),
+        (r'(?:₩|KRW)\s*\d', 'KRW'),
+        (r'(?:₽|RUB)\s*\d', 'RUB'),
+        (r'(?:₺|TRY)\s*\d', 'TRY'),
+        (r'(?:zł|PLN)\s*\d|\d[\d,\.\s]*zł', 'PLN'),
+        (r'(?:R\$|BRL)\s*\d', 'BRL'),
+        (r'(?:US\$|\$)\s*\d[\d,\.]*\s*(?:/mo|/month|per month)', 'USD'),
+    )
+    for pat, code in sym_rules:
+        if re.search(pat, txt, re.I):
+            return code
+    if re.search(r'\d[\d,\.\s]*kr\s*(?:/mo|/mån|/month)', txt, re.I):
+        return 'SEK'
+    return 'unknown'
+
+
+def _parse_youtube_gl(body):
+    m = re.search(r'"GL"\s*:\s*"([A-Z]{2})"', body or '')
+    return m.group(1) if m else 'unknown'
+
+
+def _parse_google_search_captcha(resp):
+    status = resp.get('status', 0)
+    locs = ' '.join(resp.get('locations') or []).lower()
+    body = (resp.get('body') or '').lower()
+    if status == 0:
+        return 'error', 'Нет сети', f'HTTP 0 ({resp.get("ttfb_ms", 0)} ms)'
+    if '/sorry/' in locs or 'sorry/index' in body or 'unusual traffic from your computer network' in body or status == 429:
+        return 'warn', 'Капча (/sorry/)', f'HTTP {status} → /sorry/ ({resp.get("ttfb_ms", 0)} ms)'
+    if status == 200:
+        return 'good', 'Без капчи', f'HTTP 200 ({resp.get("ttfb_ms", 0)} ms)'
+    if status in (301, 302, 303, 307, 308):
+        if 'consent.google.' in locs:
+            return 'good', 'Без капчи (consent)', f'HTTP {status} → consent ({resp.get("ttfb_ms", 0)} ms)'
+        return 'warn', f'Редирект {status}', f'HTTP {status} ({resp.get("ttfb_ms", 0)} ms)'
+    return 'warn', f'HTTP {status}', f'HTTP {status} ({resp.get("ttfb_ms", 0)} ms)'
+
+
+def _classify_google_region(g_terms, g_terms_code):
+    gt_l = (g_terms or '').strip().lower()
+    code = (g_terms_code or '').strip().upper()
+    if any(w in gt_l for w in BLOCKED_TERMS_KEYWORDS) or code in BLOCKED_AI_COUNTRIES:
+        return 'bad', f'Заблокированный регион Google ({g_terms})'
+    if code in EEA_RESTRICTED_COUNTRIES:
+        return 'warn', f'ЕЭЗ/ограниченный регион ({g_terms}): часть функций Gemini (Задачи и др.) может быть недоступна'
+    if not gt_l or gt_l == 'unknown':
+        return 'warn', 'Не удалось определить регион в Google Terms'
+    return 'good', ''
+
+
+def _has_geo_block_redirect(resp):
+    locs = ' '.join(resp.get('locations') or []).lower()
+    return any(w in locs for w in ('unsupported', 'notavailable', 'not-available', 'available_regions', '/blocked', 'country-not-supported'))
+
+
+def check_ip_and_ai_services():
+    with ThreadPoolExecutor(max_workers=20) as ex:
+        f_ipinfo = ex.submit(_curl_request, 'https://ipinfo.io/json', 'GET', None, None, True, 5)
+        f_ipquery = ex.submit(_curl_request, 'https://api.ipquery.io/?format=json', 'GET', None, None, True, 5)
+        f_ipapi = ex.submit(
+            _curl_request,
+            'http://ip-api.com/json/?fields=status,countryCode,city,timezone,offset,isp,org,as,proxy,hosting,mobile',
+            'GET', None, None, True, 5
+        )
+        f_cf_fast = ex.submit(_curl_request, 'https://1.1.1.1/cdn-cgi/trace', 'GET', None, None, True, 4)
+
+        # Раздельная проверка реальной геолокации в Google (устойчиво к сплит-роутингу / WARP)
+        f_g_terms = ex.submit(_curl_request, 'https://policies.google.com/terms?hl=en', 'GET', None, None, True, 5)
+        f_g_one = ex.submit(_curl_request, 'https://one.google.com/', 'GET', None, None, True, 5)
+        f_g_plans = ex.submit(
+            _curl_request, 'https://one.google.com/about/plans', 'GET',
+            {'Accept-Language': 'en-US,en;q=0.9'}, None, True, 5
+        )
+        f_yt = ex.submit(_curl_request, 'https://www.youtube.com/', 'GET', None, None, True, 5)
+        f_g_search = ex.submit(_curl_request, 'https://www.google.com/search?q=weather', 'GET', None, None, False, 5)
+        f_g_gemini = ex.submit(_curl_request, 'https://gemini.google.com/app', 'GET', None, None, False, 5)
+        f_g_aistudio = ex.submit(_curl_request, 'https://aistudio.google.com/', 'GET', None, None, False, 5)
+
+        # AI-сервисы и скорость отклика (TTFB)
+        f_oai_api = ex.submit(_curl_request, 'https://api.openai.com/v1/models', 'GET', None, None, True, 5)
+        f_oai_web = ex.submit(_curl_request, 'https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27', 'GET', None, None, True, 5)
+        f_oai_trace = ex.submit(_curl_request, 'https://chatgpt.com/cdn-cgi/trace', 'GET', None, None, True, 5)
+
+        f_cl_api = ex.submit(
+            _curl_request, 'https://api.anthropic.com/v1/messages', 'POST',
+            {'Content-Type': 'application/json', 'anthropic-version': '2023-06-01'}, '{}', True, 5
+        )
+        f_cl_trace = ex.submit(_curl_request, 'https://claude.ai/cdn-cgi/trace', 'GET', None, None, True, 5)
+
+        f_gr_api = ex.submit(_curl_request, 'https://api.x.ai/v1/models', 'GET', None, None, True, 5)
+        f_gr_trace = ex.submit(_curl_request, 'https://grok.com/cdn-cgi/trace', 'GET', None, None, True, 5)
+
+        f_px_api = ex.submit(
+            _curl_request, 'https://api.perplexity.ai/chat/completions', 'POST',
+            {'Content-Type': 'application/json'}, '{}', True, 5
+        )
+        f_px_trace = ex.submit(_curl_request, 'https://www.perplexity.ai/cdn-cgi/trace', 'GET', None, None, True, 5)
+
+        f_ms_api = ex.submit(_curl_request, 'https://api.mistral.ai/v1/models', 'GET', None, None, True, 5)
+
+        r_ipinfo = f_ipinfo.result()
+        r_ipquery = f_ipquery.result()
+        r_ipapi = f_ipapi.result()
+        r_cf_fast = f_cf_fast.result()
+
+        info = {}
+        if r_ipinfo['body'].strip().startswith('{'):
+            try:
+                info = json.loads(r_ipinfo['body'])
+            except Exception:
+                pass
+        iq = {}
+        if r_ipquery['body'].strip().startswith('{'):
+            try:
+                iq = json.loads(r_ipquery['body'])
+            except Exception:
+                pass
+        ia = {}
+        if r_ipapi['body'].strip().startswith('{'):
+            try:
+                ia = json.loads(r_ipapi['body'])
+            except Exception:
+                pass
+        cf_tr = _parse_cf_trace(r_cf_fast['body'])
+
+        ip = info.get('ip') or iq.get('ip') or cf_tr.get('ip') or '?'
+        r_pcheck = {'body': ''}
+        if ip and ip != '?' and _valid_ip_str(ip):
+            r_pcheck = _curl_request(f'https://proxycheck.io/v2/{ip}?vpn=1&asn=1&risk=1', timeout=5)
+        pc_data = {}
+        if r_pcheck['body'].strip().startswith('{'):
+            try:
+                pc_raw = json.loads(r_pcheck['body'])
+                if pc_raw.get('status') == 'ok' and isinstance(pc_raw.get(ip), dict):
+                    pc_data = pc_raw[ip]
+            except Exception:
+                pass
+
+        r_g_terms = f_g_terms.result()
+        r_g_one = f_g_one.result()
+        r_g_plans = f_g_plans.result()
+        r_yt = f_yt.result()
+        r_g_search = f_g_search.result()
+        r_g_gemini = f_g_gemini.result()
+        r_g_aistudio = f_g_aistudio.result()
+        r_oai_api = f_oai_api.result()
+        r_oai_web = f_oai_web.result()
+        r_oai_trace = f_oai_trace.result()
+        r_cl_api = f_cl_api.result()
+        r_cl_trace = f_cl_trace.result()
+        r_gr_api = f_gr_api.result()
+        r_gr_trace = f_gr_trace.result()
+        r_px_api = f_px_api.result()
+        r_px_trace = f_px_trace.result()
+        r_ms_api = f_ms_api.result()
+
+    country = (
+        info.get('country')
+        or iq.get('location', {}).get('country_code')
+        or ia.get('countryCode')
+        or cf_tr.get('loc')
+        or '?'
+    ).upper()
+    city = info.get('city') or iq.get('location', {}).get('city') or ia.get('city') or '?'
+    org_full = info.get('org') or (
+        f"{iq.get('isp', {}).get('asn', '')} {iq.get('isp', {}).get('org', '')}".strip()
+    ) or ia.get('as') or '?'
+    m_asn = re.search(r'\b(AS\d+)\b', org_full or '')
+    asn = m_asn.group(1) if m_asn else (iq.get('isp', {}).get('asn') or pc_data.get('asn') or '?')
+    org_name = re.sub(r'^AS\d+\s*', '', org_full or '').strip() or ia.get('org') or ia.get('isp') or '?'
+    iana_tz = info.get('timezone') or iq.get('location', {}).get('timezone') or ia.get('timezone') or ''
+    utc_offset = ia.get('offset') if isinstance(ia.get('offset'), (int, float)) else None
+    win_tz = resolve_windows_tz(iana_tz=iana_tz, country_code=country, utc_offset=utc_offset)
+    country_name = get_country_display_name(country)
+
+    iq_risk = iq.get('risk') if isinstance(iq.get('risk'), dict) else {}
+    is_tor = bool(iq_risk.get('is_tor'))
+    is_vpn = bool(iq_risk.get('is_vpn')) or (str(pc_data.get('type', '')).upper() == 'VPN') or (pc_data.get('proxy') == 'yes')
+    is_proxy = bool(iq_risk.get('is_proxy')) or bool(ia.get('proxy'))
+    is_dc = bool(iq_risk.get('is_datacenter')) or bool(ia.get('hosting')) or ('host' in str(pc_data.get('type', '')).lower())
+    is_mobile = bool(iq_risk.get('is_mobile')) or bool(ia.get('mobile'))
+
+    scores = []
+    if isinstance(pc_data.get('risk'), (int, float)):
+        scores.append(int(pc_data['risk']))
+    if isinstance(iq_risk.get('risk_score'), (int, float)):
+        scores.append(int(iq_risk['risk_score']))
+    risk_score = max(scores) if scores else None
+
+    flags = []
+    if is_tor:
+        flags.append('Tor')
+    if is_vpn:
+        flags.append('VPN')
+    if is_proxy:
+        flags.append('Proxy')
+    if is_dc:
+        flags.append('Datacenter/Hosting')
+    if is_mobile:
+        flags.append('Mobile')
+    if not flags and ip != '?':
+        flags.append('Residential')
+    ip_type = 'Datacenter/Hosting' if is_dc else ('Tor' if is_tor else ('VPN' if is_vpn else ('Proxy' if is_proxy else ('Mobile' if is_mobile else ('Residential' if ip != '?' else '?')))))
+    ip_short_type = 'VPS' if is_dc else ('VPN' if is_vpn else ('Proxy' if is_proxy else ('Tor' if is_tor else ('Mobile' if is_mobile else 'Res'))))
+
+    if ip == '?' or country in BLOCKED_AI_COUNTRIES or is_tor or (risk_score is not None and risk_score >= 67):
+        clean_level = 'bad'
+    elif is_vpn or is_proxy or is_dc or (risk_score is not None and risk_score >= 33):
+        clean_level = 'warn'
+    else:
+        clean_level = 'good'
+
+    if clean_level == 'good':
+        clean_label = f"Чистый (риск {risk_score if risk_score is not None else 0}/100, {ip_type})"
+    elif clean_level == 'warn':
+        r_txt = f"риск {risk_score}/100, " if risk_score is not None else ''
+        clean_label = f"Средний ({r_txt}{', '.join(flags)})"
+    else:
+        r_txt = f"риск {risk_score}/100, " if risk_score is not None else ''
+        why = 'страна в блоке' if country in BLOCKED_AI_COUNTRIES else (', '.join(flags) or 'нет сети')
+        clean_label = f"Грязный ({r_txt}{why})"
+
+    # --- 1. Google AI + раздельная геолокация (сплит-роутинг / WARP) ---
+    g_terms = _parse_google_terms_country(r_g_terms['body'])
+    g_terms_code = _short_terms_code(g_terms)
+    g_one = _parse_google_one_country(r_g_one['body'])
+    if g_one == 'unknown':
+        g_one = _parse_google_one_country(r_g_plans['body'])
+    g_one_currency = _parse_google_one_currency(r_g_plans['body'])
+    yt_gl = _parse_youtube_gl(r_yt['body'])
+    g_search_level, g_search_label, g_search_detail = _parse_google_search_captcha(r_g_search)
+
+    gem_locs = ' '.join(r_g_gemini['locations']).lower()
+    gem_ok = r_g_gemini['status'] in (200, 301, 302, 303, 307, 308) and not any(
+        w in gem_locs for w in ('/faq', 'unsupported', 'notavailable', 'not-available')
+    )
+    ais_locs = ' '.join(r_g_aistudio['locations']).lower()
+    ais_ok = r_g_aistudio['status'] in (200, 301, 302, 303, 307, 308) and not any(
+        w in ais_locs for w in ('available_regions', 'unsupported', 'notavailable')
+    )
+
+    g_reg_level, g_reg_warning = _classify_google_region(g_terms, g_terms_code)
+    g_one_blocked = g_one in BLOCKED_AI_COUNTRIES
+    g_one_restricted = g_one in EEA_RESTRICTED_COUNTRIES
+    if not g_reg_warning and g_one_restricted:
+        g_reg_warning = f'Google One в ограниченном/ЕЭЗ регионе ({g_one}): часть функций Gemini может быть ограничена'
+
+    # Сплит-роутинг: базовый IP (ipinfo) != реальная страна в Google Terms / Google One
+    known_google_cc = g_terms_code if (len(g_terms_code) == 2 and g_terms_code.isalpha()) else (g_one if g_one != 'unknown' else '')
+    split_routing = bool(
+        country not in ('?', '')
+        and known_google_cc
+        and (
+            (len(g_terms_code) == 2 and g_terms_code != country)
+            or (g_one != 'unknown' and g_one != country)
+        )
+    )
+
+    if (
+        g_reg_level == 'bad'
+        or g_one_blocked
+        or not gem_ok
+        or not ais_ok
+        or r_g_terms['status'] == 0
+    ):
+        g_level = 'bad'
+        g_short = 'БЛОК' if (g_reg_level == 'bad' or g_one_blocked or not gem_ok or not ais_ok) else 'Ошибка'
+    elif g_reg_level == 'warn' or g_one_restricted:
+        g_level = 'warn'
+        g_short = f"ЕЭЗ ({g_terms_code})" if g_terms_code in EEA_RESTRICTED_COUNTRIES else f"Огр. ({g_terms_code})"
+    elif known_google_cc and (g_one == 'unknown' or g_one == known_google_cc):
+        g_level = 'good'
+        g_short = f'OK ({known_google_cc})'
+    else:
+        g_level = 'warn'
+        g_short = f"{g_terms_code}/One:{g_one}"
+
+    g_ttfb = r_g_gemini['ttfb_ms']
+    one_cur_txt = f"{g_one} ({g_one_currency})" if g_one_currency != 'unknown' else g_one
+    g_detail = (
+        f"Terms: {g_terms} [{g_terms_code}] | One: {one_cur_txt} | YT: {yt_gl} | "
+        f"Search: {g_search_label} | "
+        f"Gemini: {'OK' if gem_ok else 'Блок/редирект'} (HTTP {r_g_gemini['status']}, {r_g_gemini['ttfb_ms']} ms) | "
+        f"AI Studio: {'OK' if ais_ok else 'Блок/редирект'} (HTTP {r_g_aistudio['status']}, {r_g_aistudio['ttfb_ms']} ms)"
+    )
+
+    # --- 2. ChatGPT / OpenAI ---
+    oai_tr = _parse_cf_trace(r_oai_trace['body'])
+    oai_loc = oai_tr.get('loc', '?')
+    oai_api_body = r_oai_api['body'].lower()
+    oai_web_body = r_oai_web['body'].lower()
+    oai_geo_block = (
+        'unsupported_country' in oai_api_body
+        or 'unsupported_country' in oai_web_body
+        or _has_geo_block_redirect(r_oai_api)
+        or _has_geo_block_redirect(r_oai_web)
+        or oai_loc in BLOCKED_AI_COUNTRIES
+    )
+    oai_api_ok = r_oai_api['status'] in (200, 401) and not oai_geo_block
+    oai_web_ok = r_oai_web['status'] in (200, 401) and not oai_geo_block
+    oai_web_cf = _is_cf_challenge(r_oai_web)
+    if oai_geo_block or r_oai_api['status'] in (403, 451):
+        oai_level, oai_short = 'bad', f"БЛОК ({oai_loc})"
+    elif oai_api_ok and oai_web_ok:
+        oai_level, oai_short = 'good', f"OK ({oai_loc})"
+    elif oai_api_ok and oai_web_cf:
+        oai_level, oai_short = 'warn', f"CF-чек ({oai_loc})"
+    elif r_oai_api['status'] == 0:
+        oai_level, oai_short = 'bad', 'Нет сети'
+    else:
+        oai_level, oai_short = 'warn', f"HTTP {r_oai_api['status']}/{r_oai_web['status']}"
+    oai_ttfb = r_oai_api['ttfb_ms']
+    oai_detail = (
+        f"CF: {oai_loc} ({oai_tr.get('colo', '?')}) | "
+        f"API: HTTP {r_oai_api['status']} ({r_oai_api['ttfb_ms']} ms) | "
+        f"Web: HTTP {r_oai_web['status']} ({'OK' if oai_web_ok else ('CF-капча' if oai_web_cf else 'блок/ошибка')}, {r_oai_web['ttfb_ms']} ms)"
+    )
+
+    # --- 3. Claude / Anthropic ---
+    cl_tr = _parse_cf_trace(r_cl_trace['body'])
+    cl_loc = cl_tr.get('loc', '?')
+    cl_body = r_cl_api['body'].lower()
+    cl_geo_block = (
+        r_cl_api['status'] in (403, 451)
+        or _has_geo_block_redirect(r_cl_api)
+        or 'not available' in cl_body
+        or 'region' in cl_body
+        or cl_loc in BLOCKED_AI_COUNTRIES
+    )
+    cl_ok = r_cl_api['status'] in (200, 400, 401) and not cl_geo_block
+    if cl_geo_block:
+        cl_level, cl_short = 'bad', f"БЛОК ({cl_loc})"
+    elif cl_ok:
+        cl_level, cl_short = 'good', f"OK ({cl_loc})"
+    elif r_cl_api['status'] == 0:
+        cl_level, cl_short = 'bad', 'Нет сети'
+    else:
+        cl_level, cl_short = 'warn', f"HTTP {r_cl_api['status']}"
+    cl_ttfb = r_cl_api['ttfb_ms']
+    cl_detail = (
+        f"CF: {cl_loc} ({cl_tr.get('colo', '?')}) | "
+        f"API: HTTP {r_cl_api['status']} ({'OK' if cl_ok else 'блок/ошибка'}, {cl_ttfb} ms)"
+    )
+
+    # --- 4. Grok / xAI ---
+    gr_tr = _parse_cf_trace(r_gr_trace['body'])
+    gr_loc = gr_tr.get('loc', '?')
+    gr_geo_block = r_gr_api['status'] in (403, 451) or _has_geo_block_redirect(r_gr_api) or gr_loc in BLOCKED_AI_COUNTRIES
+    gr_ok = r_gr_api['status'] in (200, 401) and not gr_geo_block
+    if gr_geo_block:
+        gr_level, gr_short = 'bad', f"БЛОК ({gr_loc})"
+    elif gr_ok:
+        gr_level, gr_short = 'good', f"OK ({gr_loc})"
+    elif r_gr_api['status'] == 0:
+        gr_level, gr_short = 'bad', 'Нет сети'
+    else:
+        gr_level, gr_short = 'warn', f"HTTP {r_gr_api['status']}"
+    gr_ttfb = r_gr_api['ttfb_ms']
+    gr_detail = (
+        f"CF: {gr_loc} ({gr_tr.get('colo', '?')}) | "
+        f"API: HTTP {r_gr_api['status']} ({'OK' if gr_ok else 'блок/ошибка'}, {gr_ttfb} ms)"
+    )
+
+    # --- 5. Perplexity ---
+    px_tr = _parse_cf_trace(r_px_trace['body'])
+    px_loc = px_tr.get('loc', '?')
+    px_cf = _is_cf_challenge(r_px_api)
+    px_geo_block = (
+        (r_px_api['status'] in (403, 451) and not px_cf)
+        or _has_geo_block_redirect(r_px_api)
+        or px_loc in BLOCKED_AI_COUNTRIES
+    )
+    px_ok = r_px_api['status'] in (200, 400, 401) and not px_geo_block
+    if px_geo_block:
+        px_level, px_short = 'bad', f"БЛОК ({px_loc})"
+    elif px_ok:
+        px_level, px_short = 'good', f"OK ({px_loc})"
+    elif px_cf:
+        px_level, px_short = 'warn', f"CF-чек ({px_loc})"
+    elif r_px_api['status'] == 0:
+        px_level, px_short = 'bad', 'Нет сети'
+    else:
+        px_level, px_short = 'warn', f"HTTP {r_px_api['status']}"
+    px_ttfb = r_px_api['ttfb_ms']
+    px_detail = (
+        f"CF: {px_loc} ({px_tr.get('colo', '?')}) | "
+        f"API: HTTP {r_px_api['status']} ({'OK' if px_ok else ('CF-капча' if px_cf else 'блок/ошибка')}, {px_ttfb} ms)"
+    )
+
+    # --- 6. Mistral ---
+    ms_geo_block = r_ms_api['status'] in (403, 451) or _has_geo_block_redirect(r_ms_api) or country in BLOCKED_AI_COUNTRIES
+    ms_ok = r_ms_api['status'] in (200, 401) and not ms_geo_block
+    if ms_geo_block:
+        ms_level, ms_short = 'bad', 'БЛОК'
+    elif ms_ok:
+        ms_level, ms_short = 'good', 'OK'
+    elif r_ms_api['status'] == 0:
+        ms_level, ms_short = 'bad', 'Нет сети'
+    else:
+        ms_level, ms_short = 'warn', f"HTTP {r_ms_api['status']}"
+    ms_ttfb = r_ms_api['ttfb_ms']
+    ms_detail = f"API: HTTP {r_ms_api['status']} ({'OK' if ms_ok else 'блок/ошибка'}, {ms_ttfb} ms)"
+
+    services = [
+        {'key': 'google', 'name': 'Google AI', 'level': g_level, 'short': g_short, 'region': known_google_cc or g_terms_code, 'ttfb_ms': g_ttfb, 'detail': g_detail},
+        {'key': 'chatgpt', 'name': 'ChatGPT', 'level': oai_level, 'short': oai_short, 'region': oai_loc, 'ttfb_ms': oai_ttfb, 'detail': oai_detail},
+        {'key': 'claude', 'name': 'Claude', 'level': cl_level, 'short': cl_short, 'region': cl_loc, 'ttfb_ms': cl_ttfb, 'detail': cl_detail},
+        {'key': 'grok', 'name': 'Grok', 'level': gr_level, 'short': gr_short, 'region': gr_loc, 'ttfb_ms': gr_ttfb, 'detail': gr_detail},
+        {'key': 'perplexity', 'name': 'Perplexity', 'level': px_level, 'short': px_short, 'region': px_loc, 'ttfb_ms': px_ttfb, 'detail': px_detail},
+        {'key': 'mistral', 'name': 'Mistral', 'level': ms_level, 'short': ms_short, 'region': country, 'ttfb_ms': ms_ttfb, 'detail': ms_detail},
+    ]
+
+    any_service_bad = any(s['level'] == 'bad' for s in services)
+    overall_ok = (g_level == 'good' and not any_service_bad and clean_level != 'bad' and country not in BLOCKED_AI_COUNTRIES)
+
+    return {
+        'ok': overall_ok,
+        'ip': ip,
+        'ipinfo_country': country,
+        'country_name': country_name,
+        'city': city,
+        'asn': asn,
+        'org_name': org_name,
+        'org': org_full,
+        'ip_type': ip_type,
+        'ip_short_type': ip_short_type,
+        'iana_tz': iana_tz,
+        'utc_offset': utc_offset,
+        'win_tz': win_tz,
+        'g_terms': g_terms,
+        'g_terms_code': g_terms_code,
+        'g_terms_ms': r_g_terms['ttfb_ms'],
+        'g_one': g_one,
+        'g_one_ms': r_g_one['ttfb_ms'],
+        'g_one_currency': g_one_currency,
+        'g_plans_ms': r_g_plans['ttfb_ms'],
+        'yt_gl': yt_gl,
+        'yt_ms': r_yt['ttfb_ms'],
+        'g_search_level': g_search_level,
+        'g_search_label': g_search_label,
+        'g_search_detail': g_search_detail,
+        'g_search_status': r_g_search['status'],
+        'g_search_ms': r_g_search['ttfb_ms'],
+        'g_gemini_status': r_g_gemini['status'],
+        'g_gemini_ok': gem_ok,
+        'g_gemini_ms': r_g_gemini['ttfb_ms'],
+        'g_aistudio_status': r_g_aistudio['status'],
+        'g_aistudio_ok': ais_ok,
+        'g_aistudio_ms': r_g_aistudio['ttfb_ms'],
+        'g_region_level': g_reg_level,
+        'g_region_warning': g_reg_warning,
+        'split_routing': split_routing,
+        'clean_level': clean_level,
+        'clean_label': clean_label,
+        'risk_score': risk_score,
+        'flags': flags,
+        'pc_type': pc_data.get('type', '?'),
+        'pc_proxy': pc_data.get('proxy', '?'),
+        'pc_risk': pc_data.get('risk', '?'),
+        'iq_risk': iq_risk.get('risk_score', '?'),
+        'services': services,
+        'any_service_bad': any_service_bad,
+    }
+

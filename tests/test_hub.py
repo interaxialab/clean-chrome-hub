@@ -252,7 +252,7 @@ class TestCleanChromeHub(unittest.TestCase):
         self.assertEqual(cfg2['profile_meta']['Profile 6']['note'], 'Gemini Pro')
 
     def test_version_icon_and_bat_crlf(self):
-        self.assertEqual(hub.APP_VERSION, '1.3.0')
+        self.assertEqual(hub.APP_VERSION, '1.4.0')
         with open(os.path.join(PROJECT_DIR, 'VERSION'), 'r', encoding='utf-8') as f:
             self.assertEqual(f.read().strip(), hub.APP_VERSION)
         icon_p = os.path.join(PROJECT_DIR, 'icon.ico')
@@ -592,6 +592,33 @@ class TestCleanChromeHub(unittest.TestCase):
         self.assertEqual(restored['restored_meta']['home_country'], 'US')
         self.assertTrue(os.path.exists(os.path.join(restored['user_data_dir'], 'Default', 'Bookmarks')))
         self.assertEqual(len(vault_trash.list_vault_profiles(vaults_root)), 1)
+
+    def test_per_profile_proxy_and_event_log_anonymizer(self):
+        from core import chrome_engine, event_log
+        self.assertEqual(chrome_engine.normalize_proxy_url(''), '')
+        self.assertEqual(chrome_engine.normalize_proxy_url('127.0.0.1:10808'), 'http://127.0.0.1:10808')
+        self.assertEqual(chrome_engine.normalize_proxy_url('socks5://127.0.0.1:10808'), 'socks5://127.0.0.1:10808')
+        with self.assertRaises(ValueError):
+            chrome_engine.normalize_proxy_url('http://bad proxy/path')
+
+        anon = event_log.anonymize_text(r'User C:\Users\Alice\Desktop logged in as alice@example.com')
+        self.assertNotIn('alice@example.com', anon)
+        self.assertNotIn('Alice', anon)
+        self.assertIn('<email>', anon)
+        self.assertIn(r'C:\Users\<USER>', anon)
+
+        log_p = os.path.join(self.tmp, 'events.log')
+        el = event_log.EventLog(log_p, max_entries=5)
+        el.record('launch', 'Opened test@example.com', level='good')
+        txt = el.format_text()
+        self.assertIn('[launch]', txt)
+        self.assertNotIn('test@example.com', txt)
+        el.clear()
+        self.assertEqual(el.read_recent(), [])
+
+        # Проверяем наличие ключевых open-source файлов
+        for fname in ('LICENSE', 'CONTRIBUTING.md', 'AGENTS.md', '.cursorrules'):
+            self.assertTrue(os.path.exists(os.path.join(PROJECT_DIR, fname)), f'Отсутствует {fname}')
 
 
 if __name__ == '__main__':

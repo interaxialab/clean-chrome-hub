@@ -12,23 +12,22 @@ DIST_DIR = os.path.join(PROJECT_DIR, 'dist')
 HUB_PATH = os.path.join(PROJECT_DIR, 'hub.py')
 VERSION_PATH = os.path.join(PROJECT_DIR, 'VERSION')
 
-CORE_FILES = (
-    os.path.join('core', '__init__.py'),
-    os.path.join('core', 'win_system.py'),
-    os.path.join('core', 'win_net.py'),
-    os.path.join('core', 'win_proc.py'),
-    os.path.join('core', 'ai_guard.py'),
-    os.path.join('core', 'vault_trash.py'),
-    os.path.join('core', 'privacy_shield.py'),
-    os.path.join('core', 'backup_manager.py'),
-    os.path.join('core', 'ui_oled.py'),
-)
+def get_core_files():
+    core_dir = os.path.join(PROJECT_DIR, 'core')
+    if not os.path.isdir(core_dir):
+        return ()
+    return tuple(
+        os.path.join('core', fn)
+        for fn in sorted(os.listdir(core_dir))
+        if fn.endswith('.py')
+    )
 
-ZIP_RELEASE_FILES = (
+
+BASE_RELEASE_FILES = (
     'hub.py',
-    *CORE_FILES,
     'icon.ico',
     'README.md',
+    'LICENSE',
     'VERSION',
     'Запустить_Хаб.bat',
     'Установить.bat',
@@ -36,6 +35,10 @@ ZIP_RELEASE_FILES = (
     os.path.join('installer', 'install.ps1'),
     os.path.join('installer', 'uninstall.ps1'),
 )
+
+
+def get_zip_release_files():
+    return ('hub.py',) + get_core_files() + BASE_RELEASE_FILES[1:]
 
 
 def read_version():
@@ -67,7 +70,7 @@ def verify_bat_crlf():
 def run_checks():
     print('[1/4] Проверка синтаксиса, CRLF и автотестов...')
     verify_bat_crlf()
-    py_files = [HUB_PATH] + [os.path.join(PROJECT_DIR, cf) for cf in CORE_FILES]
+    py_files = [HUB_PATH] + [os.path.join(PROJECT_DIR, cf) for cf in get_core_files()]
     subprocess.run([sys.executable, '-m', 'py_compile'] + py_files, check=True)
     subprocess.run([sys.executable, os.path.join(PROJECT_DIR, 'tests', 'test_hub.py')], check=True)
 
@@ -86,7 +89,7 @@ def build_zip(version):
     zip_path = os.path.join(DIST_DIR, zip_name)
     root_folder = f'CleanChrome_v{version}'
     with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for rel in ZIP_RELEASE_FILES:
+        for rel in get_zip_release_files():
             src = os.path.join(PROJECT_DIR, rel)
             if not os.path.exists(src):
                 raise FileNotFoundError(f'Не найден файл релиза: {src}')
@@ -136,17 +139,10 @@ def build_iexpress_exe(version):
 
         file_map = [
             ('hub.py', 'hub.py'),
-            (os.path.join('core', '__init__.py'), 'core___init__.py'),
-            (os.path.join('core', 'win_system.py'), 'core_win_system.py'),
-            (os.path.join('core', 'win_net.py'), 'core_win_net.py'),
-            (os.path.join('core', 'win_proc.py'), 'core_win_proc.py'),
-            (os.path.join('core', 'ai_guard.py'), 'core_ai_guard.py'),
-            (os.path.join('core', 'vault_trash.py'), 'core_vault_trash.py'),
-            (os.path.join('core', 'privacy_shield.py'), 'core_privacy_shield.py'),
-            (os.path.join('core', 'backup_manager.py'), 'core_backup_manager.py'),
-            (os.path.join('core', 'ui_oled.py'), 'core_ui_oled.py'),
+            *[(cf, 'core_' + os.path.basename(cf)) for cf in get_core_files()],
             ('icon.ico', 'icon.ico'),
             ('README.md', 'README.md'),
+            ('LICENSE', 'LICENSE'),
             ('VERSION', 'VERSION'),
             ('Запустить_Хаб.bat', 'run_hub.bat'),
             ('Удалить.bat', 'uninstall_hub.bat'),

@@ -1,0 +1,7 @@
+Read and strictly follow `AGENTS.md` before making any changes to this repository.
+Key invariants:
+- Zero external Python dependencies (Python 3.10+ stdlib and Windows built-ins only).
+- Modular `core/` architecture: put logic in `core/*.py`, keep `hub.py` as UI controller.
+- Keep `.bat` files CRLF (UTF-8 no BOM) and `.ps1` files UTF-8 with BOM.
+- Never touch real Chrome profiles, real Windows registry, or live OS timezone in tests.
+- Run `python tests\test_hub.py` after changes.

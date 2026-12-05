@@ -154,17 +154,9 @@ foreach ($rf in $requiredFiles) {
 
 $copyMap = @(
     @{ Src = "hub.py"; Alt = ""; Dst = "hub.py" },
-    @{ Src = "core\__init__.py"; Alt = "core___init__.py"; Dst = "core\__init__.py" },
-    @{ Src = "core\win_system.py"; Alt = "core_win_system.py"; Dst = "core\win_system.py" },
-    @{ Src = "core\win_net.py"; Alt = "core_win_net.py"; Dst = "core\win_net.py" },
-    @{ Src = "core\win_proc.py"; Alt = "core_win_proc.py"; Dst = "core\win_proc.py" },
-    @{ Src = "core\ai_guard.py"; Alt = "core_ai_guard.py"; Dst = "core\ai_guard.py" },
-    @{ Src = "core\vault_trash.py"; Alt = "core_vault_trash.py"; Dst = "core\vault_trash.py" },
-    @{ Src = "core\privacy_shield.py"; Alt = "core_privacy_shield.py"; Dst = "core\privacy_shield.py" },
-    @{ Src = "core\backup_manager.py"; Alt = "core_backup_manager.py"; Dst = "core\backup_manager.py" },
-    @{ Src = "core\ui_oled.py"; Alt = "core_ui_oled.py"; Dst = "core\ui_oled.py" },
     @{ Src = "icon.ico"; Alt = ""; Dst = "icon.ico" },
     @{ Src = "README.md"; Alt = ""; Dst = "README.md" },
+    @{ Src = "LICENSE"; Alt = ""; Dst = "LICENSE" },
     @{ Src = "VERSION"; Alt = ""; Dst = "VERSION" },
     @{ Src = "Запустить_Хаб.bat"; Alt = "run_hub.bat"; Dst = "Запустить_Хаб.bat" },
     @{ Src = "Удалить.bat"; Alt = "uninstall_hub.bat"; Dst = "Удалить.bat" }
@@ -176,6 +168,20 @@ foreach ($item in $copyMap) {
     }
     if (Test-Path $sp) {
         Copy-Item -Path $sp -Destination (Join-Path $InstallDir $item.Dst) -Force
+    }
+}
+
+# Автоматическое копирование всех модулей core\*.py (поддерживает и ZIP-папку core\, и плоский EXE core_*.py)
+$coreSrcDir = Join-Path $SourceDir "core"
+$coreDstDir = Join-Path $InstallDir "core"
+if (Test-Path $coreSrcDir) {
+    Get-ChildItem -Path $coreSrcDir -Filter "*.py" -File | ForEach-Object {
+        Copy-Item -Path $_.FullName -Destination (Join-Path $coreDstDir $_.Name) -Force
+    }
+} else {
+    Get-ChildItem -Path $SourceDir -Filter "core_*.py" -File | ForEach-Object {
+        $restoredName = $_.Name.Substring(5)
+        Copy-Item -Path $_.FullName -Destination (Join-Path $coreDstDir $restoredName) -Force
     }
 }
 

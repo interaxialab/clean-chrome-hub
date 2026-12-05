@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Compile all Python modules
+        shell: pwsh
+        run: |
+          $files = @("hub.py", "build_release.py") + (Get-ChildItem core\*.py | ForEach-Object { $_.FullName })
+          python -m py_compile $files
+
+      - name: Run unit tests (strict warnings)
+        shell: pwsh
+        run: python -W default tests\test_hub.py
+
+      - name: Verify ZIP release build & sandbox install
+        shell: pwsh
+        run: |
+          python build_release.py
+          $ver = (Get-Content -Raw VERSION).Trim()
+          $sandbox = Join-Path $env:RUNNER_TEMP "cc_ci_sandbox"
+          Expand-Archive -Path "dist\CleanChrome_v${ver}_Setup.zip" -DestinationPath "$sandbox\ext" -Force
+          $src = "$sandbox\ext\CleanChrome_v${ver}"
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$src\installer\install.ps1" -SourceDir $src -InstallDir "$sandbox\inst" -NoLaunch -Silent -SkipSystemHooks
+          python -c "import sys; sys.path.insert(0, r'$sandbox\inst'); import hub; print('CI_SANDBOX_OK', hub.APP_VERSION)"

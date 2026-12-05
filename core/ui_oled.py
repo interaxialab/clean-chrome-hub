@@ -648,7 +648,9 @@ class ProfileListView(tk.Frame):
             bound_mismatch = bool(bound_cc and self._active_country and self._active_country != '?' and bound_cc != self._active_country)
             bound_txt = f"{bound_cc} ≠ {self._active_country}" if bound_mismatch else bound_cc
             bound_w = (self._f_badge.measure(bound_txt) + 14 + 6) if bound_txt else 0
-            max_primary_w = max(80, w - text_x - right_reserve - badge_w - bound_w - 14)
+            has_proxy = bool((meta.get('proxy_url') or '').strip())
+            proxy_w = (self._f_badge.measure('PROXY') + 14 + 6) if has_proxy else 0
+            max_primary_w = max(80, w - text_x - right_reserve - badge_w - bound_w - proxy_w - 14)
             p_draw = self._truncate(self._f_primary, primary_txt, max_primary_w)
             p_w = self._f_primary.measure(p_draw)
 
@@ -664,8 +666,9 @@ class ProfileListView(tk.Frame):
                 draw_rounded_rect(c, bx1, top_y - 8, bx2, top_y + 8, radius=5, fill='#121620', outline='#1e2536', width=1)
                 c.create_text((bx1 + bx2) / 2, top_y, text=badge_txt, fill=self.tokens['muted'], font=self._f_badge)
 
+            cur_bx = bx2
             if bound_txt:
-                cx1 = bx2 + 6
+                cx1 = cur_bx + 6
                 cx2 = cx1 + self._f_badge.measure(bound_txt) + 14
                 if bound_mismatch:
                     draw_rounded_rect(c, cx1, top_y - 8, cx2, top_y + 8, radius=5, fill=self.tokens['warn_bg'], outline=self.tokens['warn_border'], width=1)
@@ -673,6 +676,13 @@ class ProfileListView(tk.Frame):
                 else:
                     draw_rounded_rect(c, cx1, top_y - 8, cx2, top_y + 8, radius=5, fill='#0c1824', outline='#1b3a54', width=1)
                     c.create_text((cx1 + cx2) / 2, top_y, text=bound_txt, fill='#7dd3fc', font=self._f_badge)
+                cur_bx = cx2
+
+            if has_proxy:
+                px1 = cur_bx + 6
+                px2 = px1 + self._f_badge.measure('PROXY') + 14
+                draw_rounded_rect(c, px1, top_y - 8, px2, top_y + 8, radius=5, fill='#19102b', outline='#3c2569', width=1)
+                c.create_text((px1 + px2) / 2, top_y, text='PROXY', fill='#d8b4fe', font=self._f_badge)
 
             # Нижняя строка: имя профиля + аккуратная пилюля заметки
             bot_y = y1 + 35
