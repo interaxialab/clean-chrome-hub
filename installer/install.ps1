@@ -140,6 +140,7 @@ try {
 } catch {}
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "core") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "installer") | Out-Null
 
 $requiredFiles = @("hub.py", "VERSION")
@@ -153,6 +154,11 @@ foreach ($rf in $requiredFiles) {
 
 $copyMap = @(
     @{ Src = "hub.py"; Alt = ""; Dst = "hub.py" },
+    @{ Src = "core\__init__.py"; Alt = "core___init__.py"; Dst = "core\__init__.py" },
+    @{ Src = "core\win_system.py"; Alt = "core_win_system.py"; Dst = "core\win_system.py" },
+    @{ Src = "core\win_net.py"; Alt = "core_win_net.py"; Dst = "core\win_net.py" },
+    @{ Src = "core\ai_guard.py"; Alt = "core_ai_guard.py"; Dst = "core\ai_guard.py" },
+    @{ Src = "core\vault_trash.py"; Alt = "core_vault_trash.py"; Dst = "core\vault_trash.py" },
     @{ Src = "icon.ico"; Alt = ""; Dst = "icon.ico" },
     @{ Src = "README.md"; Alt = ""; Dst = "README.md" },
     @{ Src = "VERSION"; Alt = ""; Dst = "VERSION" },

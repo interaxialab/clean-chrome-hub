@@ -12,8 +12,17 @@ DIST_DIR = os.path.join(PROJECT_DIR, 'dist')
 HUB_PATH = os.path.join(PROJECT_DIR, 'hub.py')
 VERSION_PATH = os.path.join(PROJECT_DIR, 'VERSION')
 
+CORE_FILES = (
+    os.path.join('core', '__init__.py'),
+    os.path.join('core', 'win_system.py'),
+    os.path.join('core', 'win_net.py'),
+    os.path.join('core', 'ai_guard.py'),
+    os.path.join('core', 'vault_trash.py'),
+)
+
 ZIP_RELEASE_FILES = (
     'hub.py',
+    *CORE_FILES,
     'icon.ico',
     'README.md',
     'VERSION',
@@ -33,7 +42,8 @@ def read_version():
     if not ver:
         raise RuntimeError('APP_VERSION не найден в hub.py')
     if os.path.exists(VERSION_PATH):
-        file_ver = open(VERSION_PATH, 'r', encoding='utf-8').read().strip()
+        with open(VERSION_PATH, 'r', encoding='utf-8') as vf:
+            file_ver = vf.read().strip()
         if file_ver != ver:
             raise RuntimeError(f'Несовпадение версий: hub.py={ver}, VERSION={file_ver}')
     return ver
@@ -43,7 +53,8 @@ def verify_bat_crlf():
     for fn in os.listdir(PROJECT_DIR):
         if fn.lower().endswith('.bat'):
             fp = os.path.join(PROJECT_DIR, fn)
-            raw = open(fp, 'rb').read()
+            with open(fp, 'rb') as bf:
+                raw = bf.read()
             for i, b in enumerate(raw):
                 if b == 10 and (i == 0 or raw[i - 1] != 13):
                     raise RuntimeError(f'Найден голый LF (без CR) в {fn}!')
@@ -52,7 +63,8 @@ def verify_bat_crlf():
 def run_checks():
     print('[1/4] Проверка синтаксиса, CRLF и автотестов...')
     verify_bat_crlf()
-    subprocess.run([sys.executable, '-m', 'py_compile', HUB_PATH], check=True)
+    py_files = [HUB_PATH] + [os.path.join(PROJECT_DIR, cf) for cf in CORE_FILES]
+    subprocess.run([sys.executable, '-m', 'py_compile'] + py_files, check=True)
     subprocess.run([sys.executable, os.path.join(PROJECT_DIR, 'tests', 'test_hub.py')], check=True)
 
 
@@ -120,6 +132,11 @@ def build_iexpress_exe(version):
 
         file_map = [
             ('hub.py', 'hub.py'),
+            (os.path.join('core', '__init__.py'), 'core___init__.py'),
+            (os.path.join('core', 'win_system.py'), 'core_win_system.py'),
+            (os.path.join('core', 'win_net.py'), 'core_win_net.py'),
+            (os.path.join('core', 'ai_guard.py'), 'core_ai_guard.py'),
+            (os.path.join('core', 'vault_trash.py'), 'core_vault_trash.py'),
             ('icon.ico', 'icon.ico'),
             ('README.md', 'README.md'),
             ('VERSION', 'VERSION'),

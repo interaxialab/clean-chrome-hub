@@ -252,7 +252,7 @@ class TestCleanChromeHub(unittest.TestCase):
         self.assertEqual(cfg2['profile_meta']['Profile 6']['note'], 'Gemini Pro')
 
     def test_version_icon_and_bat_crlf(self):
-        self.assertEqual(hub.APP_VERSION, '1.0.6')
+        self.assertEqual(hub.APP_VERSION, '1.1.0')
         with open(os.path.join(PROJECT_DIR, 'VERSION'), 'r', encoding='utf-8') as f:
             self.assertEqual(f.read().strip(), hub.APP_VERSION)
         icon_p = os.path.join(PROJECT_DIR, 'icon.ico')
@@ -267,6 +267,9 @@ class TestCleanChromeHub(unittest.TestCase):
                     if b == 10:
                         self.assertGreater(i, 0, f'Голый LF в начале {fn}')
                         self.assertEqual(raw[i - 1], 13, f'Голый LF без CR в {fn}')
+        for ps_name in ('install.ps1', 'uninstall.ps1'):
+            with open(os.path.join(PROJECT_DIR, 'installer', ps_name), 'rb') as pf:
+                self.assertEqual(pf.read(3), b'\xef\xbb\xbf', f'{ps_name} должен быть в UTF-8 с BOM')
 
     def test_parse_semver_and_apply_update_from_zip(self):
         self.assertGreater(hub.parse_semver('v1.0.1'), hub.parse_semver('1.0.0'))
@@ -335,6 +338,162 @@ class TestCleanChromeHub(unittest.TestCase):
         self.assertEqual(hub._classify_google_region('Russia', 'RU')[0], 'bad')
         self.assertEqual(hub._classify_google_region('Japan', 'JP'), ('good', ''))
         self.assertEqual(hub._classify_google_region('Singapore', 'SG'), ('good', ''))
+
+    def test_hardened_updater_zip_slip_ext_core_and_rollback(self):
+        target = os.path.join(self.tmp, 'app_safe')
+        os.makedirs(os.path.join(target, 'core'), exist_ok=True)
+        with open(os.path.join(target, 'hub.py'), 'w', encoding='utf-8') as f:
+            f.write("APP_VERSION = '1.0.0'\n")
+        with open(os.path.join(target, 'VERSION'), 'w', encoding='utf-8') as f:
+            f.write('1.0.0\n')
+        backup_dir = os.path.join(self.tmp, 'backup_prev')
+
+        # 1. Zip-Slip должен отклоняться
+        slip_zip = os.path.join(self.tmp, 'slip.zip')
+        with zipfile.ZipFile(slip_zip, 'w') as zf:
+            zf.writestr('CleanChrome_v1.1.0/hub.py', "APP_VERSION = '1.1.0'\n")
+            zf.writestr('../evil.py', 'print(1)\n')
+        with self.assertRaises(RuntimeError):
+            hub.apply_update_from_zip(slip_zip, target_dir=target, backup_dir=backup_dir)
+
+        # 2. Запрещённое расширение (.exe) должно отклоняться
+        exe_zip = os.path.join(self.tmp, 'exe.zip')
+        with zipfile.ZipFile(exe_zip, 'w') as zf:
+            zf.writestr('CleanChrome_v1.1.0/hub.py', "APP_VERSION = '1.1.0'\n")
+            zf.writestr('CleanChrome_v1.1.0/malware.exe', b'MZ')
+        with self.assertRaises(RuntimeError):
+            hub.apply_update_from_zip(exe_zip, target_dir=target, backup_dir=backup_dir)
+
+        # 3. Битый синтаксис в core/*.py должен отклоняться до записи в target
+        bad_py_zip = os.path.join(self.tmp, 'bad_py.zip')
+        with zipfile.ZipFile(bad_py_zip, 'w') as zf:
+            zf.writestr('CleanChrome_v1.1.0/hub.py', "APP_VERSION = '1.1.0'\n")
+            zf.writestr('CleanChrome_v1.1.0/core/win_net.py', 'def broken(:\n')
+        with self.assertRaises((RuntimeError, SyntaxError)):
+            hub.apply_update_from_zip(bad_py_zip, target_dir=target, backup_dir=backup_dir)
+        with open(os.path.join(target, 'VERSION'), 'r', encoding='utf-8') as f:
+            self.assertEqual(f.read().strip(), '1.0.0')
+
+        # 4. Валидный ZIP с core/*.py ставится и создаёт backup_prev
+        good_zip = os.path.join(self.tmp, 'good.zip')
+        with zipfile.ZipFile(good_zip, 'w') as zf:
+            zf.writestr('CleanChrome_v1.1.0/hub.py', "APP_VERSION = '1.1.0'\n")
+            zf.writestr('CleanChrome_v1.1.0/VERSION', '1.1.0\n')
+            zf.writestr('CleanChrome_v1.1.0/core/__init__.py', '')
+            zf.writestr('CleanChrome_v1.1.0/core/win_net.py', 'X = 1\n')
+        self.assertTrue(hub.apply_update_from_zip(good_zip, target_dir=target, backup_dir=backup_dir))
+        self.assertTrue(os.path.exists(os.path.join(target, 'core', 'win_net.py')))
+        self.assertTrue(os.path.exists(os.path.join(backup_dir, 'hub.py')))
+
+    def test_core_win_system_geoid_and_recovery_state(self):
+        from core import win_system
+        self.assertEqual(win_system.country_to_win_geoid('JP'), 122)
+        self.assertEqual(win_system.country_to_win_geoid('US'), 244)
+        self.assertEqual(win_system.country_to_win_geoid('NL'), 176)
+        self.assertEqual(win_system.geoid_to_country(122), 'JP')
+        self.assertIsNone(win_system.country_to_win_geoid('ZZ'))
+
+        rec_p = os.path.join(self.tmp, 'state', 'timezone_recovery.json')
+        self.assertTrue(win_system.write_recovery_state(rec_p, 'Vladivostok Standard Time', 'Tokyo Standard Time', 203, 122))
+        self.assertTrue(os.path.exists(rec_p))
+        # Если watcher жив — восстановление не должно трогать файл
+        res_alive = win_system.recover_after_crash(rec_p, watcher_alive_fn=lambda: True)
+        self.assertFalse(res_alive['recovered'])
+        self.assertTrue(os.path.exists(rec_p))
+        # Если watcher не жив и ОС не на target_tz — файл очищается без изменения ОС
+        win_system.write_recovery_state(rec_p, 'SomeHomeTZ', 'ImpossibleFakeTargetTZ_XYZ', 203, 999999)
+        res_idle = win_system.recover_after_crash(rec_p, watcher_alive_fn=lambda: False)
+        self.assertFalse(res_idle['recovered'])
+        self.assertFalse(os.path.exists(rec_p))
+
+    def test_core_win_net_adapter_classification_and_gateway(self):
+        from core import win_net
+        self.assertTrue(win_net.is_vpn_adapter_info('tun2', 'tun2socks Tunnel', 53, ['198.18.0.1']))
+        self.assertTrue(win_net.is_vpn_adapter_info('AmneziaWG', 'Wintun Userspace Tunnel', 53, ['10.8.1.2']))
+        self.assertFalse(win_net.is_vpn_adapter_info('vEthernet (WSL)', 'Hyper-V Virtual Ethernet Adapter', 6, ['172.20.0.1']))
+        self.assertFalse(win_net.is_vpn_adapter_info('Loopback', 'Software Loopback', 24, ['127.0.0.1']))
+        self.assertFalse(win_net.is_vpn_adapter_info('tun0', 'Wintun Tunnel', 53, ['169.254.1.2']))
+        # Шлюз обязан отклонять несуществующий адаптер (fail-closed)
+        gw_bad = win_net.VPNGatewayServer(if_index=999999, adapter_name='TestDummy')
+        with self.assertRaises(RuntimeError):
+            gw_bad.start()
+        self.assertFalse(gw_bad.is_running)
+
+        # Если на ПК есть активный адаптер, проверяем чистый старт/стоп 127.0.0.1
+        active_adapters = win_net.list_active_adapters()
+        if active_adapters:
+            gw_ok = win_net.VPNGatewayServer(
+                if_index=active_adapters[0]['if_index'],
+                adapter_name=active_adapters[0]['name'] or 'ActiveTest',
+            )
+            gw_ok.start()
+            try:
+                self.assertTrue(gw_ok.is_running)
+                self.assertTrue(gw_ok.proxy_url.startswith('http://127.0.0.1:'))
+            finally:
+                gw_ok.stop()
+            self.assertFalse(gw_ok.is_running)
+
+    def test_core_ai_guard_protection_and_snapshot(self):
+        from core import ai_guard
+        self.assertEqual(ai_guard.sanitize_exe_name(r'C:\Apps\ChatGPT'), 'ChatGPT.exe')
+        self.assertTrue(ai_guard.is_protected_process('explorer.exe'))
+        self.assertTrue(ai_guard.is_protected_process('wireguard.exe'))
+        self.assertTrue(ai_guard.is_protected_process('chrome.exe'))
+        self.assertTrue(ai_guard.is_protected_process('python.exe'))
+        self.assertFalse(ai_guard.is_protected_process('ChatGPT.exe'))
+        self.assertFalse(ai_guard.is_protected_process('Antigravity.exe'))
+
+        norm = ai_guard.normalize_guard_apps({'explorer.exe': True, 'MyAIApp': True, 'ChatGPT.exe': False})
+        self.assertNotIn('explorer.exe', norm)
+        self.assertTrue(norm['MyAIApp.exe'])
+        self.assertFalse(norm['ChatGPT.exe'])
+
+        procs = ai_guard.snapshot_processes()
+        self.assertTrue(any(pid == os.getpid() for pid, _ in procs))
+
+    def test_core_vault_and_trash_roundtrip(self):
+        from core import vault_trash
+        vaults_root = os.path.join(self.tmp, 'vaults')
+        trash_root = os.path.join(self.tmp, 'trash')
+        jp_reg = hub.build_region_config('JP')
+
+        created = vault_trash.create_vault_profile(
+            vaults_root, 'Сейф Gemini',
+            patch_prefs_fn=hub.patch_prefs_dict,
+            harden_fn=hub.harden_user_data,
+            region=jp_reg, chrome_exe=None,
+        )
+        self.assertTrue(created['is_vault'])
+        self.assertTrue(os.path.isdir(created['user_data_dir']))
+
+        listed = vault_trash.list_vault_profiles(vaults_root)
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]['name'], 'Сейф Gemini')
+        self.assertEqual(listed[0]['vault_id'], created['vault_id'])
+
+        # Перенос в Корзину и восстановление
+        meta = vault_trash.move_profile_to_trash(
+            trash_root, created['user_data_dir'], kind='vault',
+            original_key=created['vault_id'], display_name=created['name'],
+            email=created['email'], vaults_root=vaults_root,
+        )
+        self.assertFalse(os.path.exists(created['user_data_dir']))
+        self.assertEqual(len(vault_trash.list_vault_profiles(vaults_root)), 0)
+        items = vault_trash.list_trash_items(trash_root)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]['id'], meta['id'])
+
+        restored = vault_trash.restore_trash_item(trash_root, meta['id'], vaults_root=vaults_root)
+        self.assertEqual(restored['original_path'], created['user_data_dir'])
+        self.assertTrue(os.path.isdir(created['user_data_dir']))
+        self.assertEqual(len(vault_trash.list_vault_profiles(vaults_root)), 1)
+        self.assertEqual(len(vault_trash.list_trash_items(trash_root)), 0)
+
+        # CLI --open-url парсинг
+        self.assertEqual(hub._parse_cli_open_url(['--open-url', 'https://chatgpt.com']), 'https://chatgpt.com')
+        self.assertEqual(hub._parse_cli_open_url(['--open-url=https://claude.ai']), 'https://claude.ai')
+        self.assertEqual(hub._parse_cli_open_url([]), '')
 
 
 if __name__ == '__main__':

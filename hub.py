@@ -16,13 +16,50 @@ from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from tkinter import messagebox, ttk
 
-APP_VERSION = '1.0.6'
+APP_VERSION = '1.1.0'
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+if APP_DIR not in sys.path:
+    sys.path.insert(0, APP_DIR)
 ICON_PATH = os.path.join(APP_DIR, 'icon.ico')
 GITHUB_REPO = 'interaxialab/clean-chrome-hub'
 GITHUB_LATEST_RELEASE_API = f'https://api.github.com/repos/{GITHUB_REPO}/releases/latest'
 TELEGRAM_CHAT_URL = 'https://t.me/+73KogL_TiNg0NTYy'
 TELEGRAM_TOPIC_URL = 'https://t.me/c/5784026794/2'
+
+from core.ai_guard import (
+    AIAppGuard,
+    DEFAULT_AI_GUARD_APPS,
+    is_protected_process,
+    normalize_guard_apps,
+    sanitize_exe_name,
+)
+from core.vault_trash import (
+    create_vault_profile,
+    delete_trash_item_permanently,
+    list_trash_items,
+    list_vault_profiles,
+    move_profile_to_trash,
+    purge_expired_trash,
+    restore_trash_item,
+)
+from core.win_net import (
+    VPNGatewayServer,
+    detect_vpn_clients,
+    get_best_vpn_adapter,
+    launch_vpn_client,
+    list_vpn_adapters,
+    open_windows_vpn_settings,
+)
+from core.win_system import (
+    Win32TrayIcon,
+    clear_recovery_state,
+    country_to_win_geoid,
+    geoid_to_country,
+    get_user_geoid,
+    recover_after_crash,
+    set_user_geoid,
+    write_recovery_state,
+)
 
 CHROME_CANDIDATES = [
     r'C:\Program Files\Google\Chrome\Application\chrome.exe',
@@ -34,6 +71,10 @@ ISO_DIR = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Google', 'Chrome', '
 TEMP_DIR = tempfile.gettempdir()
 CONFIG_DIR = os.path.join(os.environ.get('LOCALAPPDATA') or TEMP_DIR, 'CleanChromeHub')
 CONFIG_PATH = os.path.join(CONFIG_DIR, 'config.json')
+RECOVERY_PATH = os.path.join(CONFIG_DIR, 'timezone_recovery.json')
+VAULTS_DIR = os.path.join(CONFIG_DIR, 'vaults')
+TRASH_DIR = os.path.join(CONFIG_DIR, 'trash')
+BACKUP_DIR = os.path.join(CONFIG_DIR, 'backup_prev')
 
 LOCK_ALL = os.path.join(TEMP_DIR, 'clean_chrome_tz_all.pid')
 LOCK_PID = os.path.join(TEMP_DIR, 'clean_chrome_tz_pid.pid')
@@ -367,11 +408,12 @@ def get_exe(pid):
     finally:
         kernel32.CloseHandle(h)
 
-def get_iso_browser_pids():
+def get_iso_browser_pids(token='AI_Isolated_Session'):
+    safe_tok = re.sub(r'[^A-Za-z0-9_-]', '', token or 'AI_Isolated_Session') or 'AI_Isolated_Session'
     try:
         out = subprocess.check_output(
             ['powershell', '-NoProfile', '-Command',
-             "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | Where-Object { $_.CommandLine -like '*AI_Isolated_Session*' -and $_.CommandLine -notlike '*--type=*' } | Select-Object -ExpandProperty ProcessId"],
+             f"Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | Where-Object {{ $_.CommandLine -like '*{safe_tok}*' -and $_.CommandLine -notlike '*--type=*' }} | Select-Object -ExpandProperty ProcessId"],
             stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW
         ).decode('utf-8', 'ignore')
         return {int(x) for x in out.split() if x.strip().isdigit()}
@@ -473,7 +515,8 @@ def peer_lock_alive(paths):
         if not p or not os.path.exists(p):
             continue
         try:
-            first = open(p, encoding='utf-8').readline().strip()
+            with open(p, encoding='utf-8') as pf:
+                first = pf.readline().strip()
             if first.isdigit() and pid_alive(int(first)):
                 return True
         except Exception:
@@ -487,8 +530,12 @@ with open(job_path, 'r', encoding='utf-8') as jf:
 mode = job['mode']
 orig_tz = job['orig_tz']
 target_tz = job.get('target_tz', '')
+orig_geoid = job.get('orig_geoid')
+target_geoid = job.get('target_geoid')
+recovery_path = job.get('recovery_path', '')
 chrome_exe = job['chrome_exe']
 clean_dir = job.get('clean_dir', '')
+watch_dir_token = job.get('watch_dir_token') or 'AI_Isolated_Session'
 chrome_args = job.get('chrome_args', [])
 kill_switch = bool(job.get('kill_switch', True))
 expected_ip = (job.get('expected_ip') or '').strip()
@@ -497,6 +544,27 @@ poll_interval = float(job.get('poll_interval', 2.0))
 kill_event_path = job.get('kill_event_path', '')
 my_lock = job['my_lock']
 peer_locks = job.get('peer_locks', [])
+
+def _restore_tz_and_geo(force=False):
+    if orig_tz:
+        try:
+            cur_tz = subprocess.check_output(['tzutil', '/g'], stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW).decode('utf-8', 'ignore').strip()
+        except Exception:
+            cur_tz = ''
+        if force or not target_tz or cur_tz.lower() == target_tz.lower():
+            subprocess.run(['tzutil', '/s', orig_tz], creationflags=CREATE_NO_WINDOW)
+    if orig_geoid:
+        try:
+            cur_geo = int(kernel32.GetUserGeoID(16))
+            if force or not target_geoid or cur_geo == int(target_geoid):
+                kernel32.SetUserGeoID(int(orig_geoid))
+        except Exception:
+            pass
+    if recovery_path and os.path.exists(recovery_path):
+        try:
+            os.remove(recovery_path)
+        except OSError:
+            pass
 
 lock_meta = {
     'pid': os.getpid(),
@@ -527,8 +595,7 @@ def kill_switch_loop():
         if cur_ip != expected_ip:
             killed_by_ks[0] = True
             kill_all_chrome()
-            if orig_tz:
-                subprocess.run(['tzutil', '/s', orig_tz], creationflags=CREATE_NO_WINDOW)
+            _restore_tz_and_geo(force=True)
             write_kill_event(kill_event_path, {
                 'reason': 'ip_changed',
                 'old_ip': expected_ip,
@@ -553,7 +620,7 @@ try:
         if stop_event.is_set():
             break
         if mode == 'pid' and proc.poll() is not None:
-            extra = get_iso_browser_pids()
+            extra = get_iso_browser_pids(watch_dir_token)
             if extra:
                 target_pids = extra
             elif i > 16:
@@ -570,7 +637,7 @@ try:
         while not stop_event.is_set():
             if stop_event.wait(1.0):
                 break
-            if mode == 'pid' and proc.poll() is not None and not get_iso_browser_pids():
+            if mode == 'pid' and proc.poll() is not None and not get_iso_browser_pids(watch_dir_token):
                 break
             if has_visible_chrome(target_pids):
                 closed_streak = 0
@@ -586,8 +653,8 @@ try:
                     break
 finally:
     stop_event.set()
-    if orig_tz and (killed_by_ks[0] or not peer_lock_alive(peer_locks)):
-        subprocess.run(['tzutil', '/s', orig_tz], creationflags=CREATE_NO_WINDOW)
+    if killed_by_ks[0] or not peer_lock_alive(peer_locks):
+        _restore_tz_and_geo(force=killed_by_ks[0])
     for fp in (my_lock, job_path):
         try:
             if fp and os.path.exists(fp):
@@ -728,7 +795,12 @@ def build_region_config(country_code='JP', iana_tz=None, utc_offset=None, city=N
 def load_app_config(config_path=CONFIG_PATH):
     defaults = {
         'home_tz': '',
+        'home_geoid': None,
+        'sync_win_geoid': True,
         'kill_switch': True,
+        'vpn_guard': True,
+        'ai_guard_enabled': False,
+        'ai_guard_apps': dict(DEFAULT_AI_GUARD_APPS),
         'region_mode': 'AUTO',
         'glic_enabled': True,
         'profile_meta': {},
@@ -744,6 +816,7 @@ def load_app_config(config_path=CONFIG_PATH):
         pass
     if not isinstance(defaults.get('profile_meta'), dict):
         defaults['profile_meta'] = {}
+    defaults['ai_guard_apps'] = normalize_guard_apps(defaults.get('ai_guard_apps'))
     return defaults
 
 
@@ -814,7 +887,8 @@ def read_lock_info(lock_path):
     if not os.path.exists(lock_path):
         return None
     try:
-        lines = open(lock_path, encoding='utf-8').read().splitlines()
+        with open(lock_path, encoding='utf-8') as f:
+            lines = f.read().splitlines()
         if not lines or not lines[0].strip().isdigit():
             return None
         pid = int(lines[0].strip())
@@ -851,7 +925,7 @@ def set_tz(tz_name):
     subprocess.run(['tzutil', '/s', tz_name], creationflags=0x08000000)
 
 
-def get_running_chrome_pids(exclude_iso=True):
+def get_running_chrome_pids(exclude_iso=True, match_token=None):
     try:
         out = subprocess.check_output(
             ['powershell', '-NoProfile', '-Command',
@@ -864,9 +938,15 @@ def get_running_chrome_pids(exclude_iso=True):
         if isinstance(items, dict):
             items = [items]
         pids = []
+        tok_low = (match_token or '').lower()
         for it in items:
             cmd = it.get('CommandLine') or ''
-            if exclude_iso and 'AI_Isolated_Session' in cmd:
+            cmd_low = cmd.lower()
+            if tok_low:
+                if tok_low in cmd_low:
+                    pids.append(int(it['ProcessId']))
+                continue
+            if exclude_iso and ('ai_isolated_session' in cmd_low or 'cleanchromehub\\vaults' in cmd_low):
                 continue
             pids.append(int(it['ProcessId']))
         return pids
@@ -1857,7 +1937,11 @@ def _sha256_file(path):
     return h.hexdigest().upper()
 
 
-def apply_update_from_zip(zip_path, target_dir=APP_DIR, expected_sha256=''):
+UPDATE_ALLOWED_EXTS = frozenset({'.py', '.ico', '.md', '.bat', '.ps1', '.json', ''})
+UPDATE_MAX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+
+
+def apply_update_from_zip(zip_path, target_dir=APP_DIR, expected_sha256='', backup_dir=BACKUP_DIR):
     if not os.path.exists(zip_path):
         raise FileNotFoundError(f'Архив обновления не найден: {zip_path}')
     if expected_sha256:
@@ -1867,38 +1951,86 @@ def apply_update_from_zip(zip_path, target_dir=APP_DIR, expected_sha256=''):
 
     stage = tempfile.mkdtemp(prefix='cc_upd_')
     try:
+        stage_real = os.path.realpath(stage)
+        total_size = 0
         with zipfile.ZipFile(zip_path, 'r') as zf:
-            zf.extractall(stage)
+            for info in zf.infolist():
+                norm_name = info.filename.replace('\\', '/')
+                if norm_name.startswith('/') or '..' in norm_name.split('/'):
+                    raise RuntimeError(f'Заблокирован Zip-Slip путь в архиве: {info.filename}')
+                dest_real = os.path.realpath(os.path.join(stage_real, info.filename))
+                if not (dest_real == stage_real or dest_real.startswith(stage_real + os.sep)):
+                    raise RuntimeError(f'Заблокирован выход за пределы каталога: {info.filename}')
+                total_size += max(0, info.file_size)
+                if total_size > UPDATE_MAX_UNCOMPRESSED_BYTES:
+                    raise RuntimeError('Превышен допустимый размер архива обновления (Zip-Bomb защита).')
+                if not info.is_dir():
+                    base = os.path.basename(norm_name)
+                    _, ext = os.path.splitext(base.lower())
+                    if ext not in UPDATE_ALLOWED_EXTS and base != 'VERSION':
+                        raise RuntimeError(f'Запрещённый тип файла в архиве обновления: {base}')
+            zf.extractall(stage_real)
 
         src_root = None
-        for root_dir, _dirs, files in os.walk(stage):
+        for root_dir, _dirs, files in os.walk(stage_real):
             if 'hub.py' in files:
                 src_root = root_dir
                 break
         if not src_root:
             raise RuntimeError('В архиве обновления не найден hub.py')
 
-        new_hub = os.path.join(src_root, 'hub.py')
-        with open(new_hub, 'r', encoding='utf-8') as f:
-            compile(f.read(), new_hub, 'exec')
+        # Проверяем синтаксис ВСЕХ .py файлов до копирования
+        py_files = []
+        for rdir, _ds, fs in os.walk(src_root):
+            for fn in fs:
+                if fn.endswith('.py'):
+                    fp = os.path.join(rdir, fn)
+                    py_files.append(fp)
+                    with open(fp, 'r', encoding='utf-8') as f:
+                        compile(f.read(), fp, 'exec')
 
-        os.makedirs(target_dir, exist_ok=True)
-        for rel in (
-            'hub.py',
-            'icon.ico',
-            'README.md',
-            'VERSION',
-            'Запустить_Хаб.bat',
-            'Установить.bat',
-            'Удалить.bat',
+        rel_to_copy = []
+        for base_rel in (
+            'hub.py', 'icon.ico', 'README.md', 'VERSION',
+            'Запустить_Хаб.bat', 'Установить.bat', 'Удалить.bat',
             os.path.join('installer', 'install.ps1'),
             os.path.join('installer', 'uninstall.ps1'),
         ):
-            sp = os.path.join(src_root, rel)
-            if os.path.exists(sp):
+            if os.path.exists(os.path.join(src_root, base_rel)):
+                rel_to_copy.append(base_rel)
+        core_src = os.path.join(src_root, 'core')
+        if os.path.isdir(core_src):
+            for fn in sorted(os.listdir(core_src)):
+                if fn.endswith('.py'):
+                    rel_to_copy.append(os.path.join('core', fn))
+
+        os.makedirs(target_dir, exist_ok=True)
+        # Бэкап перед обновлением с откатом при ошибке
+        backed_up = []
+        if backup_dir:
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            os.makedirs(backup_dir, exist_ok=True)
+            for rel in rel_to_copy:
+                cur_fp = os.path.join(target_dir, rel)
+                if os.path.exists(cur_fp):
+                    bk_fp = os.path.join(backup_dir, rel)
+                    os.makedirs(os.path.dirname(bk_fp), exist_ok=True)
+                    shutil.copy2(cur_fp, bk_fp)
+                    backed_up.append(rel)
+
+        try:
+            for rel in rel_to_copy:
+                sp = os.path.join(src_root, rel)
                 dp = os.path.join(target_dir, rel)
                 os.makedirs(os.path.dirname(dp), exist_ok=True)
                 shutil.copy2(sp, dp)
+        except Exception:
+            if backup_dir:
+                for rel in backed_up:
+                    bk_fp = os.path.join(backup_dir, rel)
+                    if os.path.exists(bk_fp):
+                        shutil.copy2(bk_fp, os.path.join(target_dir, rel))
+            raise
         return True
     finally:
         shutil.rmtree(stage, ignore_errors=True)
@@ -1928,15 +2060,18 @@ def download_and_apply_update(update_info, target_dir=APP_DIR):
 
 
 class HubApp:
-    def __init__(self, root):
+    def __init__(self, root, pending_url=None):
         self.root = root
         self.root.title(f'Чистый хром v.{APP_VERSION} — Universal AI Hub')
-        self.root.geometry('920x720')
-        self.root.minsize(850, 620)
+        self.root.geometry('960x760')
+        self.root.minsize(880, 650)
         self.root.configure(bg=THEME['bg'])
         apply_oled_titlebar(self.root)
 
         self.cfg = load_app_config()
+        # Аварийный откат пояса/GeoID после неожиданного выключения ПК
+        self._crash_recovery = recover_after_crash(RECOVERY_PATH, watcher_alive_fn=any_watcher_alive)
+        purge_expired_trash(TRASH_DIR)
         self._init_home_tz()
 
         self.ip_state = None
@@ -1948,11 +2083,17 @@ class HubApp:
         self._update_interactive_pending = False
         self._chrome_update_dismissed = False
         self.color_filter = 'all'
-        self.profiles = load_profiles()
+        self.vpn_gateway = None
+        self.active_vpn_adapter = get_best_vpn_adapter()
+        self.profiles = self._load_all_profiles()
         self.filtered = list(self.profiles)
+        self._pending_open_url = (pending_url or '').strip()
 
         self.glic_var = tk.BooleanVar(value=bool(self.cfg.get('glic_enabled', True)))
         self.kill_switch_var = tk.BooleanVar(value=bool(self.cfg.get('kill_switch', True)))
+        self.vpn_guard_var = tk.BooleanVar(value=bool(self.cfg.get('vpn_guard', True)))
+        self.geo_sync_var = tk.BooleanVar(value=bool(self.cfg.get('sync_win_geoid', True)))
+        self.ai_guard_var = tk.BooleanVar(value=bool(self.cfg.get('ai_guard_enabled', False)))
         self.search_var = tk.StringVar()
         self.search_var.trace_add('write', lambda *_: self.refresh_list())
 
@@ -1967,23 +2108,78 @@ class HubApp:
         self.region_var = tk.StringVar(value=self._code_to_region_label[saved_mode])
 
         self.service_badges = {}
+        self.layer_badges = {}
         self.color_filter_btns = {}
+
+        # Win32-блокировщик настольных AI-программ (< 0.2 мс, без PowerShell)
+        self.ai_guard = AIAppGuard(
+            is_vpn_safe_fn=self._is_vpn_safe_for_ai_guard,
+            on_blocked_fn=lambda exe, _pid: self.root.after(0, lambda e=exe: self._on_ai_app_blocked(e)),
+        )
+        self.ai_guard.set_apps(self.cfg.get('ai_guard_apps'))
+        if self.ai_guard_var.get():
+            self.ai_guard.set_enabled(True)
+        self.ai_guard.start()
+
+        # Системный трей Windows (Shell_NotifyIconW)
+        self.tray = Win32TrayIcon(
+            icon_path=ICON_PATH,
+            tooltip=f'Чистый хром v.{APP_VERSION}',
+            menu_items_fn=self._tray_menu_items,
+            on_open=lambda: self.root.after(0, self.restore_from_tray),
+        )
+        self.tray.start()
+
         self._build_ui()
         self.refresh_list()
         self.refresh_tz_label()
+        self._refresh_protection_layers()
         self._update_region_ui()
         self.refresh_ip_async()
         self.root.bind('<FocusIn>', self._on_window_focus)
+        self.root.protocol('WM_DELETE_WINDOW', self._on_close_window)
         self.root.after(200, lambda: self.check_updates_async(silent=True))
         self.root.after(1500, self._poll_kill_event)
+        self.root.after(5000, self._poll_vpn_adapter)
         self.root.after(10000, self._background_ip_watch)
+        if self._crash_recovery.get('recovered'):
+            self.root.after(
+                600,
+                lambda: self._show_alert_banner(
+                    'Аварийное восстановление: возвращён родной часовой пояс/регион Windows после прошлого сбоя.'
+                ),
+            )
+        if self._pending_open_url:
+            url_mem = self._pending_open_url
+            self._pending_open_url = ''
+            self.root.after(400, lambda u=url_mem: self.open_external_link_dialog(prefill_url=u))
+
+    def _load_all_profiles(self):
+        return load_profiles(USER_DATA_DIR) + list_vault_profiles(VAULTS_DIR)
 
     def _init_home_tz(self):
+        changed = False
         if not self.cfg.get('home_tz') and not any_watcher_alive():
             cur = get_current_tz()
             if cur:
                 self.cfg['home_tz'] = cur
-                save_app_config(self.cfg)
+                changed = True
+        if not self.cfg.get('home_geoid') and not any_watcher_alive():
+            geo = get_user_geoid()
+            if geo:
+                self.cfg['home_geoid'] = geo
+                changed = True
+        if changed:
+            save_app_config(self.cfg)
+
+    def _get_home_geoid(self):
+        if self.cfg.get('home_geoid'):
+            return self.cfg['home_geoid']
+        geo = get_user_geoid()
+        if geo and not any_watcher_alive():
+            self.cfg['home_geoid'] = geo
+            save_app_config(self.cfg)
+        return geo
 
     def _get_home_tz(self):
         if self.cfg.get('home_tz'):
@@ -2019,10 +2215,14 @@ class HubApp:
 
     def _on_prefs_changed(self):
         self.cfg['kill_switch'] = bool(self.kill_switch_var.get())
+        self.cfg['vpn_guard'] = bool(self.vpn_guard_var.get())
+        self.cfg['sync_win_geoid'] = bool(self.geo_sync_var.get())
+        self.cfg['ai_guard_enabled'] = bool(self.ai_guard_var.get())
         self.cfg['glic_enabled'] = bool(self.glic_var.get())
         self.cfg['region_mode'] = self._selected_region_mode()
         save_app_config(self.cfg)
         self._update_region_ui()
+        self._refresh_protection_layers()
 
     def _update_region_ui(self):
         reg, is_fallback = self._resolve_target_region()
@@ -2197,6 +2397,48 @@ class HubApp:
             relief='flat', padx=10, pady=2, font=('Segoe UI', 8, 'bold'), cursor='hand2'
         ).pack(side='right', padx=(0, 6))
 
+        # Компактная матрица слоёв защиты + быстрые инструменты (VPN, Ссылка, Корзина)
+        layers_bar = tk.Frame(self.root, bg=card, padx=10, pady=6, highlightbackground=border, highlightthickness=1)
+        layers_bar.pack(fill='x', padx=14, pady=(0, 8))
+
+        tk.Button(
+            layers_bar, text='Корзина', command=self.show_trash_dialog,
+            bg=btn_alt, fg=muted, activebackground=THEME['btn_hover'], activeforeground='#ffffff',
+            relief='flat', padx=8, pady=2, font=('Segoe UI', 8, 'bold'), cursor='hand2'
+        ).pack(side='right')
+        self.trash_btn = layers_bar.winfo_children()[-1]
+
+        tk.Button(
+            layers_bar, text='Ссылка', command=self.open_external_link_dialog,
+            bg=btn_alt, fg='#60a5fa', activebackground=THEME['btn_hover'], activeforeground='#ffffff',
+            relief='flat', padx=8, pady=2, font=('Segoe UI', 8, 'bold'), cursor='hand2'
+        ).pack(side='right', padx=(0, 5))
+
+        tk.Button(
+            layers_bar, text='VPN', command=self.show_vpn_guard_dialog,
+            bg='#09192e', fg='#38bdf8', activebackground='#0f294a', activeforeground='#7dd3fc',
+            relief='flat', padx=8, pady=2, font=('Segoe UI', 8, 'bold'), cursor='hand2'
+        ).pack(side='right', padx=(0, 5))
+
+        tk.Label(layers_bar, text='Слои:', bg=card, fg=muted, font=('Segoe UI', 8, 'bold')).pack(side='left', padx=(0, 6))
+        for lkey, ltitle, lcmd in (
+            ('webrtc', 'WebRTC', self._explain_static_layers),
+            ('tz', 'Пояс ОС', self._explain_static_layers),
+            ('geoid', 'Регион ОС', self._toggle_geo_sync),
+            ('lang', 'Язык/Гео', self._explain_static_layers),
+            ('ks', 'Kill-Switch', self._toggle_ks_pill),
+            ('vpnguard', 'VPN Guard', self.show_vpn_guard_dialog),
+            ('aiguard', 'AI Guard', self.show_ai_guard_dialog),
+        ):
+            pl = tk.Label(
+                layers_bar, text=ltitle, bg='#000000', fg=muted,
+                font=('Segoe UI', 8, 'bold'), padx=6, pady=2, cursor='hand2',
+                highlightbackground=border, highlightthickness=1
+            )
+            pl.pack(side='left', padx=(0, 4))
+            pl.bind('<Button-1>', lambda _e, fn=lcmd: fn())
+            self.layer_badges[lkey] = pl
+
         mid_ctrl = tk.Frame(self.root, bg=bg)
         mid_ctrl.pack(fill='x', padx=14, pady=(0, 6))
 
@@ -2359,7 +2601,12 @@ class HubApp:
             bg=btn_alt, fg='#60a5fa', activebackground=THEME['btn_hover'], activeforeground='#ffffff',
             relief='flat', padx=8, pady=2, font=('Segoe UI', 8, 'bold'), cursor='hand2'
         )
-        self.update_btn.pack(side='left', padx=(0, 10))
+        self.update_btn.pack(side='left', padx=(0, 6))
+        tk.Button(
+            bot, text='В трей', command=self.hide_to_tray,
+            bg=btn_alt, fg=muted, activebackground=THEME['btn_hover'], activeforeground='#ffffff',
+            relief='flat', padx=7, pady=2, font=('Segoe UI', 8), cursor='hand2'
+        ).pack(side='left', padx=(0, 10))
         tk.Button(
             bot, text='Запомнить родной', command=self.remember_home_tz,
             bg=btn_alt, fg=muted, activebackground=THEME['btn_hover'], activeforeground='#ffffff',
@@ -2440,8 +2687,9 @@ class HubApp:
     def reload_profiles(self, select_dir=None, quiet=False):
         cur_row = self._selected_profile()
         keep_dir = select_dir or (cur_row['dir'] if cur_row else None)
-        self.profiles = load_profiles()
+        self.profiles = self._load_all_profiles()
         self.refresh_list(select_dir=keep_dir)
+        self._refresh_protection_layers()
 
     def set_color_filter(self, color_key):
         if color_key != 'all' and self.color_filter == color_key:
@@ -2487,8 +2735,9 @@ class HubApp:
             ck = meta['color']
             cinfo = PROFILE_COLORS[ck]
             dot = '●' if ck != 'none' else ' '
+            tag = '[СЕЙФ]' if r.get('is_vault') else r['dir']
             note_part = f" | [{meta['note']}]" if meta['note'] else ''
-            line = f"{dot} {r['dir']:<11} | {r['email']:<32} | {r['name']:<20}{note_part}"
+            line = f"{dot} {tag:<11} | {r['email']:<32} | {r['name']:<20}{note_part}"
             self.listbox.insert(tk.END, line)
             self.listbox.itemconfig(idx, bg=cinfo['bg'], fg=cinfo['fg'])
             if keep_dir and r['dir'] == keep_dir:
@@ -2522,6 +2771,9 @@ class HubApp:
         menu.add_separator()
         menu.add_command(label='Изменить метку и заметку...', command=lambda r=row: self.edit_profile_meta_dialog(r))
         menu.add_command(label='Открыть профиль', command=self.launch_selected)
+        menu.add_command(label='Открыть ссылку в этом профиле...', command=lambda r=row: self.open_external_link_dialog(target_row=r))
+        menu.add_separator()
+        menu.add_command(label='Удалить в Корзину (30 дней)...', foreground='#ff8b8b', command=lambda r=row: self.delete_selected_to_trash(r))
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -2562,16 +2814,16 @@ class HubApp:
     def add_account_dialog(self):
         next_dir = next_free_profile_dir(USER_DATA_DIR)
         dlg = tk.Toplevel(self.root)
-        dlg.title('Добавить Google-аккаунт (новый профиль Chrome)')
-        dlg.geometry('520x390')
-        dlg.minsize(480, 360)
+        dlg.title('Добавить Google-аккаунт (профиль или Сейф Chrome)')
+        dlg.geometry('540x430')
+        dlg.minsize(500, 400)
         dlg.configure(bg=THEME['bg'])
         dlg.transient(self.root)
         dlg.grab_set()
         apply_oled_titlebar(dlg)
 
         tk.Label(
-            dlg, text=f'Создание нового профиля Chrome ({next_dir})',
+            dlg, text=f'Создание нового профиля Chrome ({next_dir} или Сейф)',
             bg=THEME['bg'], fg=THEME['accent'], font=('Segoe UI', 11, 'bold'), anchor='w'
         ).pack(fill='x', padx=16, pady=(14, 10))
 
@@ -2597,6 +2849,13 @@ class HubApp:
         sw_holder.pack(fill='x', padx=13, pady=(0, 10))
         picked_color = self._build_color_swatch_picker(sw_holder, initial_color='green')
 
+        vault_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            dlg, text='Создать как изолированный Сейф (отдельный --user-data-dir, нулевая связь с другими)',
+            variable=vault_var, bg=THEME['bg'], fg='#38bdf8', selectcolor=THEME['card'],
+            activebackground=THEME['bg'], activeforeground='#7dd3fc', font=('Segoe UI', 9, 'bold')
+        ).pack(anchor='w', padx=16, pady=(0, 6))
+
         open_now_var = tk.BooleanVar(value=True)
         tk.Checkbutton(
             dlg, text='Сразу открыть новый профиль на странице входа в Google',
@@ -2612,15 +2871,25 @@ class HubApp:
             note_val = note_var.get().strip()
             color_val = picked_color[0]
             open_now = bool(open_now_var.get())
+            is_vault = bool(vault_var.get())
             reg, _ = self._resolve_target_region()
+            chrome_exe = find_chrome()
             chrome_running = bool(get_running_chrome_pids(exclude_iso=True))
             try:
-                new_row = create_new_profile_dir(
-                    display_name,
-                    user_data_dir=USER_DATA_DIR,
-                    region=reg,
-                    update_local_state=not chrome_running,
-                )
+                if is_vault:
+                    new_row = create_vault_profile(
+                        VAULTS_DIR, display_name,
+                        patch_prefs_fn=patch_prefs_dict,
+                        harden_fn=harden_user_data,
+                        region=reg, chrome_exe=chrome_exe,
+                    )
+                else:
+                    new_row = create_new_profile_dir(
+                        display_name,
+                        user_data_dir=USER_DATA_DIR,
+                        region=reg,
+                        update_local_state=not chrome_running,
+                    )
             except Exception as e:
                 messagebox.showerror('Ошибка создания профиля', str(e), parent=dlg)
                 return
@@ -2636,9 +2905,10 @@ class HubApp:
                     )
                 )
             else:
+                kind_txt = 'изолированный Сейф' if is_vault else f"профиль {new_row['dir']}"
                 messagebox.showinfo(
                     'Профиль создан',
-                    f"Создан новый чистый профиль {new_row['dir']} ({display_name}).\n"
+                    f"Создан новый чистый {kind_txt} ({display_name}).\n"
                     f"Откройте его из списка, чтобы войти в Google-аккаунт."
                 )
 
@@ -2713,6 +2983,583 @@ class HubApp:
         ).pack(side='right')
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
         dlg.bind('<Return>', lambda _e: on_save())
+
+    # === Системный трей, слои защиты, VPN Guard, AI Guard, Корзина, Внешние ссылки ===
+
+    def _tray_menu_items(self):
+        ai_lbl = f"AI Guard: {'ВКЛ ✓' if self.ai_guard.enabled else 'выкл'}"
+        return [
+            ('Открыть Чистый хром', lambda: self.root.after(0, self.restore_from_tray)),
+            (ai_lbl, lambda: self.root.after(0, self._toggle_ai_guard_quick)),
+            ('VPN Guard / Адаптеры...', lambda: self.root.after(0, self.show_vpn_guard_dialog)),
+            None,
+            ('Вернуть родной пояс и регион', lambda: self.root.after(0, self.restore_home_tz)),
+            None,
+            ('Выход', lambda: self.root.after(0, self.exit_app)),
+        ]
+
+    def hide_to_tray(self):
+        try:
+            self.root.withdraw()
+        except Exception:
+            pass
+
+    def restore_from_tray(self):
+        try:
+            self.root.deiconify()
+            self.root.state('normal')
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    def _on_close_window(self):
+        # Если активен AI Guard или сокетный VPN-шлюз — сворачиваем в трей, чтобы защита не отключилась
+        if self.ai_guard.enabled or (self.vpn_gateway and self.vpn_gateway.is_running):
+            self.hide_to_tray()
+            return
+        self.exit_app()
+
+    def exit_app(self):
+        try:
+            self.ai_guard.stop()
+        except Exception:
+            pass
+        try:
+            if self.vpn_gateway:
+                self.vpn_gateway.stop()
+        except Exception:
+            pass
+        try:
+            self.tray.stop()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _is_vpn_safe_for_ai_guard(self):
+        # Безопасно, если последний проверенный IP не из заблокированной страны (или активен TUN и IP не РФ)
+        st = self.ip_state
+        if st:
+            cc = (st.get('ipinfo_country') or '').upper()
+            if cc and cc != '?' and cc not in BLOCKED_AI_COUNTRIES:
+                return True
+            if cc in BLOCKED_AI_COUNTRIES:
+                return False
+        return bool(get_best_vpn_adapter())
+
+    def _on_ai_app_blocked(self, exe_name):
+        self._show_alert_banner(
+            f'AI GUARD ЗАБЛОКИРОВАЛ ЗАПУСК {exe_name} — VPN не активен или IP в блокируемой стране! Включите VPN.'
+        )
+
+    def _toggle_ai_guard_quick(self):
+        new_val = not self.ai_guard.enabled
+        pre = self.ai_guard.set_enabled(new_val)
+        self.ai_guard_var.set(new_val)
+        self._on_prefs_changed()
+        if new_val and pre:
+            messagebox.showinfo(
+                'AI Guard включён',
+                f"Защита настольных AI-программ включена.\n\n"
+                f"Уже открытые процессы НЕ закрыты, чтобы не потерять данные:\n• " + '\n• '.join(pre)
+            )
+
+    def _toggle_geo_sync(self):
+        self.geo_sync_var.set(not self.geo_sync_var.get())
+        self._on_prefs_changed()
+
+    def _toggle_ks_pill(self):
+        self.kill_switch_var.set(not self.kill_switch_var.get())
+        self._on_prefs_changed()
+
+    def _explain_static_layers(self):
+        cur_geo = get_user_geoid()
+        geo_iso = geoid_to_country(cur_geo) or str(cur_geo or '?')
+        messagebox.showinfo(
+            'Слои защиты Chrome',
+            f"При каждом запуске профиля из Хаба автоматически применяются:\n"
+            f"• WebRTC — запрет утечки реального UDP IP (disable_non_proxied_udp)\n"
+            f"• Пояс ОС — переключение на часовой пояс VPN с аварийным откатом (timezone_recovery.json)\n"
+            f"• Регион ОС (GeoID) — сейчас {geo_iso}; синхронизация {'ВКЛ' if self.geo_sync_var.get() else 'выкл'} (русский язык ОС не меняется)\n"
+            f"• Язык/Гео — патчинг Local State / Preferences под страну VPN и запрет X-Geo"
+        )
+
+    def _poll_vpn_adapter(self):
+        self.active_vpn_adapter = get_best_vpn_adapter()
+        self._refresh_protection_layers()
+        self.root.after(5000, self._poll_vpn_adapter)
+
+    def _refresh_protection_layers(self):
+        if not self.layer_badges:
+            return
+        good_s = (THEME['badge_good_bg'], THEME['good'], '#165b33')
+        warn_s = (THEME['badge_warn_bg'], THEME['warn'], '#5c3d0c')
+        off_s = ('#050507', THEME['muted'], THEME['border'])
+
+        def set_pill(key, label, style_tuple):
+            lbl = self.layer_badges.get(key)
+            if lbl:
+                bg_c, fg_c, brd_c = style_tuple
+                lbl.config(text=label, bg=bg_c, fg=fg_c, highlightbackground=brd_c)
+
+        set_pill('webrtc', 'WebRTC ✓', good_s)
+        set_pill('tz', 'Пояс ОС ✓', good_s)
+        set_pill('geoid', 'Регион ОС ✓' if self.geo_sync_var.get() else 'Регион ОС ○', good_s if self.geo_sync_var.get() else off_s)
+        set_pill('lang', 'Язык/Гео ✓', good_s)
+        set_pill('ks', 'Kill-Switch ✓' if self.kill_switch_var.get() else 'Kill-Switch ○', good_s if self.kill_switch_var.get() else warn_s)
+
+        if self.vpn_guard_var.get():
+            if self.vpn_gateway and self.vpn_gateway.is_running:
+                set_pill('vpnguard', 'VPN Guard 0ms ✓', good_s)
+            elif self.active_vpn_adapter:
+                set_pill('vpnguard', 'VPN Guard ✓', good_s)
+            else:
+                set_pill('vpnguard', 'VPN Guard (прокси)', warn_s)
+        else:
+            set_pill('vpnguard', 'VPN Guard ○', off_s)
+
+        set_pill('aiguard', 'AI Guard ✓' if self.ai_guard.enabled else 'AI Guard ○', good_s if self.ai_guard.enabled else off_s)
+
+        if hasattr(self, 'trash_btn'):
+            cnt = len(list_trash_items(TRASH_DIR))
+            self.trash_btn.config(
+                text=f'Корзина ({cnt})' if cnt else 'Корзина',
+                fg='#fb923c' if cnt else THEME['muted']
+            )
+        if hasattr(self, 'tray'):
+            tun_txt = self.active_vpn_adapter['name'] if self.active_vpn_adapter else 'нет TUN'
+            self.tray.update_tooltip(f"Чистый хром v.{APP_VERSION} | {tun_txt} | AI Guard: {'ВКЛ' if self.ai_guard.enabled else 'выкл'}")
+
+    def _on_vpn_tunnel_dropped(self, _if_index, adapter_name):
+        def handle():
+            if self.kill_switch_var.get():
+                kill_all_chrome_processes()
+                self.restore_home_tz()
+            self._show_alert_banner(
+                f'VPN GUARD: туннель {adapter_name} оборвался! Сокетный шлюз мгновенно перекрыл трафик (0 мс) и закрыл Chrome.'
+            )
+            self.active_vpn_adapter = get_best_vpn_adapter()
+            self._refresh_protection_layers()
+            self.refresh_ip_async()
+        self.root.after(0, handle)
+
+    def _ensure_vpn_gateway(self):
+        if not self.vpn_guard_var.get():
+            return None
+        adapter = get_best_vpn_adapter()
+        self.active_vpn_adapter = adapter
+        if not adapter:
+            return None
+        if self.vpn_gateway and self.vpn_gateway.is_running and self.vpn_gateway.if_index == adapter['if_index']:
+            return self.vpn_gateway
+        if self.vpn_gateway:
+            self.vpn_gateway.stop()
+            self.vpn_gateway = None
+        gw = VPNGatewayServer(
+            if_index=adapter['if_index'],
+            adapter_name=adapter['name'] or adapter['desc'],
+            on_tunnel_drop=self._on_vpn_tunnel_dropped,
+        )
+        try:
+            gw.start()
+            self.vpn_gateway = gw
+            self._refresh_protection_layers()
+            return gw
+        except Exception:
+            return None
+
+    def show_vpn_guard_dialog(self):
+        dlg = tk.Toplevel(self.root)
+        dlg.title('VPN Guard — сокетный шлюз 0 мс и адаптеры')
+        dlg.geometry('620x460')
+        dlg.minsize(560, 400)
+        dlg.configure(bg=THEME['bg'])
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_oled_titlebar(dlg)
+
+        tk.Label(
+            dlg, text='Сокетный VPN Guard (127.0.0.1 + IP_UNICAST_IF)',
+            bg=THEME['bg'], fg=THEME['accent'], font=('Segoe UI', 11, 'bold'), anchor='w'
+        ).pack(fill='x', padx=16, pady=(14, 4))
+        tk.Label(
+            dlg,
+            text='Привязывает сокеты Chrome к активному TUN/VPN-адаптеру: при падении туннеля трафик\n'
+                 'обрывается за 0 мс. Если VPN работает в режиме системного прокси/роутера (без TUN),\n'
+                 'шлюз автоматически уходит в режим ожидания и не мешает подключению.',
+            bg=THEME['bg'], fg=THEME['muted'], font=('Segoe UI', 9), anchor='w', justify='left'
+        ).pack(fill='x', padx=16, pady=(0, 10))
+
+        tk.Checkbutton(
+            dlg, text='Включить сокетный VPN Guard при наличии TUN-адаптера',
+            variable=self.vpn_guard_var, command=self._on_prefs_changed,
+            bg=THEME['bg'], fg=THEME['good'], selectcolor=THEME['card'],
+            activebackground=THEME['bg'], activeforeground='#ffffff', font=('Segoe UI', 9, 'bold')
+        ).pack(anchor='w', padx=16, pady=(0, 10))
+
+        txt = tk.Text(
+            dlg, bg=THEME['card'], fg=THEME['fg'], relief='flat', font=('Consolas', 9),
+            wrap='word', padx=12, pady=10, height=9, highlightbackground=THEME['border'], highlightthickness=1
+        )
+        txt.pack(fill='both', expand=True, padx=16, pady=(0, 10))
+
+        def fill_status():
+            vpns = list_vpn_adapters()
+            self.active_vpn_adapter = vpns[0] if vpns else None
+            gw_txt = f"АКТИВЕН ({self.vpn_gateway.proxy_url} → {self.vpn_gateway.adapter_name})" if (self.vpn_gateway and self.vpn_gateway.is_running) else 'Ожидание запуска Chrome'
+            lines = [f"Сокетный шлюз: {gw_txt}", '']
+            if vpns:
+                lines.append(f"Найдено активных VPN/TUN-адаптеров: {len(vpns)}")
+                for a in vpns:
+                    lines.append(f"  • [{a['if_index']}] {a['name']} — {a['desc']} (IP: {', '.join(a['ips'])})")
+            else:
+                lines.append('Активный TUN/VPN-адаптер сейчас не обнаружен.')
+                lines.append('Если вы используете режим системного прокси или роутерный VPN — это нормально,')
+                lines.append('защиту обеспечивает IP Kill-Switch.')
+            txt.config(state='normal')
+            txt.delete('1.0', 'end')
+            txt.insert('1.0', '\n'.join(lines))
+            txt.config(state='disabled')
+            self._refresh_protection_layers()
+
+        fill_status()
+
+        clients = detect_vpn_clients()
+        if clients:
+            c_row = tk.Frame(dlg, bg=THEME['bg'])
+            c_row.pack(fill='x', padx=16, pady=(0, 8))
+            tk.Label(c_row, text='Открыть VPN-клиент:', bg=THEME['bg'], fg=THEME['muted'], font=('Segoe UI', 8, 'bold')).pack(side='left', padx=(0, 6))
+            for cl in clients[:4]:
+                tk.Button(
+                    c_row, text=cl['name'], command=lambda p=cl['path']: launch_vpn_client(p),
+                    bg='#09192e', fg='#38bdf8', relief='flat', padx=8, pady=3, font=('Segoe UI', 8, 'bold')
+                ).pack(side='left', padx=(0, 5))
+
+        bar = tk.Frame(dlg, bg=THEME['bg'])
+        bar.pack(fill='x', padx=16, pady=(0, 14))
+        tk.Button(
+            bar, text='Обновить адаптеры', command=fill_status,
+            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=12, pady=6, font=('Segoe UI', 9)
+        ).pack(side='left')
+        tk.Button(
+            bar, text='Параметры VPN Windows', command=open_windows_vpn_settings,
+            bg=THEME['btn_alt'], fg=THEME['muted'], relief='flat', padx=12, pady=6, font=('Segoe UI', 9)
+        ).pack(side='left', padx=(8, 0))
+        tk.Button(
+            bar, text='Закрыть', command=dlg.destroy,
+            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=14, pady=6, font=('Segoe UI', 9)
+        ).pack(side='right')
+        dlg.bind('<Escape>', lambda _e: dlg.destroy())
+
+    def show_ai_guard_dialog(self):
+        dlg = tk.Toplevel(self.root)
+        dlg.title('AI Guard — защита настольных AI-программ без VPN')
+        dlg.geometry('560x500')
+        dlg.minsize(500, 440)
+        dlg.configure(bg=THEME['bg'])
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_oled_titlebar(dlg)
+
+        tk.Label(
+            dlg, text='Win32 AI Guard (CreateToolhelp32Snapshot, < 0.2 мс)',
+            bg=THEME['bg'], fg=THEME['accent'], font=('Segoe UI', 11, 'bold'), anchor='w'
+        ).pack(fill='x', padx=16, pady=(14, 4))
+        tk.Label(
+            dlg,
+            text='Не даёт случайно открыть отмеченные десктопные AI-программы при выключенном VPN\n'
+                 'или РФ-IP. Уже открытые окна не закрывает. Системные и VPN-процессы защищены.',
+            bg=THEME['bg'], fg=THEME['muted'], font=('Segoe UI', 9), anchor='w', justify='left'
+        ).pack(fill='x', padx=16, pady=(0, 10))
+
+        en_var = tk.BooleanVar(value=self.ai_guard.enabled)
+
+        def on_toggle_en():
+            pre = self.ai_guard.set_enabled(en_var.get())
+            self.ai_guard_var.set(en_var.get())
+            self._on_prefs_changed()
+            if en_var.get() and pre:
+                messagebox.showinfo(
+                    'AI Guard включён',
+                    'Уже открытые окна оставлены без изменений:\n• ' + '\n• '.join(pre),
+                    parent=dlg
+                )
+
+        tk.Checkbutton(
+            dlg, text='Включить блокировку запуска AI-программ без VPN',
+            variable=en_var, command=on_toggle_en,
+            bg=THEME['bg'], fg=THEME['good'], selectcolor=THEME['card'],
+            activebackground=THEME['bg'], activeforeground='#ffffff', font=('Segoe UI', 9, 'bold')
+        ).pack(anchor='w', padx=16, pady=(0, 8))
+
+        apps_box = tk.Frame(dlg, bg=THEME['card'], padx=12, pady=10, highlightbackground=THEME['border'], highlightthickness=1)
+        apps_box.pack(fill='both', expand=True, padx=16, pady=(0, 10))
+
+        app_vars = {}
+
+        def render_apps():
+            for w in apps_box.winfo_children():
+                w.destroy()
+            app_vars.clear()
+            cur_apps = self.ai_guard.get_apps()
+            for idx, (exe, flag) in enumerate(sorted(cur_apps.items(), key=lambda kv: kv[0].lower())):
+                v = tk.BooleanVar(value=bool(flag))
+                app_vars[exe] = v
+
+                def on_chk():
+                    new_map = {k: bool(var.get()) for k, var in app_vars.items()}
+                    self.ai_guard.set_apps(new_map)
+                    self.cfg['ai_guard_apps'] = self.ai_guard.get_apps()
+                    save_app_config(self.cfg)
+
+                tk.Checkbutton(
+                    apps_box, text=exe, variable=v, command=on_chk,
+                    bg=THEME['card'], fg=THEME['fg'], selectcolor='#000000',
+                    activebackground=THEME['card'], activeforeground='#ffffff', font=('Consolas', 9), anchor='w'
+                ).grid(row=idx // 2, column=idx % 2, sticky='w', padx=6, pady=3)
+            apps_box.grid_columnconfigure(0, weight=1)
+            apps_box.grid_columnconfigure(1, weight=1)
+
+        render_apps()
+
+        add_row = tk.Frame(dlg, bg=THEME['bg'])
+        add_row.pack(fill='x', padx=16, pady=(0, 10))
+        add_var = tk.StringVar()
+        tk.Entry(
+            add_row, textvariable=add_var, bg=THEME['card'], fg='#ffffff', insertbackground='#ffffff',
+            relief='flat', font=('Consolas', 9), highlightbackground=THEME['border'], highlightthickness=1
+        ).pack(side='left', fill='x', expand=True, ipady=4, padx=(0, 8))
+
+        def on_add_exe():
+            exe = sanitize_exe_name(add_var.get())
+            if not exe:
+                return
+            if is_protected_process(exe):
+                messagebox.showwarning('Защищённый процесс', f'{exe} относится к системным или VPN-процессам и не может быть добавлен в блок-лист.', parent=dlg)
+                return
+            cur = self.ai_guard.get_apps()
+            cur[exe] = True
+            self.ai_guard.set_apps(cur)
+            self.cfg['ai_guard_apps'] = self.ai_guard.get_apps()
+            save_app_config(self.cfg)
+            add_var.set('')
+            render_apps()
+
+        tk.Button(
+            add_row, text='+ Добавить .exe', command=on_add_exe,
+            bg=THEME['accent'], fg='#ffffff', relief='flat', padx=10, pady=4, font=('Segoe UI', 9, 'bold')
+        ).pack(side='right')
+
+        bar = tk.Frame(dlg, bg=THEME['bg'])
+        bar.pack(fill='x', padx=16, pady=(0, 14))
+        tk.Button(
+            bar, text='Закрыть', command=dlg.destroy,
+            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=16, pady=6, font=('Segoe UI', 9)
+        ).pack(side='right')
+        dlg.bind('<Escape>', lambda _e: dlg.destroy())
+
+    def delete_selected_to_trash(self, row=None):
+        target = row or self._selected_profile()
+        if not target:
+            return
+        if not target.get('is_vault') and target['dir'] == 'Default':
+            messagebox.showwarning('Защита Default', 'Основной системный профиль Default нельзя удалять в Корзину.')
+            return
+        is_vault = bool(target.get('is_vault'))
+        src_path = target['user_data_dir'] if is_vault else os.path.join(USER_DATA_DIR, target['dir'])
+        kind = 'vault' if is_vault else 'chrome_profile'
+        orig_key = target['vault_id'] if is_vault else target['dir']
+
+        body = (
+            f"Объект: {'Изолированный Сейф' if is_vault else 'Профиль Chrome'} — {target['name']} ({target['email']})\n"
+            f"Путь: {src_path}\n\n"
+            f"ЧТО ПРОИЗОЙДЁТ:\n"
+            f"• Папка профиля будет перемещена в обратимую Корзину на 30 дней (%LOCALAPPDATA%\\CleanChromeHub\\trash).\n"
+            f"• Вы сможете в любой момент полностью восстановить профиль кнопкой «Корзина».\n"
+            f"• Если Chrome открыт, перед переносом его процессы будут закрыты."
+        )
+        ok = self._confirm_clean_dialog(
+            title='Переместить профиль в Корзину',
+            header_text=f"ПЕРЕМЕСТИТЬ В КОРЗИНУ (30 ДНЕЙ): {target['name']}",
+            accent_bg='#3d0c12',
+            accent_fg='#ffb4b4',
+            body_text=body,
+            check_text='Я подтверждаю перенос выбранного профиля в обратимую Корзину',
+            confirm_label='Переместить в Корзину',
+        )
+        if not ok:
+            return
+
+        pids = get_running_chrome_pids(match_token=target['vault_id']) if is_vault else get_running_chrome_pids(exclude_iso=True)
+        if pids:
+            kill_pids(pids)
+        try:
+            move_profile_to_trash(
+                TRASH_DIR, src_path, kind=kind, original_key=orig_key,
+                display_name=target['name'], email=target['email'], vaults_root=VAULTS_DIR
+            )
+            self.reload_profiles()
+            messagebox.showinfo('Перемещено в Корзину', f"Профиль «{target['name']}» перемещён в Корзину (хранится 30 дней).")
+        except Exception as e:
+            messagebox.showerror('Ошибка удаления', str(e))
+
+    def show_trash_dialog(self):
+        purge_expired_trash(TRASH_DIR)
+        dlg = tk.Toplevel(self.root)
+        dlg.title('Корзина профилей (хранение 30 дней)')
+        dlg.geometry('680x440')
+        dlg.minsize(580, 380)
+        dlg.configure(bg=THEME['bg'])
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_oled_titlebar(dlg)
+
+        tk.Label(
+            dlg, text='Обратимая Корзина (квота 10 ГиБ, автоочистка через 30 дней)',
+            bg=THEME['bg'], fg=THEME['accent'], font=('Segoe UI', 10, 'bold'), anchor='w'
+        ).pack(fill='x', padx=16, pady=(14, 8))
+
+        frame = tk.Frame(dlg, bg=THEME['card'], padx=2, pady=2, highlightbackground=THEME['border'], highlightthickness=1)
+        frame.pack(fill='both', expand=True, padx=16, pady=(0, 10))
+        lb = tk.Listbox(
+            frame, bg=THEME['card'], fg=THEME['fg'], selectbackground=THEME['accent'],
+            selectforeground='#ffffff', relief='flat', highlightthickness=0, font=('Consolas', 9)
+        )
+        lb.pack(fill='both', expand=True)
+
+        items_ref = []
+
+        def reload_trash():
+            items_ref.clear()
+            items_ref.extend(list_trash_items(TRASH_DIR))
+            lb.delete(0, tk.END)
+            for it in items_ref:
+                sz_mb = it.get('size_bytes', 0) / (1024 * 1024)
+                tag = '[СЕЙФ]' if it.get('kind') == 'vault' else '[Chrome]'
+                lb.insert(tk.END, f" {tag:<8} | {it.get('name', '?'):<20} | {it.get('email', ''):<24} | {sz_mb:5.1f} МБ | {it.get('days_left', 0)} дн.")
+            if items_ref:
+                lb.selection_set(0)
+            self._refresh_protection_layers()
+
+        reload_trash()
+
+        def on_restore():
+            sel = lb.curselection()
+            if not sel:
+                return
+            it = items_ref[sel[0]]
+            try:
+                restore_trash_item(TRASH_DIR, it['id'], vaults_root=VAULTS_DIR)
+                reload_trash()
+                self.reload_profiles()
+                messagebox.showinfo('Восстановлено', f"Профиль «{it.get('name')}» успешно восстановлен.", parent=dlg)
+            except Exception as e:
+                messagebox.showerror('Ошибка восстановления', str(e), parent=dlg)
+
+        def on_perm_delete():
+            sel = lb.curselection()
+            if not sel:
+                return
+            it = items_ref[sel[0]]
+            if not messagebox.askyesno('Удалить навсегда', f"Удалить «{it.get('name')}» из Корзины БЕЗВОЗВРАТНО?", parent=dlg):
+                return
+            delete_trash_item_permanently(TRASH_DIR, it['id'])
+            reload_trash()
+
+        bar = tk.Frame(dlg, bg=THEME['bg'])
+        bar.pack(fill='x', padx=16, pady=(0, 14))
+        tk.Button(
+            bar, text='Восстановить выбранный', command=on_restore,
+            bg='#1c7c38', fg='#ffffff', relief='flat', padx=12, pady=6, font=('Segoe UI', 9, 'bold')
+        ).pack(side='left')
+        tk.Button(
+            bar, text='Удалить навсегда', command=on_perm_delete,
+            bg='#3d0c12', fg='#ffb4b4', relief='flat', padx=12, pady=6, font=('Segoe UI', 9)
+        ).pack(side='left', padx=(8, 0))
+        tk.Button(
+            bar, text='Закрыть', command=dlg.destroy,
+            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=14, pady=6, font=('Segoe UI', 9)
+        ).pack(side='right')
+        dlg.bind('<Escape>', lambda _e: dlg.destroy())
+
+    def open_external_link_dialog(self, prefill_url='', target_row=None):
+        """Маршрутизатор внешних ссылок: URL хранится только в RAM, не пишется на диск."""
+        init_url = (prefill_url or '').strip()
+        if not init_url:
+            try:
+                clip = (self.root.clipboard_get() or '').strip()
+                if clip.startswith(('http://', 'https://')):
+                    init_url = clip
+            except Exception:
+                pass
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title('Открыть внешнюю ссылку в чистом профиле')
+        dlg.geometry('580x260')
+        dlg.minsize(520, 240)
+        dlg.configure(bg=THEME['bg'])
+        dlg.transient(self.root)
+        dlg.grab_set()
+        apply_oled_titlebar(dlg)
+
+        tk.Label(
+            dlg, text='Внешняя ссылка (хранится только в памяти, на диск не записывается):',
+            bg=THEME['bg'], fg=THEME['fg'], font=('Segoe UI', 9, 'bold'), anchor='w'
+        ).pack(fill='x', padx=16, pady=(14, 4))
+
+        url_var = tk.StringVar(value=init_url)
+        url_ent = tk.Entry(
+            dlg, textvariable=url_var, bg=THEME['card'], fg='#ffffff', insertbackground='#ffffff',
+            relief='flat', font=('Consolas', 9), highlightbackground=THEME['border'], highlightcolor=THEME['accent'], highlightthickness=1
+        )
+        url_ent.pack(fill='x', padx=16, pady=(0, 12), ipady=5)
+        url_ent.focus_set()
+
+        all_profs = self.profiles or self._load_all_profiles()
+        prof_labels = [
+            f"{'[СЕЙФ]' if p.get('is_vault') else p['dir']} — {p['name']} ({p['email']})" for p in all_profs
+        ]
+        sel_idx = 0
+        chosen = target_row or self._selected_profile()
+        if chosen:
+            for i, p in enumerate(all_profs):
+                if p['dir'] == chosen['dir']:
+                    sel_idx = i
+                    break
+
+        tk.Label(dlg, text='Выберите профиль или Сейф:', bg=THEME['bg'], fg=THEME['muted'], font=('Segoe UI', 9), anchor='w').pack(fill='x', padx=16, pady=(0, 4))
+        prof_var = tk.StringVar(value=prof_labels[sel_idx] if prof_labels else '')
+        cb = ttk.Combobox(dlg, textvariable=prof_var, values=prof_labels, state='readonly', style='Dark.TCombobox', font=('Segoe UI', 9))
+        cb.pack(fill='x', padx=16, pady=(0, 14))
+
+        bar = tk.Frame(dlg, bg=THEME['bg'])
+        bar.pack(fill='x', padx=16, pady=(0, 14))
+
+        def on_go():
+            u = url_var.get().strip()
+            if not u.startswith(('http://', 'https://')):
+                messagebox.showwarning('Некорректная ссылка', 'Введите ссылку, начинающуюся с http:// или https://', parent=dlg)
+                return
+            idx = cb.current()
+            if idx < 0 or idx >= len(all_profs):
+                return
+            row = all_profs[idx]
+            dlg.destroy()
+            self._prepare_fresh_ip_then(lambda st, cur_ip: self._do_launch_selected(row, st, cur_ip, start_url=u))
+
+        tk.Button(
+            bar, text='Открыть в выбранном профиле', command=on_go,
+            bg=THEME['accent'], fg='#ffffff', relief='flat', padx=14, pady=7, font=('Segoe UI', 9, 'bold')
+        ).pack(side='left')
+        tk.Button(
+            bar, text='Отмена', command=dlg.destroy,
+            bg=THEME['btn'], fg=THEME['fg'], relief='flat', padx=14, pady=7, font=('Segoe UI', 9)
+        ).pack(side='right')
+        dlg.bind('<Escape>', lambda _e: dlg.destroy())
+        dlg.bind('<Return>', lambda _e: on_go())
 
     def refresh_tz_label(self):
         tz = get_current_tz()
@@ -3086,7 +3933,19 @@ class HubApp:
                 ('• ', None), ('Красный (ОПАСНО / БЛОК)', 'bad'),
                 (' — страна или IP в блоке; переключите сервер VPN и нажмите «Обновить IP».\n', None),
             ]),
-            ('9. Автообновление Chrome и поддержка', [
+            ('9. Слои защиты v.1.1: VPN Guard, AI Guard, Сейфы и Трей', [
+                ('• ', None), ('VPN Guard (0 мс)', 'ok'),
+                (' — локальный сокетный шлюз (127.0.0.1 + IP_UNICAST_IF), привязывающий трафик Chrome к активному TUN-адаптеру VPN. При падении туннеля соединение обрывается мгновенно (0 мс). Если ваш VPN работает без TUN (прокси/роутер) — шлюз сам уходит в режим ожидания.\n', None),
+                ('• ', None), ('AI Guard', 'b'),
+                (' — легковесный Win32-сторож настольных AI-программ (ChatGPT, Claude, Cursor, Antigravity и др.): блокирует их запуск без VPN, но никогда не трогает уже открытые окна и системные/VPN-процессы.\n', None),
+                ('• ', None), ('Регион ОС (GeoID)', 'b'),
+                (' — мягко синхронизирует код страны Windows под VPN без смены русского языка системы и автоматически восстанавливает всё после аварийного выключения ПК.\n', None),
+                ('• ', None), ('Изолированные Сейфы и Корзина (30 дней)', 'b'),
+                (' — в «+ Добавить аккаунт» можно создать полностью отдельный Сейф (--user-data-dir), а удаление профиля переносит его в обратимую Корзину на 30 дней (ПКМ по профилю или кнопка «Корзина»).\n', None),
+                ('• ', None), ('Системный трей и Внешние ссылки', 'b'),
+                (' — кнопка «В трей» прячет Хаб в область уведомлений (если включён AI Guard или VPN Guard, крестик окна также свернёт Хаб в трей). Кнопка «Ссылка» или аргумент --open-url <url> открывает нужный URL в выбранном профиле.\n', None),
+            ]),
+            ('10. Автообновление Chrome и поддержка', [
                 ('• Если Chrome скачал обновление в фоне, хаб покажет жёлтую подсказку: лучше ', None),
                 ('закрыть Chrome и открыть профиль заново через Хаб', 'b'),
                 (', чтобы обновились все флаги и патчи. Даже если вы нажали «Перезапустить» внутри Chrome, watcher удержит часовой пояс и Kill-Switch до 10 сек.\n', None),
@@ -3246,7 +4105,7 @@ class HubApp:
                 if not os.path.exists(pyw):
                     pyw = sys.executable
                 subprocess.Popen([pyw, os.path.join(APP_DIR, 'hub.py')], cwd=APP_DIR)
-                self.root.after(300, self.root.destroy)
+                self.root.after(300, self.exit_app)
 
             threading.Thread(target=worker, daemon=True).start()
 
@@ -3291,11 +4150,17 @@ class HubApp:
 
     def restore_home_tz(self):
         home_tz = self._get_home_tz()
-        if not home_tz:
-            messagebox.showinfo('Часовой пояс', 'Родной часовой пояс ещё не задан.')
+        home_geo = self._get_home_geoid()
+        if not home_tz and not home_geo:
+            messagebox.showinfo('Часовой пояс и регион', 'Родной часовой пояс и регион ещё не заданы.')
             return
-        set_tz(home_tz)
+        if home_tz:
+            set_tz(home_tz)
+        if home_geo:
+            set_user_geoid(home_geo)
+        clear_recovery_state(RECOVERY_PATH)
         self.refresh_tz_label()
+        self._refresh_protection_layers()
 
     def remember_home_tz(self):
         if any_watcher_alive():
@@ -3306,11 +4171,20 @@ class HubApp:
             )
             return
         cur = get_current_tz()
-        if cur:
-            self.cfg['home_tz'] = cur
+        cur_geo = get_user_geoid()
+        if cur or cur_geo:
+            if cur:
+                self.cfg['home_tz'] = cur
+            if cur_geo:
+                self.cfg['home_geoid'] = cur_geo
             save_app_config(self.cfg)
             self.refresh_tz_label()
-            messagebox.showinfo('Родной пояс сохранён', f'Родной часовой пояс обновлён:\n{cur}')
+            self._refresh_protection_layers()
+            geo_cc = geoid_to_country(cur_geo) if cur_geo else '?'
+            messagebox.showinfo(
+                'Родные настройки сохранены',
+                f'Родной часовой пояс: {cur or "?"}\nРодной регион Windows (GeoID): {cur_geo or "?"} ({geo_cc})'
+            )
 
     def _set_launch_buttons_state(self, enabled):
         st = 'normal' if enabled else 'disabled'
@@ -3345,7 +4219,10 @@ class HubApp:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _spawn_watcher(self, mode, orig_tz, reg, chrome_exe, clean_dir, chrome_args, expected_ip):
+    def _spawn_watcher(
+        self, mode, orig_tz, reg, chrome_exe, clean_dir, chrome_args, expected_ip,
+        orig_geoid=None, target_geoid=None, watch_dir_token=''
+    ):
         write_watcher()
         my_lock = LOCK_ALL if mode == 'all' else LOCK_PID
         peer_locks = [LOCK_PID, LEGACY_LOCK_PID] if mode == 'all' else [LOCK_ALL, LEGACY_LOCK_ALL]
@@ -3354,8 +4231,12 @@ class HubApp:
             'mode': mode,
             'orig_tz': orig_tz,
             'target_tz': reg['win_tz'],
+            'orig_geoid': orig_geoid,
+            'target_geoid': target_geoid,
+            'recovery_path': RECOVERY_PATH,
             'chrome_exe': chrome_exe,
             'clean_dir': clean_dir,
+            'watch_dir_token': watch_dir_token or 'AI_Isolated_Session',
             'chrome_args': chrome_args,
             'kill_switch': bool(self.kill_switch_var.get()),
             'expected_ip': expected_ip if _valid_ip_str(expected_ip) else '',
@@ -3378,6 +4259,16 @@ class HubApp:
             return
         self._prepare_fresh_ip_then(lambda st, cur_ip: self._do_launch_selected(row, st, cur_ip))
 
+    def _apply_region_os_state(self, reg):
+        orig_tz = self._get_home_tz()
+        orig_geo = self._get_home_geoid()
+        target_geo = country_to_win_geoid(reg['country']) if self.geo_sync_var.get() else None
+        set_tz(reg['win_tz'])
+        if target_geo:
+            set_user_geoid(target_geo)
+        write_recovery_state(RECOVERY_PATH, orig_tz, reg['win_tz'], orig_geo, target_geo)
+        return orig_tz, orig_geo, target_geo
+
     def _do_launch_selected(self, row, st, cur_ip, start_url=None):
         if not self._confirm_ip_if_bad(st):
             return
@@ -3387,18 +4278,45 @@ class HubApp:
             return
 
         reg, _ = self._resolve_target_region(st)
-        args = [
-            f"--profile-directory={row['dir']}",
+        is_vault = bool(row.get('is_vault'))
+        gw = self._ensure_vpn_gateway()
+
+        args = []
+        if is_vault:
+            args.extend([
+                f"--user-data-dir={row['user_data_dir']}",
+                '--profile-directory=Default',
+                '--no-first-run',
+                '--no-default-browser-check',
+            ])
+        else:
+            args.append(f"--profile-directory={row['dir']}")
+
+        args.extend([
             f"--lang={reg['lang']}",
             f"--accept-lang={reg['accept_lang']}",
-            '--enable-quic',
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
             '--disable-background-mode',
-        ]
+        ])
+        if gw and gw.is_running:
+            args.extend([f'--proxy-server={gw.proxy_url}', '--proxy-bypass-list=<-loopback>'])
+        else:
+            args.append('--enable-quic')
         if self.glic_var.get():
             args.extend([f'--enable-features={GLIC_FEATURES}', f'--disable-features={GLIC_DISABLE}'])
         if start_url:
             args.append(start_url)
+
+        if is_vault:
+            orig_tz, orig_geo, target_geo = self._apply_region_os_state(reg)
+            harden_user_data(chrome_exe, row['user_data_dir'], target_profile='Default', region=reg)
+            self._spawn_watcher(
+                'pid', orig_tz, reg, chrome_exe, '', args, cur_ip,
+                orig_geoid=orig_geo, target_geoid=target_geo, watch_dir_token=row.get('vault_id') or row['dir']
+            )
+            self.root.after(1000, self.refresh_tz_label)
+            self._refresh_protection_layers()
+            return
 
         active_meta = read_lock_info(LOCK_ALL)
         if active_meta:
@@ -3425,11 +4343,14 @@ class HubApp:
                 return
             kill_pids(running)
 
-        orig_tz = self._get_home_tz()
-        set_tz(reg['win_tz'])
+        orig_tz, orig_geo, target_geo = self._apply_region_os_state(reg)
         harden_user_data(chrome_exe, USER_DATA_DIR, region=reg)
-        self._spawn_watcher('all', orig_tz, reg, chrome_exe, '', args, cur_ip)
+        self._spawn_watcher(
+            'all', orig_tz, reg, chrome_exe, '', args, cur_ip,
+            orig_geoid=orig_geo, target_geoid=target_geo
+        )
         self.root.after(1000, self.refresh_tz_label)
+        self._refresh_protection_layers()
 
     def launch_isolated(self):
         self._prepare_fresh_ip_then(lambda st, cur_ip: self._do_launch_isolated(st, cur_ip))
@@ -3443,8 +4364,8 @@ class HubApp:
             return
 
         reg, _ = self._resolve_target_region(st)
-        orig_tz = self._get_home_tz()
-        set_tz(reg['win_tz'])
+        gw = self._ensure_vpn_gateway()
+        orig_tz, orig_geo, target_geo = self._apply_region_os_state(reg)
         harden_user_data(chrome_exe, ISO_DIR, target_profile='Default', region=reg)
         args = [
             f'--user-data-dir={ISO_DIR}',
@@ -3453,14 +4374,21 @@ class HubApp:
             '--no-default-browser-check',
             f"--lang={reg['lang']}",
             f"--accept-lang={reg['accept_lang']}",
-            '--enable-quic',
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
             '--deny-permission-prompts',
             '--disable-background-mode',
-            'https://one.google.com/about/google-ai-plans/',
         ]
-        self._spawn_watcher('pid', orig_tz, reg, chrome_exe, ISO_DIR, args, cur_ip)
+        if gw and gw.is_running:
+            args.extend([f'--proxy-server={gw.proxy_url}', '--proxy-bypass-list=<-loopback>'])
+        else:
+            args.append('--enable-quic')
+        args.append('https://one.google.com/about/google-ai-plans/')
+        self._spawn_watcher(
+            'pid', orig_tz, reg, chrome_exe, ISO_DIR, args, cur_ip,
+            orig_geoid=orig_geo, target_geoid=target_geo, watch_dir_token='AI_Isolated_Session'
+        )
         self.root.after(1000, self.refresh_tz_label)
+        self._refresh_protection_layers()
 
     def _set_clean_buttons_state(self, enabled):
         st = 'normal' if enabled else 'disabled'
@@ -3584,9 +4512,11 @@ class HubApp:
         if not row:
             return
         reg, is_fb = self._resolve_target_region()
-        running = get_running_chrome_pids(exclude_iso=True)
+        is_vault = bool(row.get('is_vault'))
+        vault_tok = row.get('vault_id') or row['dir']
+        running = get_running_chrome_pids(match_token=vault_tok) if is_vault else get_running_chrome_pids(exclude_iso=True)
         is_soft = (mode == 'soft')
-        scope_desc = f"один профиль — {row['dir']} ({row['email']})"
+        scope_desc = f"один {'Сейф' if is_vault else 'профиль'} — {row['dir']} ({row['email']})"
         body = self._build_clean_warning_text(mode, scope_desc, bool(running), reg, is_fallback=is_fb)
         ok = self._confirm_clean_dialog(
             title='Подтверждение мягкого сброса профиля' if is_soft else 'Подтверждение полного сброса профиля',
@@ -3612,13 +4542,19 @@ class HubApp:
 
         def worker():
             try:
-                pids = get_running_chrome_pids(exclude_iso=True)
+                pids = get_running_chrome_pids(match_token=vault_tok) if is_vault else get_running_chrome_pids(exclude_iso=True)
                 if pids:
                     kill_pids(pids)
-                pdir = os.path.join(USER_DATA_DIR, row['dir'])
-                removed, failed = clean_profile_dir(pdir, mode=mode)
-                chrome_exe = find_chrome()
-                harden_user_data(chrome_exe, USER_DATA_DIR, target_profile=row['dir'], region=reg)
+                if is_vault:
+                    pdir = os.path.join(row['user_data_dir'], 'Default')
+                    removed, failed = clean_profile_dir(pdir, mode=mode)
+                    chrome_exe = find_chrome()
+                    harden_user_data(chrome_exe, row['user_data_dir'], target_profile='Default', region=reg)
+                else:
+                    pdir = os.path.join(USER_DATA_DIR, row['dir'])
+                    removed, failed = clean_profile_dir(pdir, mode=mode)
+                    chrome_exe = find_chrome()
+                    harden_user_data(chrome_exe, USER_DATA_DIR, target_profile=row['dir'], region=reg)
                 res = (True, removed, failed, '')
             except Exception as e:
                 res = (False, 0, 0, str(e))
@@ -3719,7 +4655,18 @@ class HubApp:
         )
 
 
+def _parse_cli_open_url(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    for i, a in enumerate(args):
+        if a == '--open-url' and i + 1 < len(args):
+            return args[i + 1].strip()
+        if a.startswith('--open-url='):
+            return a.split('=', 1)[1].strip()
+    return ''
+
+
 if __name__ == '__main__':
+    pending_url = _parse_cli_open_url()
     root = tk.Tk()
-    HubApp(root)
+    HubApp(root, pending_url=pending_url)
     root.mainloop()
