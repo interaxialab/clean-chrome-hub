@@ -340,6 +340,10 @@ def create_profile_desktop_shortcut(spec, timeout=20):
         return ''
     spec['CC_LNK_DIR'] = lnk_dir
     lnk_path = os.path.join(lnk_dir, spec.get('CC_LNK_NAME') or '')
+    # WshShortcut.Save() не умеет имена вне ANSI-кодировки системы (кириллица на английской Windows):
+    # сохраняем под ASCII-именем и переименовываем средствами Python (Unicode API)
+    tmp_path = os.path.join(lnk_dir, f'cc_shortcut_{os.getpid()}_{int(time.time() * 1000)}.lnk')
+    spec['CC_LNK_NAME'] = os.path.basename(tmp_path)
     env = dict(os.environ)
     env.update({k: str(v or '') for k, v in spec.items()})
     try:
@@ -350,8 +354,17 @@ def create_profile_desktop_shortcut(spec, timeout=20):
     except Exception as e:
         _LAST_SHORTCUT_ERROR[0] = str(e)
         return ''
-    if r.returncode != 0 or not os.path.exists(lnk_path):
+    if r.returncode != 0 or not os.path.exists(tmp_path):
         _LAST_SHORTCUT_ERROR[0] = f'rc={r.returncode} ' + (r.stderr or b'').decode('utf-8', 'ignore')[-500:]
+        return ''
+    try:
+        os.replace(tmp_path, lnk_path)
+    except OSError as e:
+        _LAST_SHORTCUT_ERROR[0] = str(e)
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
         return ''
     return lnk_path
 
