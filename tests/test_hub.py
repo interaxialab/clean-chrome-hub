@@ -1639,9 +1639,9 @@ class TestP2Hardening(unittest.TestCase):
                         self.assertIn('busy', str(ctx.exception).lower())
                         self.assertLess(elapsed, 0.8)
                     finally:
-                        pool7[1]._lock.release()
+                        win_net._release_doh_session(pool7[1])
                 finally:
-                    pool7[0]._lock.release()
+                    win_net._release_doh_session(pool7[0])
 
             # 4. close_doh_sessions(if_index=7) закрывает обе сессии if_index=7, не трогая if_index=9
             with mock.patch.object(win_net, 'get_best_interface_for_ip', return_value=9), \
@@ -1743,6 +1743,98 @@ class TestP2Hardening(unittest.TestCase):
         self.assertIsNotNone(geo_err)
         self.assertIsNone(geo_err['utc_offset'])
         self.assertEqual(m_co.call_count, 3)
+
+    # --- E1: пул DoH ждёт освобождения ЛЮБОЙ сессии через Condition
+    def test_e1_doh_pool_waits_for_any_free_session(self):
+        import threading
+        import time
+        from unittest import mock
+        from core import win_net
+
+        win_net.clear_doh_cache()
+        win_net.close_doh_sessions()
+        try:
+            with mock.patch.object(win_net.DoHSession, '_post_locked', return_value=b'OK'):
+                # 1. Обе сессии заняты; освобождается ВТОРАЯ -> ожидающий поток получает именно вторую < 0.5 с
+                s1 = win_net._acquire_doh_session(7, '1.1.1.1', timeout=1.0)
+                s2 = win_net._acquire_doh_session(7, '1.1.1.1', timeout=1.0)
+                self.assertIsNot(s1, s2)
+                res1 = {'sess': None, 'err': None, 'dt': None}
+
+                def waiter1():
+                    t0 = time.monotonic()
+                    try:
+                        res1['sess'] = win_net._acquire_doh_session(7, '1.1.1.1', timeout=2.0)
+                    except Exception as e:
+                        res1['err'] = e
+                    finally:
+                        res1['dt'] = time.monotonic() - t0
+
+                th1 = threading.Thread(target=waiter1, daemon=True)
+                th1.start()
+                time.sleep(0.05)
+                win_net._release_doh_session(s2)
+                th1.join(timeout=1.5)
+                self.assertFalse(th1.is_alive())
+                self.assertIsNone(res1['err'])
+                self.assertIs(res1['sess'], s2)
+                self.assertLess(res1['dt'], 0.5)
+                self.assertTrue(s1._lock.locked())
+                win_net._release_doh_session(res1['sess'])
+                win_net._release_doh_session(s1)
+
+                # 2. Обе заняты и никто не отпускает -> ConnectionError('DoH session busy') за ~timeout
+                s1 = win_net._acquire_doh_session(7, '1.1.1.1', timeout=1.0)
+                s2 = win_net._acquire_doh_session(7, '1.1.1.1', timeout=1.0)
+                try:
+                    t0 = time.monotonic()
+                    with self.assertRaises(ConnectionError) as ctx:
+                        win_net._acquire_doh_session(7, '1.1.1.1', timeout=0.2)
+                    dt = time.monotonic() - t0
+                    self.assertIn('busy', str(ctx.exception).lower())
+                    self.assertLess(dt, 1.0)
+                    self.assertGreaterEqual(dt, 0.15)
+                finally:
+                    win_net._release_doh_session(s2)
+                    win_net._release_doh_session(s1)
+
+                # 3. Обе заняты, поток ждёт; close_doh_sessions() будит его раньше timeout без закрытой сессии
+                s1 = win_net._acquire_doh_session(7, '1.1.1.1', timeout=1.0)
+                s2 = win_net._acquire_doh_session(7, '1.1.1.1', timeout=1.0)
+                res3 = {'sess': None, 'err': None, 'dt': None}
+
+                def waiter3():
+                    t0 = time.monotonic()
+                    try:
+                        res3['sess'] = win_net._acquire_doh_session(7, '1.1.1.1', timeout=2.0)
+                    except Exception as e:
+                        res3['err'] = e
+                    finally:
+                        res3['dt'] = time.monotonic() - t0
+
+                th3 = threading.Thread(target=waiter3, daemon=True)
+                th3.start()
+                time.sleep(0.05)
+                win_net.close_doh_sessions()
+                th3.join(timeout=1.5)
+                try:
+                    self.assertFalse(th3.is_alive())
+                    self.assertLess(res3['dt'], 0.8)
+                    if res3['sess'] is not None:
+                        self.assertFalse(res3['sess']._closed)
+                        self.assertIsNot(res3['sess'], s1)
+                        self.assertIsNot(res3['sess'], s2)
+                        win_net._release_doh_session(res3['sess'])
+                    else:
+                        self.assertIsInstance(res3['err'], ConnectionError)
+                    self.assertTrue(s1._closed)
+                    self.assertTrue(s2._closed)
+                finally:
+                    win_net._release_doh_session(s2)
+                    win_net._release_doh_session(s1)
+        finally:
+            win_net.clear_doh_cache()
+            win_net.close_doh_sessions()
 
 
 if __name__ == '__main__':

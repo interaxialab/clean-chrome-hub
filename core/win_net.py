@@ -263,6 +263,7 @@ _DOH_IDLE_TIMEOUT = 30.0
 _DOH_SESSIONS_PER_SERVER = 2
 _DOH_SESSIONS = {}
 _DOH_SESSIONS_LOCK = threading.Lock()
+_DOH_POOL_COND = threading.Condition(_DOH_SESSIONS_LOCK)
 _DOH_SSL_CTX = ssl.create_default_context()
 
 
@@ -563,36 +564,45 @@ class DoHSession:
 
 
 def _acquire_doh_session(if_index, server_ip, timeout=4):
-    """Захватывает свободную DoHSession из пула (до _DOH_SESSIONS_PER_SERVER на сервер).
+    """Захватывает любую свободную DoHSession из пула (до _DOH_SESSIONS_PER_SERVER на сервер).
 
     Возвращает сессию с уже захваченным _lock; вторую сессию создаёт лениво при занятой первой.
-    Если все сессии заняты — ждёт первую до timeout секунд, иначе бросает ConnectionError."""
+    Если все сессии заняты — ждёт освобождения любой сессии до timeout через _DOH_POOL_COND."""
     key = (int(if_index), str(server_ip))
-    with _DOH_SESSIONS_LOCK:
-        pool = _DOH_SESSIONS.get(key)
-        if not pool:
-            sess = DoHSession(if_index=key[0], server_ip=key[1])
-            sess._lock.acquire()
-            _DOH_SESSIONS[key] = [sess]
-            return sess
-        for sess in pool:
-            if sess._lock.acquire(blocking=False):
+    deadline = time.monotonic() + max(0.01, float(timeout))
+    with _DOH_POOL_COND:
+        while True:
+            pool = _DOH_SESSIONS.get(key)
+            if pool is None:
+                pool = []
+                _DOH_SESSIONS[key] = pool
+            for sess in pool:
+                if not sess._closed and sess._lock.acquire(blocking=False):
+                    return sess
+            alive_count = sum(1 for s in pool if not s._closed)
+            if alive_count < _DOH_SESSIONS_PER_SERVER:
+                if alive_count != len(pool):
+                    pool[:] = [s for s in pool if not s._closed]
+                sess = DoHSession(if_index=key[0], server_ip=key[1])
+                sess._lock.acquire()
+                pool.append(sess)
                 return sess
-        if len(pool) < _DOH_SESSIONS_PER_SERVER:
-            sess = DoHSession(if_index=key[0], server_ip=key[1])
-            sess._lock.acquire()
-            pool.append(sess)
-            return sess
-        wait_sess = pool[0]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ConnectionError('DoH session busy')
+            _DOH_POOL_COND.wait(remaining)
 
-    if wait_sess._lock.acquire(timeout=max(0.01, float(timeout))):
-        return wait_sess
-    raise ConnectionError('DoH session busy')
+
+def _release_doh_session(sess):
+    """Освобождает блокировку DoHSession и будит ожидающий поток пула."""
+    sess._lock.release()
+    with _DOH_POOL_COND:
+        _DOH_POOL_COND.notify()
 
 
 def close_doh_sessions(if_index=None):
     """Закрывает все активные DoH keep-alive сессии пула (или только для указанного if_index)."""
-    with _DOH_SESSIONS_LOCK:
+    with _DOH_POOL_COND:
         if if_index is None:
             pools = list(_DOH_SESSIONS.values())
             _DOH_SESSIONS.clear()
@@ -600,6 +610,7 @@ def close_doh_sessions(if_index=None):
             idx = int(if_index)
             keys = [k for k in _DOH_SESSIONS if k[0] == idx]
             pools = [_DOH_SESSIONS.pop(k) for k in keys]
+        _DOH_POOL_COND.notify_all()
     for pool in pools:
         for sess in pool:
             try:
@@ -613,7 +624,7 @@ def _doh_post_via_interface(doh_ip, wire_query, if_index, timeout=4):
     try:
         return sess._post_locked(wire_query, timeout=timeout)
     finally:
-        sess._lock.release()
+        _release_doh_session(sess)
 
 
 def resolve_via_doh(host, if_index, timeout=4):
