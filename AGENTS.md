@@ -6,7 +6,7 @@
 
 ## 1. Назначение и философия (Open-Source, MIT)
 
-**«Чистый хром» v.1.6.0** — открытая локальная Windows-утилита на Python + Tkinter (**0 внешних пакетов**) в минималистичной теме **Obsidian True OLED** для безопасной работы с профилями Google Chrome под **любым VPN или per-profile прокси**.
+**«Чистый хром» v.1.6.1** — открытая локальная Windows-утилита на Python + Tkinter (**0 внешних пакетов**) в минималистичной теме **Obsidian True OLED** для безопасной работы с профилями Google Chrome под **любым VPN или per-profile прокси**.
 
 Проект намеренно разделён на небольшие автономные модули в `core/`, чтобы любой пользователь мог легко форкнуть репозиторий и доработать его под себя с помощью своего ИИ-агента (подробные рецепты — в `CONTRIBUTING.md`).
 
@@ -19,7 +19,7 @@
 ├── hub.py                  # HubApp: состояние, профили, прокси, трей/IPC + реэкспорт из core/ (V15-1: окно — в миксинах ниже)
 ├── core/
 │   ├── __init__.py
-│   ├── constants.py        # APP_VERSION='1.6.0', SEASONAL_THEME_END_DATE (2027-03-01), пути, COUNTRY_PROFILES, IANA_TO_WINDOWS_TZ, THEME, GITHUB_REPO
+│   ├── constants.py        # APP_VERSION='1.6.1', SEASONAL_THEME_END_DATE (2027-03-01), пути, COUNTRY_PROFILES, IANA_TO_WINDOWS_TZ, THEME, GITHUB_REPO
 │   ├── chrome_engine.py    # Поиск Chrome, 3x WebRTC/DoH/TTS харденинг, патчинг, профили, normalize_proxy_url, build_proxy_launch_args (L3: --host-resolver-rules MAP * ~NOTFOUND с EXCLUDE хоста прокси — без него Chrome теряет сеть), parse_windows_proxy_settings (L1), proxy_dns_leak_warning, launch_conflict, resolve_launch_region, collect_tz_status_snapshot, WATCHER_SOURCE
 │   ├── ip_checker.py       # Параллельная проверка IP, check_proxy_geo, консенсус гео-баз (analyze_geo_consensus), эвристика провайдера, WARP, утечка IPv6 (analyze_ipv6_exposure), mask_ip_address, summarize_proxy_probe (кнопка «Проверить» прокси), Google Terms/One/валюты/YT/Search CAPTCHA и 6 AI (TTFB)
 │   ├── updater.py          # Защищённый автообновлятор GitHub Releases (SHA-256, Zip-Slip/Bomb, backup_prev откат)
