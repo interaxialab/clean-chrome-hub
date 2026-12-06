@@ -2141,7 +2141,10 @@ class TestV16HubSplit(unittest.TestCase):
 
             def walk(t):
                 for sym in t.get_symbols():
-                    if sym.is_referenced() and (sym.is_global() or t.get_type() == 'module'):
+                    # На уровне модуля присвоенные имена пропускаем: с Python 3.12 (PEP 709)
+                    # переменные list comprehension попадают в таблицу модуля
+                    module_ref = t.get_type() == 'module' and not sym.is_assigned() and not sym.is_imported()
+                    if sym.is_referenced() and (sym.is_global() or module_ref):
                         n = sym.get_name()
                         if not hasattr(mod, n) and not hasattr(builtins, n):
                             missing.setdefault(modname, set()).add(n)
