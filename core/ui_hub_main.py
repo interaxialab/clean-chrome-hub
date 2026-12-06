@@ -349,6 +349,18 @@ class HubMainUIMixin:
             selectcolor=THEME['accent'],
         )
         menu.add_checkbutton(
+            label='Скрывать окна Хаба от записи экрана и звонков',
+            variable=self.capture_exclude_var,
+            command=self._on_capture_exclusion_toggled,
+            selectcolor=THEME['accent'],
+        )
+        menu.add_checkbutton(
+            label='Проверять обновления раз в 8 часов',
+            variable=self.auto_update_var,
+            command=self._on_auto_update_toggled,
+            selectcolor=THEME['accent'],
+        )
+        menu.add_checkbutton(
             label='Автозапуск с Windows (тихо в трей)',
             variable=self.autostart_var,
             command=self._on_autostart_toggled,
