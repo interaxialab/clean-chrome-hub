@@ -7,7 +7,7 @@ import tempfile
 
 from core.ui_oled import OLED_TAG_COLORS, OLED_TOKENS
 
-APP_VERSION = '1.6.1'
+APP_VERSION = '1.7.0'
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ICON_PATH = os.path.join(APP_DIR, 'icon.ico')
 # Новогодняя тема (снег поверх окна) автоматически выключается с этой локальной даты включительно
