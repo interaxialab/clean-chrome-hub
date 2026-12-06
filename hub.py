@@ -47,6 +47,7 @@ from core.browsers import (
     profile_meta_key,
     set_active_browser,
 )
+from core.auth_proxy import LocalAuthProxyForwarder, decrypt_proxy_auth, encrypt_proxy_auth
 from core.ai_guard import (
     AIAppGuard,
     DEFAULT_AI_GUARD_APPS,
@@ -89,6 +90,7 @@ from core.chrome_engine import (
     make_pid_lock_path,
     next_free_profile_dir,
     normalize_proxy_url,
+    parse_proxy_spec,
     build_proxy_launch_args,
     parse_windows_proxy_settings,
     patch_prefs_dict,
@@ -1068,7 +1070,10 @@ class HubApp:
         all_meta = self.cfg.get('profile_meta') or {}
         m = all_meta.get(profile_meta_key(pdir))
         if not isinstance(m, dict):
-            return {'color': 'none', 'note': '', 'home_country': '', 'proxy_url': '', 'pinned': False}
+            return {
+                'color': 'none', 'note': '', 'home_country': '', 'proxy_url': '', 'pinned': False,
+                'proxy_auth_dpapi': '', 'proxy_fwd_port': 0,
+            }
         color = m.get('color', 'none')
         if color not in PROFILE_COLORS:
             color = 'none'
@@ -1076,12 +1081,18 @@ class HubApp:
         if len(hc) != 2 or not hc.isalpha():
             hc = ''
         px = (m.get('proxy_url') or '').strip()
+        auth = m.get('proxy_auth_dpapi') if isinstance(m.get('proxy_auth_dpapi'), str) else ''
+        fwd_port = m.get('proxy_fwd_port') if isinstance(m.get('proxy_fwd_port'), int) else 0
         return {
             'color': color, 'note': (m.get('note') or '').strip(), 'home_country': hc, 'proxy_url': px,
             'pinned': m.get('pinned') is True,
+            'proxy_auth_dpapi': auth if px else '',
+            'proxy_fwd_port': fwd_port if 1024 <= fwd_port <= 65535 else 0,
         }
 
-    def _set_profile_meta(self, pdir, color=None, note=None, home_country=None, proxy_url=None, pinned=None):
+    def _set_profile_meta(
+        self, pdir, color=None, note=None, home_country=None, proxy_url=None, pinned=None, proxy_auth=None,
+    ):
         all_meta = self.cfg.setdefault('profile_meta', {})
         cur = self._get_profile_meta(pdir)
         new_color = cur['color'] if color is None else (color if color in PROFILE_COLORS else 'none')
@@ -1091,6 +1102,9 @@ class HubApp:
             new_hc = ''
         new_px = cur['proxy_url'] if proxy_url is None else (proxy_url or '').strip()
         new_pin = cur['pinned'] if pinned is None else bool(pinned)
+        new_auth = cur['proxy_auth_dpapi'] if proxy_auth is None else (proxy_auth or '')
+        if not new_px:
+            new_auth = ''
         meta_key = profile_meta_key(pdir)
         if new_color == 'none' and not new_note and not new_hc and not new_px and not new_pin:
             all_meta.pop(meta_key, None)
@@ -1100,6 +1114,10 @@ class HubApp:
                 entry['home_country'] = new_hc
             if new_px:
                 entry['proxy_url'] = new_px
+            if new_auth:
+                entry['proxy_auth_dpapi'] = new_auth
+                if cur['proxy_fwd_port']:
+                    entry['proxy_fwd_port'] = cur['proxy_fwd_port']
             if new_pin:
                 entry['pinned'] = True
             all_meta[meta_key] = entry
@@ -1394,10 +1412,11 @@ class HubApp:
         bound_cb.pack(fill='x', padx=16, pady=(4, 10))
 
         tk.Label(
-            dlg, text='Свой прокси профиля (необязательно, например socks5://127.0.0.1:10808):',
+            dlg, text='Свой прокси (необязательно): socks5://127.0.0.1:10808 или socks5://логин:пароль@хост:порт',
             bg=THEME['bg'], fg=THEME['fg'], font=('Segoe UI', 9), anchor='w'
         ).pack(fill='x', padx=16)
-        proxy_var = tk.StringVar(value=cur_meta.get('proxy_url', ''))
+        old_creds = decrypt_proxy_auth(cur_meta['proxy_auth_dpapi']) if cur_meta.get('proxy_auth_dpapi') else None
+        proxy_var = tk.StringVar(value=self._proxy_display_text(cur_meta.get('proxy_url', ''), old_creds))
         px_row = tk.Frame(dlg, bg=THEME['bg'])
         px_row.pack(fill='x', padx=16, pady=(4, 2))
         tk.Entry(
@@ -1412,13 +1431,14 @@ class HubApp:
             if probe_busy[0]:
                 return
             try:
-                px = normalize_proxy_url(proxy_var.get())
+                spec = self._resolve_entered_proxy(proxy_var.get(), old_creds)
             except ValueError as e:
                 probe_lbl.config(text=f'✕ {e}', fg=THEME['bad'])
                 return
-            if not px:
+            if not spec:
                 probe_lbl.config(text='Прокси не задан — профиль пойдёт через VPN / шлюз VPN Guard', fg=THEME['fg_sec'])
                 return
+            px = spec['base_url']
             probe_busy[0] = True
             probe_lbl.config(text='Проверяю прокси…', fg=THEME['fg_sec'])
             masked = bool(self.mask_ip_var.get())
@@ -1426,8 +1446,23 @@ class HubApp:
 
             def worker():
                 t0 = time.monotonic()
-                geo = check_proxy_geo(px, timeout=5)
+                fwd = None
+                try:
+                    probe_px = px
+                    if spec['username']:
+                        # Временный форвардер: пароль не попадает в командную строку curl
+                        fwd = LocalAuthProxyForwarder(spec['scheme'], spec['host'], spec['port'], spec['username'], spec['password'])
+                        fwd.start()
+                        probe_px = fwd.proxy_url
+                    geo = check_proxy_geo(probe_px, timeout=5)
+                except OSError:
+                    geo = None
+                finally:
+                    if fwd is not None:
+                        fwd.stop()
                 text, level = summarize_proxy_probe(geo, (time.monotonic() - t0) * 1000, mask=masked)
+                if not geo and spec['username']:
+                    text = '✕ Прокси не отвечает или неверный логин/пароль'
                 if geo and leak_hint and level == 'good':
                     text, level = text + '  ·  SOCKS4: DNS мимо прокси', 'warn'
 
@@ -1456,10 +1491,18 @@ class HubApp:
 
         def on_save():
             try:
-                clean_px = normalize_proxy_url(proxy_var.get())
+                spec = self._resolve_entered_proxy(proxy_var.get(), old_creds)
             except ValueError as e:
                 messagebox.showerror('Некорректный прокси', str(e), parent=dlg)
                 return
+            clean_px = spec['base_url'] if spec else ''
+            auth_blob = ''
+            if spec and spec['username']:
+                try:
+                    auth_blob = encrypt_proxy_auth(spec['username'], spec['password'])
+                except Exception as e:
+                    messagebox.showerror('Пароль прокси', f'Не удалось зашифровать пароль (DPAPI): {e}', parent=dlg)
+                    return
             warn = proxy_dns_leak_warning(clean_px)
             if warn:
                 if not messagebox.askyesno(
@@ -1474,7 +1517,9 @@ class HubApp:
                 note=note_var.get(),
                 home_country=lbl_to_cc.get(bound_var.get(), ''),
                 proxy_url=clean_px,
+                proxy_auth=auth_blob,
             )
+            self._stop_profile_forwarder(target['dir'], keep_signature=self._forwarder_signature(spec))
             dlg.destroy()
 
         def on_clear():
@@ -1521,6 +1566,83 @@ class HubApp:
                 if len(out) >= limit:
                     break
         return out
+
+    _PROXY_PW_PLACEHOLDER = '••••••'
+
+    @staticmethod
+    def _proxy_display_text(base_url, creds):
+        """Текст поля прокси: пароль никогда не показывается, вместо него — заглушка."""
+        base = (base_url or '').strip()
+        if not base or not creds:
+            return base
+        from urllib.parse import quote
+        scheme, _, rest = base.partition('://')
+        return f"{scheme}://{quote(creds[0], safe='')}:{HubApp._PROXY_PW_PLACEHOLDER}@{rest}"
+
+    @staticmethod
+    def _resolve_entered_proxy(text, old_creds=None):
+        """Разбор поля прокси; заглушка пароля означает «оставить сохранённый пароль»."""
+        spec = parse_proxy_spec(text)
+        if spec and spec['username'] and spec['password'] == HubApp._PROXY_PW_PLACEHOLDER:
+            if not old_creds or old_creds[0] != spec['username']:
+                raise ValueError('Введите пароль прокси заново (сохранённый пароль относится к другому логину).')
+            spec['password'] = old_creds[1]
+        return spec
+
+    @staticmethod
+    def _forwarder_signature(spec):
+        if not spec or not spec.get('username'):
+            return ''
+        import hashlib
+        pw_hash = hashlib.sha256(spec['password'].encode('utf-8')).hexdigest()
+        return f"{spec['base_url']}|{spec['username']}|{pw_hash}"
+
+    def _stop_profile_forwarder(self, pdir, keep_signature=''):
+        fwds = getattr(self, '_auth_forwarders', None) or {}
+        key = profile_meta_key(pdir)
+        cur = fwds.get(key)
+        if cur and cur[1] != keep_signature:
+            fwds.pop(key, None)
+            try:
+                cur[0].stop()
+            except Exception:
+                pass
+
+    def _profile_proxy_endpoint(self, row):
+        """Адрес прокси профиля для Chrome и проверок: чистый URL или локальный форвардер (V15-2).
+
+        ValueError — некорректный прокси или пароль не расшифровывается; OSError — не открылся порт."""
+        if not row:
+            return ''
+        meta = self._get_profile_meta(row['dir'])
+        base = normalize_proxy_url(meta.get('proxy_url'))
+        if not base or not meta.get('proxy_auth_dpapi'):
+            return base
+        creds = decrypt_proxy_auth(meta['proxy_auth_dpapi'])
+        if not creds:
+            raise ValueError(
+                'Не удалось расшифровать пароль прокси (настройки перенесены с другого ПК или пользователя Windows). '
+                'Введите логин и пароль заново.'
+            )
+        spec = parse_proxy_spec(base)
+        spec['username'], spec['password'] = creds
+        sig = self._forwarder_signature(spec)
+        if not hasattr(self, '_auth_forwarders'):
+            self._auth_forwarders = {}
+        key = profile_meta_key(row['dir'])
+        cur = self._auth_forwarders.get(key)
+        if cur and cur[1] == sig and cur[0].is_running:
+            return cur[0].proxy_url
+        self._stop_profile_forwarder(row['dir'])
+        fwd = LocalAuthProxyForwarder(spec['scheme'], spec['host'], spec['port'], creds[0], creds[1])
+        # Тот же порт после перезапуска Хаба: уже открытый Chrome продолжит работать через форвардер
+        port = fwd.start(preferred_port=meta.get('proxy_fwd_port') or 0)
+        self._auth_forwarders[key] = (fwd, sig)
+        entry = (self.cfg.get('profile_meta') or {}).get(key)
+        if isinstance(entry, dict) and entry.get('proxy_fwd_port') != port:
+            entry['proxy_fwd_port'] = port
+            save_app_config(self.cfg)
+        return fwd.proxy_url
 
     def _row_browser(self, row):
         """Браузер строки: Сейф помнит свой, обычные профили — активный браузер Хаба."""
@@ -1646,6 +1768,11 @@ class HubApp:
             close_doh_sessions()
         except Exception:
             pass
+        for fwd, _sig in list(getattr(self, '_auth_forwarders', {}).values()):
+            try:
+                fwd.stop()
+            except Exception:
+                pass
         try:
             self.tray.stop()
         except Exception:
@@ -3294,10 +3421,9 @@ class HubApp:
 
     def _resolve_profile_proxy_for_check(self, row):
         if row:
-            prof_meta = self._get_profile_meta(row['dir'])
             try:
-                custom = normalize_proxy_url(prof_meta.get('proxy_url'))
-            except ValueError:
+                custom = self._profile_proxy_endpoint(row)
+            except (ValueError, OSError):
                 custom = ''
             if custom:
                 return custom, True
@@ -3450,11 +3576,12 @@ class HubApp:
         try:
             # Повторная нормализация (fail-closed): невалидный прокси из импорта/старого конфига
             # Chrome проигнорировал бы и молча пошёл в сеть напрямую с реальным IP.
-            custom_proxy = normalize_proxy_url(prof_meta.get('proxy_url'))
-        except ValueError as e:
+            # Прокси с паролем -> адрес локального форвардера (пароль не попадает в командную строку).
+            custom_proxy = self._profile_proxy_endpoint(row)
+        except (ValueError, OSError) as e:
             messagebox.showerror(
-                'Некорректный прокси профиля',
-                f"У профиля «{row['name']}» задан некорректный прокси:\n{prof_meta.get('proxy_url')}\n\n{e}\n\n"
+                'Прокси профиля',
+                f"У профиля «{row['name']}» не удалось подготовить прокси:\n{prof_meta.get('proxy_url')}\n\n{e}\n\n"
                 f"Запуск отменён, чтобы не открыть профиль с реальным IP. Исправьте прокси в «Метка / прокси»."
             )
             return

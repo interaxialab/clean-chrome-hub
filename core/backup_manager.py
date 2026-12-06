@@ -131,12 +131,26 @@ PORTABLE_CONFIG_KEYS = (
 )
 
 
+def strip_proxy_secrets(profile_meta):
+    """V15-2: копия profile_meta без зашифрованных паролей прокси (для переносимых файлов)."""
+    out = {}
+    for k, v in (profile_meta or {}).items():
+        if isinstance(v, dict):
+            v = {mk: mv for mk, mv in v.items() if mk not in ('proxy_auth_dpapi', 'proxy_fwd_port')}
+        out[k] = v
+    return out
+
+
 def export_settings_json(cfg, dest_path, app_version=APP_VERSION):
+    cfg_out = dict(cfg or {})
+    if isinstance(cfg_out.get('profile_meta'), dict):
+        # Пароль прокси привязан к пользователю Windows (DPAPI) — в переносимый .json не кладём
+        cfg_out['profile_meta'] = strip_proxy_secrets(cfg_out['profile_meta'])
     payload = {
         'format': 'clean_chrome_hub_config_v1',
         'exported_at': time.strftime('%Y-%m-%d %H:%M:%S'),
         'app_version': app_version,
-        'config': cfg,
+        'config': cfg_out,
     }
     os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
     tmp = dest_path + '.tmp'
@@ -194,7 +208,7 @@ def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_
         'email': profile_row.get('email') or '',
         'was_vault': is_vault,
         'encrypted': do_encrypt,
-        'profile_meta': dict(profile_meta or {}),
+        'profile_meta': strip_proxy_secrets({'_': profile_meta or {}})['_'] if isinstance(profile_meta, dict) else {},
     }
 
     os.makedirs(os.path.dirname(os.path.abspath(dest_zip)), exist_ok=True)
