@@ -30,6 +30,7 @@
 │   ├── win_net.py          # Win32 TUN/VPN адаптеры, поиск VPN-клиентов, сокетный VPNGatewayServer (IP_UNICAST_IF, только публичные адреса is_public_unicast_ip, пул DoHSession (2 на сервер) / resolve_via_doh / close_doh_sessions, постоянный gateway_port, read_windows_system_proxy — только чтение HKCU: без TUN системный прокси закрепляется в --proxy-server)
 │   ├── win_proc.py         # Нативный Win32 поиск chrome.exe (< 10 мс без PowerShell), SingleInstanceGuard + IPC
 │   ├── ai_guard.py         # Win32 CreateToolhelp32Snapshot сторож настольных AI-программ
+│   ├── auth_proxy.py       # V15-2: LocalAuthProxyForwarder на 127.0.0.1 (http/https: Proxy-Authorization, socks5: RFC 1929 + ATYP=3), пароль только в DPAPI (proxy_auth_dpapi), не в командной строке Chrome/curl и не в экспорте (strip_proxy_secrets)
 │   ├── browsers.py         # V15-8: Chrome / Edge / Brave — exe, User Data, имя процесса, lock_all_path, profile_meta_key ('edge:Profile 1'); Ungoogled Chromium не поддержан (тот же chrome.exe)
 │   ├── privacy_shield.py   # Read-only аудит утечек (IPv6, DNS egress, профиль, ОС) + обратимый HKCU user-щит (без UAC)
 │   ├── vault_trash.py      # Изолированные Сейфы (--user-data-dir) и обратимая 30-дневная Корзина

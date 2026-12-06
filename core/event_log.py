@@ -16,6 +16,8 @@ _WIN_USER_PATH_RE = re.compile(r'([A-Za-z]:\\Users\\)([^\\/\r\n]+)', re.IGNORECA
 def anonymize_text(text):
     """Удаляет email-адреса и имя пользователя Windows из текста диагностики."""
     s = str(text or '')
+    # Логин/пароль прокси в URL (scheme://user:pass@host) — до замены email, чтобы не оставить пароль
+    s = re.sub(r'(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@:]+:[^\s/@]*@', r'\1***:***@', s)
     s = _EMAIL_RE.sub('<email>', s)
     s = _WIN_USER_PATH_RE.sub(r'\1<USER>', s)
     cur_user = (os.environ.get('USERNAME') or '').strip()

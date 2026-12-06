@@ -80,6 +80,51 @@ def normalize_proxy_url(raw):
     return f"{scheme}://{m.group('host')}:{port}"
 
 
+def parse_proxy_spec(raw):
+    """V15-2: разбирает прокси профиля, в том числе с логином и паролем (scheme://user:pass@host:port).
+
+    Возвращает {'scheme', 'host', 'port', 'username', 'password', 'base_url'} или None для пустой строки.
+    base_url — чистый scheme://host:port (как у normalize_proxy_url). Логин/пароль можно писать в
+    URL-кодировке (%40 для @). SOCKS4 логин/пароль не поддерживает — ValueError."""
+    from urllib.parse import unquote
+
+    s = (raw or '').strip()
+    if not s:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ch in ';,' for ch in s):
+        raise ValueError('Адрес прокси не должен содержать пробелы, управляющие символы, «;» или «,».')
+    scheme_part, sep, rest = s.partition('://')
+    if not sep:
+        scheme_part, rest = 'http', s
+    username = password = ''
+    if '@' in rest:
+        cred, _, hostpart = rest.rpartition('@')
+        if ':' not in cred:
+            raise ValueError('Логин и пароль прокси указываются как логин:пароль@хост:порт.')
+        u_raw, _, p_raw = cred.partition(':')
+        username, password = unquote(u_raw), unquote(p_raw)
+        if not username:
+            raise ValueError('Пустой логин прокси.')
+        if len(username.encode('utf-8')) > 255 or len(password.encode('utf-8')) > 255:
+            raise ValueError('Логин и пароль прокси — не длиннее 255 байт.')
+        if any(ord(ch) < 32 for ch in username + password):
+            raise ValueError('Логин или пароль прокси содержит управляющие символы.')
+        rest = hostpart
+    base_url = normalize_proxy_url(f'{scheme_part}://{rest}')
+    m = _PROXY_RE.match(base_url)
+    scheme = m.group('scheme').lower()
+    if username and scheme == 'socks4':
+        raise ValueError('SOCKS4 не поддерживает логин и пароль. Используйте socks5:// или http://.')
+    return {
+        'scheme': scheme,
+        'host': m.group('host'),
+        'port': int(m.group('port')),
+        'username': username,
+        'password': password,
+        'base_url': base_url,
+    }
+
+
 def host_resolver_rules_for_proxy(proxy_url):
     """L3: правила --host-resolver-rules, запрещающие Chrome локальный DNS при работе через прокси.
 

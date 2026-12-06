@@ -2093,6 +2093,241 @@ class TestV15ProxyPack(unittest.TestCase):
         self.assertEqual(src.count('build_proxy_launch_args('), 2)
 
 
+class TestV16AuthProxy(unittest.TestCase):
+    """V15-2: прокси с логином/паролем — разбор, DPAPI, экспорт без пароля, анонимизация, форвардер."""
+
+    def test_v15_2_proxy_spec_dpapi_storage_and_anonymizer(self):
+        import sys
+        import tempfile
+        import shutil
+        from unittest import mock
+        from core import chrome_engine as ce
+        from core.event_log import anonymize_text
+        from core import backup_manager
+
+        sp = ce.parse_proxy_spec('socks5://us%40er:p%3Ass@203.0.113.5:1080')
+        self.assertEqual((sp['username'], sp['password'], sp['base_url']), ('us@er', 'p:ss', 'socks5://203.0.113.5:1080'))
+        self.assertEqual(ce.parse_proxy_spec('proxy.example.net:8080')['base_url'], 'http://proxy.example.net:8080')
+        self.assertIsNone(ce.parse_proxy_spec('  '))
+        for bad in ('socks4://u:p@1.1.1.1:1080', 'http://u:p@1.1.1.1:80;x', 'http://u p@1.1.1.1:80',
+                    'http://:p@1.1.1.1:80', 'http://nopass@1.1.1.1:80', 'http://u:p@1.1.1.1:99999',
+                    'http://u:p@host,evil:80', 'http://u%0a:p@1.1.1.1:80'):
+            with self.assertRaises(ValueError, msg=bad):
+                ce.parse_proxy_spec(bad)
+        # Старый строгий нормализатор не изменился: логин в URL по-прежнему отклоняется
+        with self.assertRaises(ValueError):
+            ce.normalize_proxy_url('http://u:p@1.1.1.1:80')
+
+        red = anonymize_text('ошибка socks5://alice:S3cr3t@10.0.0.1:1080 и http://bob:x@proxy.example.net:80')
+        self.assertNotIn('S3cr3t', red)
+        self.assertNotIn('alice', red)
+        self.assertIn('socks5://***:***@10.0.0.1:1080', red)
+
+        meta = {'Profile 1': {'color': 'none', 'note': '', 'proxy_url': 'http://1.1.1.1:80',
+                              'proxy_auth_dpapi': 'SECRETBLOB', 'proxy_fwd_port': 40000}}
+        tmp = tempfile.mkdtemp()
+        try:
+            dst = os.path.join(tmp, 'cfg.json')
+            backup_manager.export_settings_json({'profile_meta': meta}, dst)
+            with open(dst, encoding='utf-8') as f:
+                raw = f.read()
+            self.assertNotIn('SECRETBLOB', raw)
+            self.assertNotIn('proxy_fwd_port', raw)
+            self.assertIn('http://1.1.1.1:80', raw)
+            self.assertEqual(meta['Profile 1']['proxy_auth_dpapi'], 'SECRETBLOB')  # исходный конфиг не тронут
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        if sys.platform == 'win32':
+            from core.auth_proxy import encrypt_proxy_auth, decrypt_proxy_auth
+            blob = encrypt_proxy_auth('alice', 'пароль:1')
+            self.assertNotIn('alice', blob)
+            self.assertEqual(decrypt_proxy_auth(blob), ('alice', 'пароль:1'))
+            self.assertIsNone(decrypt_proxy_auth('bm90LWRwYXBp'))
+
+        # Хаб: пароль хранится только в DPAPI, в поле — заглушка, заглушка сохраняет старый пароль
+        import hub
+        H = hub.HubApp
+        shown = H._proxy_display_text('socks5://1.2.3.4:1080', ('al@ce', 'pw'))
+        self.assertNotIn(':pw@', shown)
+        self.assertIn(H._PROXY_PW_PLACEHOLDER, shown)
+        self.assertEqual(H._resolve_entered_proxy(shown, ('al@ce', 'pw'))['password'], 'pw')
+        with self.assertRaises(ValueError):
+            H._resolve_entered_proxy(shown.replace('al%40ce', 'other'), ('al@ce', 'pw'))
+        app = H.__new__(H)
+        app.cfg = {'profile_meta': {}}
+        with mock.patch.object(hub, 'save_app_config'), mock.patch.object(H, 'refresh_list'):
+            app._set_profile_meta('Profile 2', proxy_url='http://1.1.1.1:80', proxy_auth='BLOB')
+            self.assertEqual(app.cfg['profile_meta']['Profile 2']['proxy_auth_dpapi'], 'BLOB')
+            app._set_profile_meta('Profile 2', proxy_url='')
+            self.assertNotIn('Profile 2', app.cfg['profile_meta'])  # без прокси пароль не хранится
+
+    def test_v15_2_local_auth_forwarder_http_and_socks5(self):
+        import base64
+        import socket
+        import struct
+        import threading
+        from core.auth_proxy import LocalAuthProxyForwarder
+
+        seen = {}
+
+        def serve(handler):
+            srv = socket.socket()
+            srv.bind(('127.0.0.1', 0))
+            srv.listen(8)
+
+            def loop():
+                while True:
+                    try:
+                        c, _ = srv.accept()
+                    except OSError:
+                        return
+                    try:
+                        c.settimeout(5)
+                        handler(c)
+                    except Exception as e:
+                        seen.setdefault('errors', []).append(repr(e))
+                    finally:
+                        c.close()
+            threading.Thread(target=loop, daemon=True).start()
+            return srv
+
+        def read_head(c):
+            buf = b''
+            while b'\r\n\r\n' not in buf:
+                d = c.recv(4096)
+                if not d:
+                    break
+                buf += d
+            return buf.decode('latin-1')
+
+        good_auth = 'Basic ' + base64.b64encode(b'alice:s3cret').decode()
+
+        def http_upstream(c):
+            head = read_head(c)
+            seen.setdefault('http', []).append(head)
+            if 'Proxy-Authorization: ' + good_auth not in head:
+                c.sendall(b'HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n')
+                return
+            if head.startswith('CONNECT '):
+                c.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
+                c.sendall(b'TUNNEL:' + c.recv(100))
+            else:
+                c.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok')
+
+        def recv_n(c, n):
+            b = b''
+            while len(b) < n:
+                d = c.recv(n - len(b))
+                if not d:
+                    raise ConnectionError('eof')
+                b += d
+            return b
+
+        def socks_upstream(c):
+            ver, n = recv_n(c, 2)
+            methods = recv_n(c, n)
+            c.sendall(b'\x05\x02' if 2 in methods else b'\x05\xff')
+            _v, ul = recv_n(c, 2)
+            u = recv_n(c, ul)
+            pl = recv_n(c, 1)[0]
+            pw = recv_n(c, pl)
+            ok = (u, pw) == (b'bob', b'pa:ss')
+            c.sendall(b'\x01' + (b'\x00' if ok else b'\x01'))
+            if not ok:
+                return
+            _v, _cmd, _r, atyp = recv_n(c, 4)
+            seen['socks_atyp'] = atyp
+            if atyp == 3:
+                ln = recv_n(c, 1)[0]
+                seen['socks_host'] = recv_n(c, ln).decode()
+            port = struct.unpack('>H', recv_n(c, 2))[0]
+            seen['socks_port'] = port
+            c.sendall(b'\x05\x00\x00\x01' + bytes(4) + b'\x00\x00')
+            data = c.recv(4096)
+            seen['socks_payload'] = data
+            c.sendall(b'SOCKS:' + data[:20])
+
+        def talk(port, payload, extra=b''):
+            cl = socket.create_connection(('127.0.0.1', port), timeout=5)
+            try:
+                cl.sendall(payload)
+                out = b''
+                if extra:
+                    resp = b''
+                    while b'\r\n\r\n' not in resp:
+                        resp += cl.recv(4096)
+                    out = resp
+                    cl.sendall(extra)
+                while True:
+                    d = cl.recv(4096)
+                    if not d:
+                        break
+                    out += d
+                return out
+            finally:
+                cl.close()
+
+        up_http = serve(http_upstream)
+        up_socks = serve(socks_upstream)
+        fwds = []
+        try:
+            hp = up_http.getsockname()[1]
+            f1 = LocalAuthProxyForwarder('http', '127.0.0.1', hp, 'alice', 's3cret')
+            fwds.append(f1)
+            f1.start()
+            self.assertTrue(f1.proxy_url.startswith('http://127.0.0.1:'))
+            out = talk(f1.port, b'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n', extra=b'hello')
+            self.assertIn(b'200', out.split(b'\r\n')[0])
+            self.assertIn(b'TUNNEL:hello', out)
+            out = talk(f1.port, b'GET http://example.com/x HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: Basic Zm9vOmJhcg==\r\nConnection: keep-alive\r\n\r\n')
+            self.assertTrue(out.endswith(b'ok'))
+            last = seen['http'][-1]
+            self.assertEqual(last.count('Proxy-Authorization'), 1)  # чужой заголовок клиента удалён
+            self.assertIn('Connection: close', last)
+
+            f2 = LocalAuthProxyForwarder('http', '127.0.0.1', hp, 'alice', 'wrong')
+            fwds.append(f2)
+            f2.start()
+            out = talk(f2.port, b'CONNECT example.com:443 HTTP/1.1\r\n\r\n')
+            self.assertTrue(out.startswith(b'HTTP/1.1 502'))  # fail-closed
+
+            sp = up_socks.getsockname()[1]
+            f3 = LocalAuthProxyForwarder('socks5', '127.0.0.1', sp, 'bob', 'pa:ss')
+            fwds.append(f3)
+            f3.start()
+            out = talk(f3.port, b'CONNECT gemini.google.com:443 HTTP/1.1\r\n\r\n', extra=b'ping')
+            self.assertIn(b'SOCKS:ping', out)
+            self.assertEqual(seen['socks_atyp'], 3)  # имя, а не IP: DNS на стороне прокси
+            self.assertEqual(seen['socks_host'], 'gemini.google.com')
+            self.assertEqual(seen['socks_port'], 443)
+            out = talk(f3.port, b'GET http://example.org/a?b=1 HTTP/1.1\r\nHost: example.org\r\nProxy-Authorization: Basic eA==\r\n\r\n')
+            self.assertTrue(seen['socks_payload'].startswith(b'GET /a?b=1 HTTP/1.1'))
+            self.assertNotIn(b'Proxy-Authorization', seen['socks_payload'])  # сайт не видит заголовки прокси
+
+            f4 = LocalAuthProxyForwarder('socks5', '127.0.0.1', sp, 'bob', 'bad')
+            fwds.append(f4)
+            f4.start()
+            out = talk(f4.port, b'CONNECT example.com:443 HTTP/1.1\r\n\r\n')
+            self.assertTrue(out.startswith(b'HTTP/1.1 502'))
+
+            # Предпочтительный порт переиспользуется после перезапуска
+            port = f1.port
+            f1.stop()
+            f5 = LocalAuthProxyForwarder('http', '127.0.0.1', hp, 'alice', 's3cret')
+            fwds.append(f5)
+            self.assertEqual(f5.start(preferred_port=port), port)
+            self.assertFalse(f1.is_running)
+            with self.assertRaises(ValueError):
+                LocalAuthProxyForwarder('socks4', '127.0.0.1', 1, 'a', 'b')
+        finally:
+            for f in fwds:
+                f.stop()
+            up_http.close()
+            up_socks.close()
+        self.assertNotIn('errors', seen, seen.get('errors'))
+
+
 class TestV16BrowserFlavors(unittest.TestCase):
     """V15-8: Chrome / Edge / Brave — конфиг, пути, имя процесса для Kill-Switch, Сейфы и метки."""
 
