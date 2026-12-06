@@ -575,3 +575,96 @@ class Win32TrayIcon:
             pass
         finally:
             user32.DestroyMenu(hmenu)
+
+
+# ---------------------------------------------------------------------------------------
+# v1.7 (#23): исключение окон Хаба из захвата экрана и (#26) диалоги на мониторе главного окна
+# ---------------------------------------------------------------------------------------
+WDA_NONE = 0x00000000
+WDA_EXCLUDEFROMCAPTURE = 0x00000011  # Windows 10 2004+; на старых сборках вызов вернёт ошибку
+MONITOR_DEFAULTTONEAREST = 0x00000002
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ('cbSize', wintypes.DWORD),
+        ('rcMonitor', wintypes.RECT),
+        ('rcWork', wintypes.RECT),
+        ('dwFlags', wintypes.DWORD),
+    ]
+
+
+_DISPLAY_USER32 = None
+
+
+def _display_user32():
+    """Приватный user32 для SetWindowDisplayAffinity / MonitorFromWindow (глобальный windll не трогаем)."""
+    global _DISPLAY_USER32
+    if sys.platform != 'win32':
+        return None
+    if _DISPLAY_USER32 is None:
+        u32 = ctypes.WinDLL('user32', use_last_error=True)
+        u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+        u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+        u32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        u32.MonitorFromWindow.restype = wintypes.HMONITOR
+        u32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+        u32.GetMonitorInfoW.restype = wintypes.BOOL
+        _DISPLAY_USER32 = u32
+    return _DISPLAY_USER32
+
+
+def set_window_capture_exclusion(hwnd, enabled, user32=None):
+    """Исключает окно из скриншотов, записи экрана и демонстрации в звонках (WDA_EXCLUDEFROMCAPTURE).
+
+    Возвращает (ok, код_ошибки). На Windows старше 10 2004 или для чужого окна ОС вернёт ошибку —
+    функция не падает, вызывающий пишет понятное сообщение в журнал."""
+    u32 = user32 if user32 is not None else _display_user32()
+    if u32 is None or not hwnd:
+        return False, 0
+    affinity = WDA_EXCLUDEFROMCAPTURE if enabled else WDA_NONE
+    try:
+        ok = bool(u32.SetWindowDisplayAffinity(hwnd, affinity))
+    except Exception:
+        return False, 0
+    if ok:
+        return True, 0
+    try:
+        return False, int(ctypes.get_last_error())
+    except Exception:
+        return False, 0
+
+
+def get_monitor_work_area(hwnd, user32=None):
+    """Рабочая область (без панели задач) монитора, на котором окно: (left, top, right, bottom) или None."""
+    u32 = user32 if user32 is not None else _display_user32()
+    if u32 is None or not hwnd:
+        return None
+    try:
+        hmon = u32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        if not hmon:
+            return None
+        info = _MONITORINFO()
+        info.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not u32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            return None
+        rc = info.rcWork
+        return (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+    except Exception:
+        return None
+
+
+def centered_dialog_position(parent_rect, child_size, work_area=None):
+    """Позиция (x, y) диалога по центру родителя, прижатая к рабочей области его монитора.
+
+    parent_rect=(x, y, w, h), child_size=(w, h), work_area=(left, top, right, bottom) или None.
+    Окно не уезжает за край экрана и не прячется под панель задач."""
+    px, py, pw, ph = (int(v) for v in parent_rect)
+    cw, ch = (max(1, int(v)) for v in child_size)
+    x = px + (pw - cw) // 2
+    y = py + (ph - ch) // 2
+    if work_area:
+        left, top, right, bottom = (int(v) for v in work_area)
+        x = max(left, min(x, right - cw))
+        y = max(top, min(y, bottom - ch))
+    return x, y

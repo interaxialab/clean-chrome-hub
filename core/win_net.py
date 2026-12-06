@@ -684,6 +684,34 @@ def _doh_post_via_interface(doh_ip, wire_query, if_index, timeout=4):
         _release_doh_session(sess)
 
 
+# #27: упавший DoH-сервер уходит в конец очереди на минуту, чтобы каждый новый домен не ждал
+# его таймаут (до 4 с). Сервер не исключается совсем: если живых нет, пробуем все (fail-closed —
+# системный DNS не используется никогда).
+_DOH_FAIL_COOLDOWN_S = 60.0
+_DOH_SERVER_COOLDOWN = {}
+_DOH_COOLDOWN_LOCK = threading.Lock()
+
+
+def doh_server_order(servers=None, now=None):
+    """Порядок опроса DoH: сначала серверы без cooldown (в исходном порядке), затем остывающие."""
+    servers = tuple(servers if servers is not None else _DOH_SERVERS)
+    now = time.monotonic() if now is None else now
+    with _DOH_COOLDOWN_LOCK:
+        cooling = {ip for ip, until in _DOH_SERVER_COOLDOWN.items() if until > now}
+    return [ip for ip in servers if ip not in cooling] + [ip for ip in servers if ip in cooling]
+
+
+def mark_doh_server_failed(server_ip, now=None, cooldown_s=_DOH_FAIL_COOLDOWN_S):
+    now = time.monotonic() if now is None else now
+    with _DOH_COOLDOWN_LOCK:
+        _DOH_SERVER_COOLDOWN[server_ip] = now + cooldown_s
+
+
+def mark_doh_server_ok(server_ip):
+    with _DOH_COOLDOWN_LOCK:
+        _DOH_SERVER_COOLDOWN.pop(server_ip, None)
+
+
 def resolve_via_doh(host, if_index, timeout=4):
     """Резолвит IPv4 (A-запись) через DNS-over-HTTPS по IP (1.1.1.1 / 1.0.0.1),
     привязывая сокет строго к VPN-туннелю (IP_UNICAST_IF). При ошибке — fail-closed без системного DNS."""
@@ -702,10 +730,11 @@ def resolve_via_doh(host, if_index, timeout=4):
 
     tid, wire = build_dns_query(clean, qtype=1)
     last_err = None
-    for doh_ip in _DOH_SERVERS:
+    for doh_ip in doh_server_order():
         try:
             body = _doh_post_via_interface(doh_ip, wire, if_index, timeout=timeout)
             ips, ttl = parse_dns_a_records(body, expected_tid=tid)
+            mark_doh_server_ok(doh_ip)
             if ips:
                 with _DOH_CACHE_LOCK:
                     if len(_DOH_CACHE) >= _DOH_CACHE_MAX:
@@ -719,6 +748,7 @@ def resolve_via_doh(host, if_index, timeout=4):
                 return ips
         except Exception as e:
             last_err = e
+            mark_doh_server_failed(doh_ip)
             continue
     raise ConnectionError(f'DoH resolution failed for {clean}: {last_err}')
 

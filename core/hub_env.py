@@ -197,12 +197,15 @@ from core.ui_seasonal import (
 )
 from core.updater import (
     UPDATE_ALLOWED_EXTS,
+    UPDATE_CHECK_INTERVAL_S,
     UPDATE_MAX_UNCOMPRESSED_BYTES,
+    UPDATE_TICK_MS,
     _sha256_file,
     apply_update_from_zip,
     check_github_update,
     download_and_apply_update,
     parse_semver,
+    update_check_due,
 )
 from core.vault_trash import (
     create_vault_profile,
@@ -232,6 +235,9 @@ from core.win_proc import (
 )
 from core.win_system import (
     Win32TrayIcon,
+    centered_dialog_position,
+    get_monitor_work_area,
+    set_window_capture_exclusion,
     build_profile_shortcut_spec,
     create_profile_desktop_shortcut,
     is_valid_profile_key,
@@ -245,6 +251,55 @@ from core.win_system import (
 )
 
 
+# v1.7 (#23): флаг «Скрывать окна Хаба от записи экрана»; HubApp выставляет его из config.json
+_UI_WINDOW_STATE = {'exclude_from_capture': False}
+
+
+def set_capture_exclusion_default(enabled):
+    _UI_WINDOW_STATE['exclude_from_capture'] = bool(enabled)
+
+
+def window_hwnd(win):
+    """HWND верхнего уровня Tk-окна (у Tk winfo_id — внутренняя рамка, нужен её родитель)."""
+    if sys.platform != 'win32':
+        return 0
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        return hwnd or win.winfo_id()
+    except Exception:
+        return 0
+
+
+def apply_capture_exclusion(win, enabled=None):
+    """Применяет WDA_EXCLUDEFROMCAPTURE к окну; возвращает (ok, код_ошибки)."""
+    flag = _UI_WINDOW_STATE['exclude_from_capture'] if enabled is None else bool(enabled)
+    hwnd = window_hwnd(win)
+    if not hwnd:
+        return False, 0
+    return set_window_capture_exclusion(hwnd, flag)
+
+
+def center_dialog_on_parent(win):
+    """#26: диалог открывается по центру главного окна — на том же мониторе, не за краем экрана."""
+    parent = getattr(win, 'master', None)
+    if parent is None:
+        return
+    try:
+        win.update_idletasks()
+        m = re.match(r'^(\d+)x(\d+)', win.geometry())
+        cw, ch = (int(m.group(1)), int(m.group(2))) if m else (win.winfo_reqwidth(), win.winfo_reqheight())
+        top = parent.winfo_toplevel()
+        prect = (top.winfo_rootx(), top.winfo_rooty(), top.winfo_width(), top.winfo_height())
+        if prect[2] <= 1 or prect[3] <= 1 or not top.winfo_viewable():
+            return  # главное окно в трее — оставляем размещение Windows
+        work = get_monitor_work_area(window_hwnd(top))
+        x, y = centered_dialog_position(prect, (cw, ch), work)
+        win.geometry(f'+{x}+{y}')
+    except Exception:
+        pass
+
+
 def apply_oled_titlebar(win):
     if os.path.exists(ICON_PATH):
         try:
@@ -253,11 +308,9 @@ def apply_oled_titlebar(win):
             pass
     if sys.platform != 'win32':
         return
+    center_dialog_on_parent(win)
     try:
-        win.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
-        if not hwnd:
-            hwnd = win.winfo_id()
+        hwnd = window_hwnd(win)
         dwm = ctypes.windll.dwmapi
         val_dark = ctypes.c_int(1)
         for attr in (20, 19):
@@ -268,6 +321,8 @@ def apply_oled_titlebar(win):
         dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(brd_color), ctypes.sizeof(brd_color))
     except Exception:
         pass
+    if _UI_WINDOW_STATE['exclude_from_capture']:
+        apply_capture_exclusion(win, True)
 
 
 # filter+lambda, а не list comprehension: с Python 3.12 (PEP 709) переменная comprehension

@@ -929,12 +929,25 @@ class HubDialogsMixin:
                     encrypt=do_enc,
                 )
                 enc_note = f"\nЗашифровано (DPAPI): {res.get('files_encrypted', 0)} чувств. файлов" if res.get('encrypted') else '\nШифрование: выключено'
-                messagebox.showinfo(
-                    'Бэкап создан',
+                body = (
                     f"Профиль «{target['name']}» сохранён в архив:\n{dest}\n\n"
                     f"Файлов: {res['files_added']} (пропущено кэшей/lock: {res['files_skipped']})"
-                    f"{enc_note}\nРазмер: {res['size_mb']:.2f} МБ",
+                    f"{enc_note}\nРазмер: {res['size_mb']:.2f} МБ"
                 )
+                if res.get('complete', True):
+                    messagebox.showinfo('Бэкап создан', body)
+                else:
+                    # «Окно не молчит о плохом»: неполная копия — не зелёный «Успех»
+                    samples = '\n'.join(f'  • {s}' for s in res.get('failed_samples') or [])
+                    self.event_log.record(
+                        'backup', f"Бэкап НЕПОЛНЫЙ: не прочитано файлов {res['files_failed']}", level='warn'
+                    )
+                    messagebox.showwarning(
+                        'Бэкап НЕПОЛНЫЙ',
+                        f"Не удалось прочитать файлов: {res['files_failed']} — скорее всего, их держит открытый Chrome.\n"
+                        'Закройте этот профиль и сделайте бэкап ещё раз. Не удаляйте оригинал по этой копии.\n\n'
+                        f"{samples}\n\n{body}",
+                    )
             except Exception as e:
                 messagebox.showerror('Ошибка бэкапа', str(e))
 

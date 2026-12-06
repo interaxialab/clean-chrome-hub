@@ -20,6 +20,21 @@ from core.constants import (
 from core.ip_checker import _curl_request
 
 
+# #24: пока Хаб работает в трее, релизы проверяются раз в 8 часов (тик таймера — 30 минут,
+# поэтому после сна ПК проверка не теряется). Отключается в «Опции ▾».
+UPDATE_CHECK_INTERVAL_S = 8 * 3600
+UPDATE_TICK_MS = 30 * 60 * 1000
+
+
+def update_check_due(enabled, last_check_ts, now_ts, interval_s=UPDATE_CHECK_INTERVAL_S):
+    """Пора ли тихо проверить обновления: автопроверка включена и с прошлой проверки прошло >= interval_s."""
+    if not enabled:
+        return False
+    if not last_check_ts or last_check_ts <= 0:
+        return True
+    return (now_ts - last_check_ts) >= interval_s
+
+
 def parse_semver(ver_str):
     s = (ver_str or '').strip().lstrip('vV.')
     nums = [int(x) for x in re.findall(r'\d+', s)[:4]]

@@ -3253,5 +3253,216 @@ class TestVisualsAndSeasonalTheme(unittest.TestCase):
         self.assertEqual(hist.caption(), 'RTT 42 мс · 1 проверка · 1 смена IP')
 
 
+class TestV17InboxPack(unittest.TestCase):
+    """v1.7: проверенные идеи из Issues #23, #24, #26, #27 (без реального реестра, экрана и сети)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='cch_v17_')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _make_profile(self, name='Profile 7'):
+        pdir = os.path.join(self.tmp, name)
+        os.makedirs(os.path.join(pdir, 'Cache'), exist_ok=True)
+        for fn, data in (('Bookmarks', b'{}'), ('Preferences', b'{"a":1}'), ('History', b'h' * 64)):
+            with open(os.path.join(pdir, fn), 'wb') as f:
+                f.write(data)
+        return pdir
+
+    def test_23_capture_exclusion_success_failure_and_private_user32(self):
+        import ctypes
+        from unittest import mock
+        from core import win_system
+
+        u32 = mock.Mock()
+        u32.SetWindowDisplayAffinity.return_value = 1
+        self.assertEqual(win_system.set_window_capture_exclusion(0x1234, True, user32=u32), (True, 0))
+        u32.SetWindowDisplayAffinity.assert_called_with(0x1234, 0x11)
+        self.assertEqual(win_system.set_window_capture_exclusion(0x1234, False, user32=u32), (True, 0))
+        u32.SetWindowDisplayAffinity.assert_called_with(0x1234, win_system.WDA_NONE)
+
+        # Старая Windows: API отказывает — без исключения, с кодом ошибки
+        u32.SetWindowDisplayAffinity.return_value = 0
+        with mock.patch.object(win_system.ctypes, 'get_last_error', return_value=87):
+            self.assertEqual(win_system.set_window_capture_exclusion(0x1234, True, user32=u32), (False, 87))
+        u32.SetWindowDisplayAffinity.side_effect = OSError('no api')
+        self.assertEqual(win_system.set_window_capture_exclusion(0x1234, True, user32=u32), (False, 0))
+        self.assertEqual(win_system.set_window_capture_exclusion(0, True, user32=u32), (False, 0))
+
+        if os.name == 'nt':
+            self.assertIsNotNone(win_system._display_user32())
+            # Глобальный ctypes.windll.user32 не мутирован приватным экземпляром
+            self.assertIsNot(win_system._display_user32(), ctypes.windll.user32)
+            self.assertIsNone(ctypes.windll.user32.SetWindowDisplayAffinity.argtypes)
+
+    def test_23_24_config_persistence_and_portable_export(self):
+        from core import backup_manager, chrome_engine
+
+        cfg_p = os.path.join(self.tmp, 'config.json')
+        defaults = chrome_engine.load_app_config(cfg_p)
+        self.assertFalse(defaults['exclude_from_capture'])
+        self.assertTrue(defaults['auto_update_check'])
+
+        with open(cfg_p, 'w', encoding='utf-8') as f:
+            json.dump({'exclude_from_capture': 'true', 'auto_update_check': 'false'}, f)
+        cfg = chrome_engine.load_app_config(cfg_p)
+        self.assertIs(cfg['exclude_from_capture'], True)
+        self.assertIs(cfg['auto_update_check'], False)
+
+        js_p = os.path.join(self.tmp, 'export.json')
+        backup_manager.export_settings_json(cfg, js_p)
+        merged = backup_manager.import_settings_json(js_p, {'profile_meta': {}}, merge=True)
+        self.assertIs(merged['exclude_from_capture'], True)
+        self.assertIs(merged['auto_update_check'], False)
+
+    def test_26_dialog_centered_on_parent_monitor_and_clamped(self):
+        from core.win_system import centered_dialog_position as pos
+        # Обычный случай: точно по центру главного окна
+        self.assertEqual(pos((100, 100, 1000, 800), (400, 200)), (400, 400))
+        # Главное окно у правого нижнего края — диалог не уезжает за экран и под панель задач
+        self.assertEqual(pos((1500, 900, 600, 300), (540, 480), (0, 0, 1920, 1040)), (1380, 560))
+        # Второй монитор слева (отрицательные координаты)
+        self.assertEqual(pos((-1900, 10, 600, 400), (540, 480), (-1920, 0, 0, 1040)), (-1870, 0))
+        # Диалог больше рабочей области — левый верхний угол остаётся видимым
+        self.assertEqual(pos((0, 0, 800, 600), (2000, 1200), (0, 0, 1920, 1040)), (0, 0))
+
+    def test_24_update_check_every_8_hours_and_toggle(self):
+        from core import updater
+        self.assertEqual(updater.UPDATE_CHECK_INTERVAL_S, 8 * 3600)
+        self.assertTrue(updater.update_check_due(True, 0.0, 50.0))
+        self.assertFalse(updater.update_check_due(True, 1000.0, 1000.0 + 7.9 * 3600))
+        self.assertTrue(updater.update_check_due(True, 1000.0, 1000.0 + 8 * 3600))
+        self.assertFalse(updater.update_check_due(False, 0.0, 10 ** 9))
+        self.assertLess(updater.UPDATE_TICK_MS, updater.UPDATE_CHECK_INTERVAL_S * 1000)
+
+        src = read_hub_ui_sources()
+        self.assertIn('Проверять обновления раз в 8 часов', src)
+        self.assertIn('Скрывать окна Хаба от записи экрана', src)
+        self.assertIn('_periodic_update_tick', src)
+
+    def test_24_backup_reports_unreadable_files_as_incomplete(self):
+        from unittest import mock
+        from core import backup_manager
+
+        self._make_profile()
+        real_write = zipfile.ZipFile.write
+
+        def flaky_write(zf_self, filename, arcname=None, *a, **kw):
+            if os.path.basename(filename) == 'History':
+                raise PermissionError(13, 'locked by Chrome')
+            return real_write(zf_self, filename, arcname, *a, **kw)
+
+        zip_p = os.path.join(self.tmp, 'out', 'b.zip')
+        with mock.patch.object(zipfile.ZipFile, 'write', flaky_write):
+            res = backup_manager.backup_profile_to_zip(
+                {'dir': 'Profile 7', 'name': 'T'}, {}, zip_p, chrome_user_data_dir=self.tmp, encrypt=False,
+            )
+        self.assertFalse(res['complete'])
+        self.assertEqual(res['files_failed'], 1)
+        self.assertEqual(len(res['failed_samples']), 1)
+        self.assertIn('History', res['failed_samples'][0])
+        self.assertNotIn(self.tmp, res['failed_samples'][0])  # без абсолютных путей пользователя
+
+        ok = backup_manager.backup_profile_to_zip(
+            {'dir': 'Profile 7', 'name': 'T'}, {}, zip_p, chrome_user_data_dir=self.tmp, encrypt=False,
+        )
+        self.assertTrue(ok['complete'])
+        self.assertEqual(ok['files_failed'], 0)
+
+    def test_24_backup_refuses_to_write_into_own_profile(self):
+        from core import backup_manager
+        pdir = self._make_profile()
+        dest = os.path.join(pdir, 'sub', 'self.zip')
+        with self.assertRaises(ValueError):
+            backup_manager.backup_profile_to_zip(
+                {'dir': 'Profile 7', 'name': 'T'}, {}, dest, chrome_user_data_dir=self.tmp, encrypt=False,
+            )
+        self.assertFalse(os.path.exists(dest))
+        self.assertFalse(os.path.exists(dest + '.tmp'))
+        self.assertTrue(backup_manager.is_path_inside(os.path.join(pdir, 'a.zip'), pdir))
+        self.assertFalse(backup_manager.is_path_inside(os.path.join(self.tmp, 'a.zip'), pdir))
+        self.assertFalse(backup_manager.is_path_inside(pdir + '_other', pdir))
+
+    def test_24_restore_corrupt_archive_gives_clear_error(self):
+        from core import backup_manager
+        vaults = os.path.join(self.tmp, 'vaults')
+
+        junk = os.path.join(self.tmp, 'junk.zip')
+        with open(junk, 'wb') as f:
+            f.write(b'not a zip at all')
+        with self.assertRaises(RuntimeError) as cm:
+            backup_manager.restore_profile_from_zip(junk, vaults)
+        self.assertIn('повреждён', str(cm.exception))
+
+        crc_bad = os.path.join(self.tmp, 'crc.zip')
+        with zipfile.ZipFile(crc_bad, 'w', compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr('profile_data/Default/Bookmarks', b'A' * 200)
+        with open(crc_bad, 'r+b') as f:
+            data = f.read()
+            pos = data.index(b'A' * 200)
+            f.seek(pos)
+            f.write(b'B')
+        with self.assertRaises(RuntimeError) as cm:
+            backup_manager.restore_profile_from_zip(crc_bad, vaults)
+        self.assertIn('повреждён', str(cm.exception))
+        # Ни одного недоделанного Сейфа не осталось
+        self.assertEqual([d for d in os.listdir(vaults) if d.startswith('vault_')], [])
+
+    def test_27_doh_failed_server_goes_to_cooldown_but_not_dropped(self):
+        from unittest import mock
+        from core import win_net
+
+        win_net._DOH_SERVER_COOLDOWN.clear()
+        self.addCleanup(win_net._DOH_SERVER_COOLDOWN.clear)
+        self.addCleanup(win_net.clear_doh_cache)
+        self.assertEqual(win_net.doh_server_order(('a', 'b')), ['a', 'b'])
+        win_net.mark_doh_server_failed('a', now=100.0, cooldown_s=60)
+        self.assertEqual(win_net.doh_server_order(('a', 'b'), now=120.0), ['b', 'a'])
+        self.assertEqual(win_net.doh_server_order(('a', 'b'), now=161.0), ['a', 'b'])
+        win_net.mark_doh_server_ok('a')
+        self.assertEqual(win_net.doh_server_order(('a', 'b'), now=120.0), ['a', 'b'])
+        win_net._DOH_SERVER_COOLDOWN.clear()
+
+        primary, backup = win_net._DOH_SERVERS[0], win_net._DOH_SERVERS[1]
+        calls = []
+
+        def fake_post(doh_ip, wire, if_index, timeout=4):
+            calls.append(doh_ip)
+            if doh_ip == primary:
+                raise ConnectionError('timeout')
+            return b'resp'
+
+        with mock.patch.object(win_net, '_doh_post_via_interface', side_effect=fake_post), \
+                mock.patch.object(win_net, 'parse_dns_a_records', return_value=(['93.184.216.34'], 60)):
+            win_net.clear_doh_cache()
+            self.assertEqual(win_net.resolve_via_doh('one.example', 7), ['93.184.216.34'])
+            self.assertEqual(calls, [primary, backup])
+            calls.clear()
+            # Следующий домен не ждёт таймаут упавшего сервера
+            self.assertEqual(win_net.resolve_via_doh('two.example', 7), ['93.184.216.34'])
+            self.assertEqual(calls, [backup])
+
+        # Fail-closed: все серверы упали — ошибка, а не системный DNS
+        with mock.patch.object(win_net, '_doh_post_via_interface', side_effect=ConnectionError('down')), \
+                mock.patch.object(win_net.socket, 'getaddrinfo') as gai:
+            win_net.clear_doh_cache()
+            with self.assertRaises(ConnectionError):
+                win_net.resolve_via_doh('three.example', 7)
+            gai.assert_not_called()
+
+    def test_23_24_docs_limits_section_and_sha256sums(self):
+        from core.guide_content import build_guide_sections
+        titles = [t for t, _ in build_guide_sections()]
+        self.assertTrue(any('НЕ делает' in t for t in titles))
+        with open(os.path.join(PROJECT_DIR, 'README.md'), encoding='utf-8') as f:
+            readme = f.read()
+        self.assertIn('## Чего «Чистый хром» НЕ делает', readme)
+        with open(os.path.join(PROJECT_DIR, '.github', 'workflows', 'release.yml'), encoding='utf-8') as f:
+            rel = f.read()
+        self.assertIn('SHA256SUMS', rel)
+        self.assertEqual(rel.count('dist\\SHA256SUMS --'), 2)  # и при создании, и при обновлении релиза
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -53,6 +53,8 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         apply_oled_titlebar(self.root)
 
         self.cfg = load_app_config()
+        # #23: окна Хаба можно скрыть от скриншотов, записи экрана и демонстрации в звонках
+        set_capture_exclusion_default(self.cfg.get('exclude_from_capture', False))
         self.event_log = EventLog(EVENT_LOG_PATH)
         # V15-8: активный браузер (Chrome / Edge / Brave); если выбранный не установлен — Chrome
         want_browser = set_active_browser(self.cfg.get('browser_flavor'))
@@ -98,6 +100,9 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         self.speech_block_var = tk.BooleanVar(value=bool(self.cfg.get('block_speech_api', True)))
         self.browser_var = tk.StringVar(value=get_active_browser())
         self.mask_ip_var = tk.BooleanVar(value=bool(self.cfg.get('mask_ip_ui', False)))
+        self.capture_exclude_var = tk.BooleanVar(value=bool(self.cfg.get('exclude_from_capture', False)))
+        self.auto_update_var = tk.BooleanVar(value=bool(self.cfg.get('auto_update_check', True)))
+        self._last_update_check_ts = 0.0
         self.autostart_var = tk.BooleanVar(value=bool(get_autostart_status().get('enabled', False)))
         # Новогодняя тема: переключатель в «Опции ▾», сама гаснет с SEASONAL_THEME_END_DATE
         self.seasonal_var = tk.BooleanVar(value=seasonal_theme_enabled(self.cfg))
@@ -151,7 +156,11 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         self.refresh_ip_async()
         self.root.bind('<FocusIn>', self._on_window_focus)
         self.root.protocol('WM_DELETE_WINDOW', self._on_close_window)
-        self.root.after(200, lambda: self.check_updates_async(silent=True))
+        if self.capture_exclude_var.get():
+            self.root.after(300, lambda: self._apply_capture_exclusion_all(True, report=False))
+        if self.auto_update_var.get():
+            self.root.after(200, lambda: self.check_updates_async(silent=True))
+        self.root.after(UPDATE_TICK_MS, self._periodic_update_tick)
         self.root.after(600, self._poll_ipc_signal)
         self.root.after(1500, self._poll_kill_event)
         self.root.after(5000, self._poll_vpn_adapter)
@@ -236,6 +245,50 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         self._refresh_protection_layers()
         if self.ip_state:
             self._apply_ip_state(self.ip_state)
+
+    def _on_capture_exclusion_toggled(self):
+        want = bool(self.capture_exclude_var.get())
+        self.cfg['exclude_from_capture'] = want
+        save_app_config(self.cfg)
+        set_capture_exclusion_default(want)
+        self._apply_capture_exclusion_all(want, report=True)
+
+    def _apply_capture_exclusion_all(self, enabled, report=False):
+        """#23: WDA_EXCLUDEFROMCAPTURE для главного окна и всех открытых диалогов Хаба."""
+        wins = [self.root] + [w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel)]
+        failed_code = None
+        for w in wins:
+            ok, code = apply_capture_exclusion(w, enabled)
+            if not ok and failed_code is None:
+                failed_code = code
+        if failed_code is None:
+            self.event_log.record(
+                'hub', 'Окна Хаба скрыты от записи экрана' if enabled else 'Окна Хаба снова видны при записи экрана'
+            )
+            return True
+        self.event_log.record(
+            'hub', f'Скрытие окна от записи экрана не поддерживается этой Windows (код {failed_code})', level='warn'
+        )
+        if report and enabled:
+            messagebox.showwarning(
+                'Скрытие от записи экрана',
+                'Windows не дала исключить окно из захвата экрана.\n'
+                'Нужна Windows 10 версии 2004 (май 2020) или новее.\n\n'
+                'Пока что используйте «Скрывать IP в интерфейсе».',
+            )
+        return False
+
+    def _on_auto_update_toggled(self):
+        self.cfg['auto_update_check'] = bool(self.auto_update_var.get())
+        save_app_config(self.cfg)
+
+    def _periodic_update_tick(self):
+        """#24: пока Хаб живёт в трее, тихо проверяет релизы GitHub раз в 8 часов."""
+        try:
+            if update_check_due(self.auto_update_var.get(), self._last_update_check_ts, time.monotonic()):
+                self.check_updates_async(silent=True)
+        finally:
+            self.root.after(UPDATE_TICK_MS, self._periodic_update_tick)
 
     def _on_autostart_toggled(self):
         want = bool(self.autostart_var.get())
@@ -924,6 +977,7 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
             self._show_update_dialog(self.update_info)
             return
         self._checking_update = True
+        self._last_update_check_ts = time.monotonic()
         self._update_interactive_pending = not silent
         if hasattr(self, 'update_btn'):
             self.update_btn.config(text='Проверка...', state='disabled')

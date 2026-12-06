@@ -69,6 +69,12 @@ jobs:
           foreach ($f in @($zip, $exe)) { if (-not (Test-Path $f)) { Write-Error "Missing $f"; exit 1 } }
           $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToUpper()
           $exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToUpper()
+          # SHA256SUMS: формат sha256sum (проверка: sha256sum -c SHA256SUMS или Get-FileHash)
+          $sums = @(
+            "$($exeHash.ToLower())  CleanChrome_v$($env:VER)_Setup.exe",
+            "$($zipHash.ToLower())  CleanChrome_v$($env:VER)_Setup.zip"
+          ) -join "`n"
+          [IO.File]::WriteAllText("$PWD\dist\SHA256SUMS", "$sums`n", [Text.UTF8Encoding]::new($false))
           $bt = [char]96
           # Описание изменений — раздел «## Новое в v.X.Y.Z» из README.md (до следующего «## »);
           # его же показывает окно обновления Хаба. Без раздела релиз не публикуется.
@@ -108,9 +114,9 @@ jobs:
           gh release view "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" *> $null
           if ($LASTEXITCODE -eq 0) {
             # Релиз уже создан вручную — заменяем файлы на собранные и подписанные в CI
-            gh release upload "$env:GITHUB_REF_NAME" $zip $exe --clobber --repo "$env:GITHUB_REPOSITORY"
+            gh release upload "$env:GITHUB_REF_NAME" $zip $exe dist\SHA256SUMS --clobber --repo "$env:GITHUB_REPOSITORY"
           } else {
-            gh release create "$env:GITHUB_REF_NAME" $zip $exe --repo "$env:GITHUB_REPOSITORY" `
+            gh release create "$env:GITHUB_REF_NAME" $zip $exe dist\SHA256SUMS --repo "$env:GITHUB_REPOSITORY" `
               --title "Чистый хром v.$($env:VER)" --notes-file dist\RELEASE_NOTES.md --latest
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -128,6 +128,7 @@ PORTABLE_CONFIG_KEYS = (
     'home_tz', 'home_geoid', 'sync_win_geoid', 'kill_switch', 'vpn_guard',
     'ai_guard_enabled', 'ai_guard_apps', 'region_mode', 'glic_enabled',
     'chrome_doh', 'block_speech_api', 'seasonal_theme', 'mask_ip_ui', 'browser_flavor',
+    'exclude_from_capture', 'auto_update_check',
 )
 
 
@@ -185,6 +186,19 @@ def import_settings_json(src_path, current_cfg, merge=True):
     return sanitize_app_config(result, current_cfg)
 
 
+BACKUP_FAILED_SAMPLES_MAX = 10
+
+
+def is_path_inside(path, folder):
+    """True, если path лежит внутри folder (или совпадает с ней) — с учётом регистра и симлинков Windows."""
+    try:
+        p = os.path.normcase(os.path.realpath(path))
+        f = os.path.normcase(os.path.realpath(folder))
+        return os.path.commonpath([p, f]) == f
+    except ValueError:
+        return False  # разные диски
+
+
 def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_dir='', app_version=APP_VERSION, encrypt=True):
     """Архивирует обычный профиль Chrome или Сейф в компактный .zip без тяжёлых кэшей.
     При encrypt=True чувствительные файлы (Cookies, Login Data, Web Data) шифруются через DPAPI."""
@@ -197,6 +211,9 @@ def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_
 
     if not src_dir or not os.path.isdir(src_dir):
         raise FileNotFoundError(f'Папка профиля не найдена: {src_dir}')
+    if is_path_inside(dest_zip, src_dir):
+        # Архив внутри архивируемой папки попал бы сам в себя и рос бы во время упаковки
+        raise ValueError('Нельзя сохранять бэкап внутрь папки самого профиля — выберите другую папку.')
 
     do_encrypt = bool(encrypt) and (sys.platform == 'win32')
     meta_payload = {
@@ -215,6 +232,8 @@ def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_
     tmp_zip = dest_zip + '.tmp'
     files_added = 0
     files_skipped = 0
+    files_failed = 0
+    failed_samples = []
     files_encrypted = 0
 
     try:
@@ -245,8 +264,11 @@ def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_
                         else:
                             zf.write(full_p, arc_name)
                         files_added += 1
-                    except OSError:
-                        files_skipped += 1
+                    except OSError as e:
+                        # Файл занят Chrome или нечитаем — копия НЕполная, об этом надо сказать прямо
+                        files_failed += 1
+                        if len(failed_samples) < BACKUP_FAILED_SAMPLES_MAX:
+                            failed_samples.append(f'{arc_rel} ({type(e).__name__})')
         os.replace(tmp_zip, dest_zip)
     except Exception:
         if os.path.exists(tmp_zip):
@@ -259,6 +281,9 @@ def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_
     return {
         'files_added': files_added,
         'files_skipped': files_skipped,
+        'files_failed': files_failed,
+        'failed_samples': failed_samples,
+        'complete': files_failed == 0,
         'files_encrypted': files_encrypted,
         'encrypted': do_encrypt,
         'size_mb': os.path.getsize(dest_zip) / (1024 * 1024),
@@ -279,7 +304,14 @@ def restore_profile_from_zip(zip_path, vaults_root):
     meta = {}
     extracted = 0
     try:
-        with zipfile.ZipFile(zip_path, 'r') as zf:
+        try:
+            zf_ctx = zipfile.ZipFile(zip_path, 'r')
+        except zipfile.BadZipFile:
+            raise RuntimeError('Архив повреждён или это не ZIP-файл — восстановление невозможно.') from None
+        with zf_ctx as zf:
+            bad_member = zf.testzip()
+            if bad_member is not None:
+                raise RuntimeError(f'Архив повреждён: ошибка контрольной суммы в файле {bad_member}.')
             names = zf.namelist()
             if BACKUP_META_FILENAME in names:
                 try:
