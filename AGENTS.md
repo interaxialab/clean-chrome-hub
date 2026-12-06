@@ -30,6 +30,7 @@
 │   ├── win_net.py          # Win32 TUN/VPN адаптеры, поиск VPN-клиентов, сокетный VPNGatewayServer (IP_UNICAST_IF, только публичные адреса is_public_unicast_ip, пул DoHSession (2 на сервер) / resolve_via_doh / close_doh_sessions, постоянный gateway_port, read_windows_system_proxy — только чтение HKCU: без TUN системный прокси закрепляется в --proxy-server)
 │   ├── win_proc.py         # Нативный Win32 поиск chrome.exe (< 10 мс без PowerShell), SingleInstanceGuard + IPC
 │   ├── ai_guard.py         # Win32 CreateToolhelp32Snapshot сторож настольных AI-программ
+│   ├── browsers.py         # V15-8: Chrome / Edge / Brave — exe, User Data, имя процесса, lock_all_path, profile_meta_key ('edge:Profile 1'); Ungoogled Chromium не поддержан (тот же chrome.exe)
 │   ├── privacy_shield.py   # Read-only аудит утечек (IPv6, DNS egress, профиль, ОС) + обратимый HKCU user-щит (без UAC)
 │   ├── vault_trash.py      # Изолированные Сейфы (--user-data-dir) и обратимая 30-дневная Корзина
 │   └── backup_manager.py   # 1-клик экспорт/импорт настроек (.json) и .zip бэкап/восстановление профилей с DPAPI-шифрованием (dpapi_protect/dpapi_unprotect)
@@ -51,7 +52,7 @@
 
 - `USER_DATA_DIR`: `%LOCALAPPDATA%\Google\Chrome\User Data`
 - `ISO_DIR`: `%LOCALAPPDATA%\Google\Chrome\AI_Isolated_Session`
-- `CONFIG_DIR`: `%LOCALAPPDATA%\CleanChromeHub\` (`config.json` включая `gateway_port` 1024–65535, `seasonal_theme` и `mask_ip_ui`, `timezone_recovery.json`, `shield_backup.json`, `events.log`, `vaults\`, `trash\`, `backup_prev\`)
+- `CONFIG_DIR`: `%LOCALAPPDATA%\CleanChromeHub\` (`config.json` включая `gateway_port` 1024–65535, `seasonal_theme`, `mask_ip_ui` и `browser_flavor`, `timezone_recovery.json`, `shield_backup.json`, `events.log`, `vaults\`, `trash\`, `backup_prev\`)
 - `WATCH_PY`: `%TEMP%\clean_chrome_watch.py` + lock-файлы `clean_chrome_tz_all.pid` (основной Chrome) и **уникальный на каждый Сейф/изолированную сессию** `clean_chrome_tz_pid_<token>_<id>.pid` (`make_pid_lock_path`); старый общий `clean_chrome_tz_pid.pid` только читается для совместимости. В lock пишутся `proxy` и `region` — Хаб проверяет оба через `launch_conflict` (fail-closed) и не открывает профиль в уже запущенном Chrome с чужим прокси или регионом. Kill-Switch в watcher проверяет IP через тот же `proxy`.
 
 ---

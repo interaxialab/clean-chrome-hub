@@ -2093,6 +2093,121 @@ class TestV15ProxyPack(unittest.TestCase):
         self.assertEqual(src.count('build_proxy_launch_args('), 2)
 
 
+class TestV16BrowserFlavors(unittest.TestCase):
+    """V15-8: Chrome / Edge / Brave — конфиг, пути, имя процесса для Kill-Switch, Сейфы и метки."""
+
+    def tearDown(self):
+        from core import browsers
+        browsers.set_active_browser('chrome')
+
+    def test_v15_8_browser_flavors_config_and_watcher_exe(self):
+        import tempfile
+        import shutil
+        from unittest import mock
+        from core import browsers
+        from core import chrome_engine as ce
+
+        self.assertEqual(browsers.normalize_browser_key('EDGE'), 'edge')
+        self.assertEqual(browsers.normalize_browser_key('chromium'), 'chrome')  # не поддерживается (chrome.exe)
+        self.assertEqual(browsers.normalize_browser_key(None), 'chrome')
+        cfg = ce.sanitize_app_config({'browser_flavor': 'brave'})
+        self.assertEqual(cfg['browser_flavor'], 'brave')
+        self.assertEqual(ce.sanitize_app_config({'browser_flavor': 'x; rm'})['browser_flavor'], 'chrome')
+        self.assertEqual(ce.sanitize_app_config({})['browser_flavor'], 'chrome')
+        from core.backup_manager import PORTABLE_CONFIG_KEYS
+        self.assertIn('browser_flavor', PORTABLE_CONFIG_KEYS)
+
+        # Lock основного окна: у Chrome прежний путь, у Edge/Brave — свои
+        from core.constants import LOCK_ALL
+        self.assertEqual(browsers.lock_all_path('chrome'), LOCK_ALL)
+        self.assertEqual(len(set(browsers.all_lock_paths())), 3)
+
+        tmp = tempfile.mkdtemp()
+        try:
+            pf = os.path.join(tmp, 'PF')
+            lad = os.path.join(tmp, 'LAD')
+            brave_exe = os.path.join(lad, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe')
+            os.makedirs(os.path.dirname(brave_exe))
+            open(brave_exe, 'w').close()
+            env = {'ProgramFiles': pf, 'ProgramW6432': pf, 'ProgramFiles(x86)': pf, 'LOCALAPPDATA': lad}
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(browsers.find_browser_exe('brave'), brave_exe)
+                self.assertIsNone(browsers.find_browser_exe('edge'))
+                ud = browsers.browser_user_data_dir('brave')
+                self.assertTrue(ud.endswith(os.path.join('BraveSoftware', 'Brave-Browser', 'User Data')))
+                # Профили ищутся в User Data Brave
+                prof = os.path.join(ud, 'Profile 1')
+                os.makedirs(prof)
+                with open(os.path.join(prof, 'Preferences'), 'w', encoding='utf-8') as f:
+                    f.write('{"profile": {"name": "Brave 1"}}')
+                rows = ce.load_profiles(ud)
+                self.assertEqual([r['dir'] for r in rows], ['Profile 1'])
+
+            # Kill-Switch закрывает процессы именно активного браузера
+            browsers.set_active_browser('edge')
+            with mock.patch.object(ce.subprocess, 'run') as run:
+                ce.kill_all_chrome_processes()
+            self.assertIn('msedge.exe', run.call_args[0][0])
+            with mock.patch.object(ce, 'get_chrome_pids', return_value=[]) as gp:
+                ce.get_running_chrome_pids(exclude_iso=True)
+            self.assertEqual(gp.call_args[1]['exe_name'], 'msedge.exe')
+        finally:
+            browsers.set_active_browser('chrome')
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        # Watcher берёт имя процесса из пути exe и отбрасывает мусор
+        src = ce.WATCHER_SOURCE
+        compile(src, 'watcher', 'exec')
+        lines = src.splitlines()
+        i = next(n for n, ln in enumerate(lines) if ln.startswith('BROWSER_EXE = os.path.basename'))
+        snippet = chr(10).join(lines[i:i + 3])
+        for exe, want in (('C:/X/msedge.exe', 'msedge.exe'), ('C:/X/Brave.EXE', 'brave.exe'),
+                          ("C:/X/a' or 1=1.exe", 'chrome.exe'), ('', 'chrome.exe')):
+            ns = {'os': os, 're': __import__('re'), 'chrome_exe': exe}
+            exec(snippet, ns)
+            self.assertEqual(ns['BROWSER_EXE'], want, exe)
+        self.assertNotIn("'/IM', 'chrome.exe'", src)
+
+    def test_v15_8_vault_remembers_browser_and_meta_namespaced(self):
+        import tempfile
+        import shutil
+        from unittest import mock
+        from core import browsers
+        from core import vault_trash
+        import hub
+
+        tmp = tempfile.mkdtemp()
+        try:
+            row = vault_trash.create_vault_profile(tmp, 'Edge Vault', patch_prefs_fn=lambda p, region=None: p, browser='edge')
+            self.assertEqual(row['browser'], 'edge')
+            listed = vault_trash.list_vault_profiles(tmp)
+            self.assertEqual(listed[0]['browser'], 'edge')
+            legacy = vault_trash.load_vault_index(tmp)
+            for v in legacy.values():
+                v.pop('browser', None)
+            vault_trash.save_vault_index(tmp, legacy)
+            self.assertEqual(vault_trash.list_vault_profiles(tmp)[0]['browser'], 'chrome')  # старые Сейфы — Chrome
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        app = hub.HubApp.__new__(hub.HubApp)
+        app.cfg = {'profile_meta': {'Profile 1': {'color': 'red', 'note': 'chrome'}}}
+        browsers.set_active_browser('edge')
+        try:
+            self.assertEqual(app._get_profile_meta('Profile 1')['note'], '')  # метка Chrome не «прилипает» к Edge
+            with mock.patch.object(hub, 'save_app_config'), mock.patch.object(hub.HubApp, 'refresh_list'):
+                app._set_profile_meta('Profile 1', note='edge')
+                app._set_profile_meta('vault:vault_abcd1234', note='v')
+            self.assertEqual(app.cfg['profile_meta']['edge:Profile 1']['note'], 'edge')
+            self.assertEqual(app.cfg['profile_meta']['Profile 1']['note'], 'chrome')
+            self.assertIn('vault:vault_abcd1234', app.cfg['profile_meta'])
+            self.assertEqual(app._row_browser({'is_vault': True, 'browser': 'brave'}), 'brave')
+            self.assertEqual(app._row_browser({'dir': 'Profile 1'}), 'edge')
+            self.assertEqual(app._row_exe_name({'is_vault': True}), 'chrome.exe')
+        finally:
+            browsers.set_active_browser('chrome')
+
+
 class TestV15ProfileShortcuts(unittest.TestCase):
     """v1.5: V15-5 — ярлыки профилей на Рабочем столе и ключ --profile (CLI + IPC)."""
 

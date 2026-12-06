@@ -13,6 +13,12 @@ import uuid
 from ctypes import wintypes
 
 from core.ai_guard import DEFAULT_AI_GUARD_APPS, normalize_guard_apps
+from core.browsers import (
+    all_lock_paths,
+    browser_exe_name,
+    find_browser_exe,
+    normalize_browser_key,
+)
 from core.constants import (
     BLOCKED_AI_COUNTRIES,
     CHROME_CANDIDATES,
@@ -233,7 +239,7 @@ def get_iso_browser_pids(token='AI_Isolated_Session'):
     try:
         out = subprocess.check_output(
             ['powershell', '-NoProfile', '-Command',
-             f"Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | Where-Object {{ $_.CommandLine -like '*{safe_tok}*' -and $_.CommandLine -notlike '*--type=*' }} | Select-Object -ExpandProperty ProcessId"],
+             f"Get-CimInstance Win32_Process -Filter \"Name='{BROWSER_EXE}'\" | Where-Object {{ $_.CommandLine -like '*{safe_tok}*' -and $_.CommandLine -notlike '*--type=*' }} | Select-Object -ExpandProperty ProcessId"],
             stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW
         ).decode('utf-8', 'ignore')
         return {int(x) for x in out.split() if x.strip().isdigit()}
@@ -253,7 +259,7 @@ def has_visible_chrome(target_pids=None):
                     if pid.value in target_pids:
                         found.append(pid.value)
                 else:
-                    if get_exe(pid.value).lower().endswith('\\chrome.exe'):
+                    if get_exe(pid.value).lower().endswith('\\' + BROWSER_EXE):
                         found.append(pid.value)
         return True
     user32.EnumWindows(ENUM_CB(cb), 0)
@@ -312,23 +318,26 @@ def quick_check_ip(timeout=2, proxy=''):
 
 def kill_all_chrome():
     subprocess.run(
-        ['taskkill', '/F', '/IM', 'chrome.exe', '/T'],
+        ['taskkill', '/F', '/IM', BROWSER_EXE, '/T'],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW
     )
 
 def has_any_chrome_process():
     try:
         out = subprocess.check_output(
-            ['tasklist', '/FI', 'IMAGENAME eq chrome.exe', '/NH'],
+            ['tasklist', '/FI', f'IMAGENAME eq {BROWSER_EXE}', '/NH'],
             stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW
         ).decode('utf-8', 'ignore').lower()
-        return 'chrome.exe' in out
+        return BROWSER_EXE in out
     except Exception:
         return False
 
 def has_pending_update(chrome_exe_path):
     try:
-        return bool(chrome_exe_path and os.path.exists(os.path.join(os.path.dirname(chrome_exe_path), 'new_chrome.exe')))
+        app_dir = os.path.dirname(chrome_exe_path or '')
+        return bool(chrome_exe_path) and any(
+            os.path.exists(os.path.join(app_dir, n)) for n in ('new_' + BROWSER_EXE, 'new_chrome.exe')
+        )
     except Exception:
         return False
 
@@ -381,6 +390,10 @@ orig_geoid = job.get('orig_geoid')
 target_geoid = job.get('target_geoid')
 recovery_path = job.get('recovery_path', '')
 chrome_exe = job['chrome_exe']
+# V15-8: Chrome / Edge / Brave — имя процесса берём из пути exe (строгий белый список символов)
+BROWSER_EXE = os.path.basename(chrome_exe or '').lower()
+if not re.match(r'^[a-z0-9_.-]{1,40}\.exe$', BROWSER_EXE):
+    BROWSER_EXE = 'chrome.exe'
 clean_dir = job.get('clean_dir', '')
 watch_dir_token = job.get('watch_dir_token') or 'AI_Isolated_Session'
 chrome_args = job.get('chrome_args', [])
@@ -736,6 +749,7 @@ def sanitize_app_config(cfg, defaults=None):
         pm = {}
     out['profile_meta'] = {str(k): dict(v) for k, v in pm.items() if isinstance(v, dict)}
     out['ai_guard_apps'] = normalize_guard_apps(out.get('ai_guard_apps'))
+    out['browser_flavor'] = normalize_browser_key(out.get('browser_flavor'))
     return out
 
 
@@ -755,6 +769,7 @@ def load_app_config(config_path=CONFIG_PATH):
         'block_speech_api': True,
         'seasonal_theme': True,
         'mask_ip_ui': False,
+        'browser_flavor': 'chrome',
         'profile_meta': {},
     }
     if not os.path.exists(config_path):
@@ -782,11 +797,9 @@ def save_app_config(cfg, config_path=CONFIG_PATH):
         pass
 
 
-def find_chrome():
-    for p in CHROME_CANDIDATES:
-        if p and os.path.exists(p):
-            return p
-    return None
+def find_chrome(browser=None):
+    """exe активного браузера (Chrome / Edge / Brave, V15-8) или указанного browser."""
+    return find_browser_exe(browser)
 
 
 def get_chrome_version(chrome_exe, local_state_data=None):
@@ -803,7 +816,9 @@ def has_pending_chrome_update(chrome_exe=None):
     exe = chrome_exe or find_chrome()
     if not exe:
         return False
-    return os.path.exists(os.path.join(os.path.dirname(exe), 'new_chrome.exe'))
+    app_dir = os.path.dirname(exe)
+    names = {'new_' + os.path.basename(exe).lower(), 'new_chrome.exe'}
+    return any(os.path.exists(os.path.join(app_dir, n)) for n in names)
 
 
 _CACHED_CHROME_UA = None
@@ -894,7 +909,7 @@ def read_active_pid_locks(temp_dir=TEMP_DIR):
 
 
 def any_watcher_alive():
-    if any(lock_alive(p) for p in (LOCK_ALL, LEGACY_LOCK_ALL)):
+    if any(lock_alive(p) for p in all_lock_paths() + [LEGACY_LOCK_ALL]):
         return True
     return bool(read_active_pid_locks())
 
@@ -902,7 +917,11 @@ def any_watcher_alive():
 def collect_tz_status_snapshot(home_tz=''):
     """Чистая функция сбора статуса пояса ОС и активных watcher'ов (вызывается в фоновом потоке)."""
     tz = get_current_tz()
-    meta_all = read_lock_info(LOCK_ALL)
+    meta_all = None
+    for lp in all_lock_paths():
+        meta_all = read_lock_info(lp)
+        if meta_all:
+            break
     pid_metas = read_active_pid_locks()
     meta_pid = pid_metas[0] if pid_metas else None
     leg_all = lock_alive(LEGACY_LOCK_ALL)
@@ -952,14 +971,15 @@ def set_tz(tz_name):
     subprocess.run(['tzutil', '/s', tz_name], creationflags=0x08000000)
 
 
-def get_running_chrome_pids(exclude_iso=True, match_token=None):
-    """Мгновенный поиск процессов chrome.exe через нативный Win32 (< 3 мс, без PowerShell)."""
+def get_running_chrome_pids(exclude_iso=True, match_token=None, exe_name=None):
+    """Мгновенный поиск процессов браузера (по умолчанию активного) через нативный Win32 (< 3 мс)."""
+    exe = exe_name or browser_exe_name()
     try:
         if match_token:
-            return get_chrome_pids(include_substrings=(match_token,))
+            return get_chrome_pids(include_substrings=(match_token,), exe_name=exe)
         if exclude_iso:
-            return get_chrome_pids(exclude_substrings=('ai_isolated_session', 'cleanchromehub\\vaults'))
-        return get_chrome_pids()
+            return get_chrome_pids(exclude_substrings=('ai_isolated_session', 'cleanchromehub\\vaults'), exe_name=exe)
+        return get_chrome_pids(exe_name=exe)
     except Exception:
         return []
 
@@ -974,9 +994,10 @@ def kill_pids(pids):
     time.sleep(1.5)
 
 
-def kill_all_chrome_processes():
+def kill_all_chrome_processes(exe_name=None):
+    """Закрывает все процессы активного браузера (Kill-Switch / перезапуск под новый регион)."""
     subprocess.run(
-        ['taskkill', '/F', '/IM', 'chrome.exe', '/T'],
+        ['taskkill', '/F', '/IM', exe_name or browser_exe_name(), '/T'],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000
     )
 

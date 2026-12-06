@@ -144,12 +144,12 @@ def get_process_cmdline(pid):
         _K32.CloseHandle(h)
 
 
-def get_chrome_pids(exclude_substrings=None, include_substrings=None, main_browser_only=False):
-    """Фильтрует запущенные chrome.exe без запуска PowerShell (< 3 мс)."""
+def get_chrome_pids(exclude_substrings=None, include_substrings=None, main_browser_only=False, exe_name='chrome.exe'):
+    """Фильтрует запущенные процессы браузера (chrome.exe / msedge.exe / brave.exe) без PowerShell (< 3 мс)."""
     excl = tuple(s.lower() for s in (exclude_substrings or ()) if s)
     incl = tuple(s.lower() for s in (include_substrings or ()) if s)
     out = []
-    for pid in list_pids_by_name('chrome.exe'):
+    for pid in list_pids_by_name(exe_name or 'chrome.exe'):
         cmd_l = (get_process_cmdline(pid) or '').lower()
         if main_browser_only and '--type=' in cmd_l:
             continue
