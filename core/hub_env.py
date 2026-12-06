@@ -1,0 +1,273 @@
+"""Общее пространство имён Хаба (V15-1): stdlib, tkinter и все реэкспорты из core/*.
+
+hub.py и миксины (core/ui_dialogs.py, core/ui_hub_main.py, core/hub_launch.py) делают
+`from core.hub_env import *`, поэтому код методов не менялся при разделении hub.py.
+__all__ включает и имена с подчёркиванием (hub._parse_cf_trace и т.п. — обратная совместимость)."""
+
+import ctypes
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import webbrowser
+from tkinter import filedialog, messagebox, ttk
+
+# Каталог приложения (корень проекта, где лежит hub.py)
+APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# Реэкспорт всех публичных констант и функций из core/ (100% обратная совместимость)
+from core.browsers import (
+    BROWSER_ORDER,
+    all_lock_paths,
+    browser_exe_name,
+    browser_name,
+    browser_user_data_dir,
+    find_browser_exe,
+    get_active_browser,
+    lock_all_path,
+    normalize_browser_key,
+    profile_meta_key,
+    set_active_browser,
+)
+from core.auth_proxy import LocalAuthProxyForwarder, decrypt_proxy_auth, encrypt_proxy_auth
+from core.ai_guard import (
+    AIAppGuard,
+    DEFAULT_AI_GUARD_APPS,
+    is_protected_process,
+    normalize_guard_apps,
+    sanitize_exe_name,
+)
+from core.backup_manager import (
+    backup_profile_to_zip,
+    export_settings_json,
+    import_settings_json,
+    restore_profile_from_zip,
+)
+from core.chrome_engine import (
+    WATCHER_SOURCE,
+    _atomic_write_json,
+    build_chrome_hardening_args,
+    build_region_config,
+    clean_profile_dir,
+    collect_tz_status_snapshot,
+    consume_kill_event,
+    country_code_to_chrome_id,
+    create_new_profile_dir,
+    find_chrome,
+    get_chrome_user_agent,
+    get_chrome_version,
+    get_country_display_name,
+    get_current_tz,
+    get_running_chrome_pids,
+    harden_user_data,
+    has_pending_chrome_update,
+    kill_all_chrome_processes,
+    kill_pids,
+    launch_conflict,
+    list_profile_dirs,
+    list_windows_timezones,
+    load_app_config,
+    load_profiles,
+    lock_alive,
+    make_pid_lock_path,
+    next_free_profile_dir,
+    normalize_proxy_url,
+    parse_proxy_spec,
+    build_proxy_launch_args,
+    parse_windows_proxy_settings,
+    patch_prefs_dict,
+    pid_alive,
+    pid_lock_glob,
+    proxy_conflict,
+    proxy_dns_leak_warning,
+    read_active_pid_locks,
+    read_lock_info,
+    resolve_launch_region,
+    sanitize_app_config,
+    resolve_windows_tz,
+    save_app_config,
+    set_tz,
+    write_watcher,
+    any_watcher_alive,
+)
+from core.constants import (
+    APP_VERSION,
+    BACKUP_DIR,
+    BLOCKED_AI_COUNTRIES,
+    BLOCKED_TERMS_KEYWORDS,
+    CHROME_CANDIDATES,
+    CONFIG_DIR,
+    CONFIG_PATH,
+    COUNTRY_PROFILES,
+    DEFAULT_DOH_TEMPLATE,
+    DEFAULT_SAFE_COUNTRY,
+    EEA_RESTRICTED_COUNTRIES,
+    EVENT_LOG_PATH,
+    GEO_HARDEN_DISABLE_FEATURES,
+    GITHUB_LATEST_RELEASE_API,
+    GITHUB_REPO,
+    GLIC_DISABLE,
+    GLIC_FEATURES,
+    IANA_TO_WINDOWS_TZ,
+    ICON_PATH,
+    IPC_SIGNAL_PATH,
+    ISO_DIR,
+    KILL_EVENT_PATH,
+    KNOWN_CURRENCIES,
+    LEGACY_LOCK_ALL,
+    LEGACY_LOCK_PID,
+    LOCK_ALL,
+    LOCK_PID,
+    MANUAL_REGION_CHOICES,
+    PROFILE_COLORS,
+    PROFILE_COLOR_ORDER,
+    PROFILE_SOFT_DIRS,
+    PROFILE_SOFT_FILES,
+    PROFILE_TRACE_DIRS,
+    PROFILE_TRACE_FILES,
+    RECOVERY_PATH,
+    SEASONAL_THEME_END_DATE,
+    SHIELD_BACKUP_PATH,
+    TELEGRAM_CHAT_URL,
+    TELEGRAM_TOPIC_URL,
+    TEMP_DIR,
+    THEME,
+    TRASH_DIR,
+    USER_DATA_DIR,
+    VAULTS_DIR,
+    WATCH_PY,
+)
+from core.event_log import EventLog, anonymize_text, build_anonymous_support_report
+from core.ip_checker import (
+    _classify_google_region,
+    _curl_request,
+    _google_terms_matches_country,
+    _has_geo_block_redirect,
+    _is_cf_challenge,
+    _parse_cf_trace,
+    _parse_google_one_country,
+    _parse_google_one_currency,
+    _parse_google_search_captcha,
+    _parse_google_terms_country,
+    _parse_youtube_gl,
+    _short_terms_code,
+    _valid_ip_str,
+    analyze_geo_consensus,
+    check_ip_and_ai_services,
+    check_proxy_geo,
+    detect_provider_heuristic,
+    mask_ip_address,
+    parse_cf_warp,
+    quick_check_ip,
+    quick_check_ip_timed,
+    summarize_proxy_probe,
+)
+from core.privacy_shield import (
+    apply_user_shield,
+    get_autostart_status,
+    inspect_profile_privacy,
+    restore_user_shield,
+    run_leak_audit,
+    set_autostart_enabled,
+)
+from core.ui_oled import (
+    OLED_TAG_COLORS,
+    OLED_TOKENS,
+    LatencyHistory,
+    LatencySparkline,
+    OledButton,
+    OledDotPill,
+    ProfileListView,
+    ShieldRing,
+    configure_oled_ttk_styles,
+    enable_hidpi,
+    make_oled_menu,
+    resolve_fonts,
+)
+from core.ui_seasonal import (
+    SnowField,
+    SnowOverlay,
+    draw_snowflake,
+    seasonal_theme_available,
+    seasonal_theme_enabled,
+)
+from core.updater import (
+    UPDATE_ALLOWED_EXTS,
+    UPDATE_MAX_UNCOMPRESSED_BYTES,
+    _sha256_file,
+    apply_update_from_zip,
+    check_github_update,
+    download_and_apply_update,
+    parse_semver,
+)
+from core.vault_trash import (
+    create_vault_profile,
+    delete_trash_item_permanently,
+    list_trash_items,
+    list_vault_profiles,
+    move_profile_to_trash,
+    purge_expired_trash,
+    restore_trash_item,
+)
+from core.win_net import (
+    VPNGatewayServer,
+    close_doh_sessions,
+    detect_vpn_clients,
+    get_best_vpn_adapter,
+    read_windows_system_proxy,
+    launch_vpn_client,
+    list_vpn_adapters,
+    open_windows_vpn_settings,
+)
+from core.win_proc import (
+    SingleInstanceGuard,
+    activate_existing_window,
+    consume_ipc_signal,
+    get_chrome_pids,
+    write_ipc_signal,
+)
+from core.win_system import (
+    Win32TrayIcon,
+    build_profile_shortcut_spec,
+    create_profile_desktop_shortcut,
+    is_valid_profile_key,
+    clear_recovery_state,
+    country_to_win_geoid,
+    geoid_to_country,
+    get_user_geoid,
+    recover_after_crash,
+    set_user_geoid,
+    write_recovery_state,
+)
+
+
+def apply_oled_titlebar(win):
+    if os.path.exists(ICON_PATH):
+        try:
+            win.iconbitmap(ICON_PATH)
+        except Exception:
+            pass
+    if sys.platform != 'win32':
+        return
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        if not hwnd:
+            hwnd = win.winfo_id()
+        dwm = ctypes.windll.dwmapi
+        val_dark = ctypes.c_int(1)
+        for attr in (20, 19):
+            dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val_dark), ctypes.sizeof(val_dark))
+        cap_color = ctypes.c_int(0x00000000)
+        dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(cap_color), ctypes.sizeof(cap_color))
+        brd_color = ctypes.c_int(0x002C1F1A)
+        dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(brd_color), ctypes.sizeof(brd_color))
+    except Exception:
+        pass
+
+
+__all__ = [n for n in list(globals()) if not n.startswith('__')]

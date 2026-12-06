@@ -16,7 +16,7 @@
 
 ```text
 Чистый хром/
-├── hub.py                  # Главный UI-контроллер (HubApp), меню, диалоги + реэкспорт из core/
+├── hub.py                  # HubApp: состояние, профили, прокси, трей/IPC + реэкспорт из core/ (V15-1: окно — в миксинах ниже)
 ├── core/
 │   ├── __init__.py
 │   ├── constants.py        # APP_VERSION='1.5.0', SEASONAL_THEME_END_DATE (2027-03-01), пути, COUNTRY_PROFILES, IANA_TO_WINDOWS_TZ, THEME, GITHUB_REPO
@@ -31,6 +31,11 @@
 │   ├── win_proc.py         # Нативный Win32 поиск chrome.exe (< 10 мс без PowerShell), SingleInstanceGuard + IPC
 │   ├── ai_guard.py         # Win32 CreateToolhelp32Snapshot сторож настольных AI-программ
 │   ├── auth_proxy.py       # V15-2: LocalAuthProxyForwarder на 127.0.0.1 (http/https: Proxy-Authorization, socks5: RFC 1929 + ATYP=3), пароль только в DPAPI (proxy_auth_dpapi), не в командной строке Chrome/curl и не в экспорте (strip_proxy_secrets)
+│   ├── hub_env.py          # V15-1: общее пространство имён окна (stdlib, tkinter, все core/*); hub.py и миксины делают `from core.hub_env import *`
+│   ├── ui_hub_main.py      # V15-1: HubMainUIMixin — _build_ui, меню «Опции ▾»/очистки, статус IP, отчёт, слои защиты
+│   ├── ui_dialogs.py       # V15-1: HubDialogsMixin — все модальные окна (метки/прокси, аудит, Guard, Корзина, бэкапы, журнал, справка)
+│   ├── hub_launch.py       # V15-1: HubLaunchMixin — запуск профилей/Сейфов/изолированной сессии, watcher, очистка
+│   ├── guide_content.py    # V15-1: build_guide_sections() — текст встроенного руководства
 │   ├── browsers.py         # V15-8: Chrome / Edge / Brave — exe, User Data, имя процесса, lock_all_path, profile_meta_key ('edge:Profile 1'); Ungoogled Chromium не поддержан (тот же chrome.exe)
 │   ├── privacy_shield.py   # Read-only аудит утечек (IPv6, DNS egress, профиль, ОС) + обратимый HKCU user-щит (без UAC)
 │   ├── vault_trash.py      # Изолированные Сейфы (--user-data-dir) и обратимая 30-дневная Корзина
@@ -62,7 +67,7 @@
 
 1. **Ноль внешних Python-зависимостей.** Только стандартная библиотека Python 3.10+, Win32 `ctypes` и встроенные утилиты Windows (`curl.exe`, `tzutil`, `taskkill`, `powershell`, `iexpress.exe`).
 2. **Приватные `ctypes.WinDLL(...)` экземпляры.** Если задаёте `argtypes`/`restype` на Win32-функциях в новом модуле `core/`, создавайте `ctypes.WinDLL('kernel32')`, а не мутируйте глобальный `ctypes.windll.kernel32` (иначе сломаются другие модули).
-3. **Модульность.** Новую логику кладите в соответствующий `core/*.py` (сборщик и установщик подхватывают новые `core/*.py` автоматически); `hub.py` хранит только UI и реэкспорты.
+3. **Модульность.** Новую логику кладите в соответствующий `core/*.py` (сборщик и установщик подхватывают новые `core/*.py` автоматически); `hub.py` хранит состояние HubApp и реэкспорты; новые окна — в `core/ui_dialogs.py`, главное окно — в `core/ui_hub_main.py`, новые импорты для них — в `core/hub_env.py`.
 4. **Кодировки и переносы строк:** `.bat` — строго **CRLF (`\r\n`, UTF-8 без BOM)**; `.ps1` с кириллицей — **UTF-8 с BOM** (для PowerShell 5.1).
 5. **Безопасность тестов:** никогда не трогать реальные профили Chrome, реестр Windows, Рабочий стол и часовой пояс ОС — только `tempfile.mkdtemp()` и `-SkipSystemHooks`.
 6. **Не закрывать рабочий Chrome пользователя** при перезапуске Хаба — останавливать только `hub.py`.

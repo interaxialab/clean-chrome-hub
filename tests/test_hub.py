@@ -8,6 +8,18 @@ import zipfile
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HUB_PATH = os.path.join(PROJECT_DIR, 'hub.py')
+# V15-1: код окна Хаба разделён на hub.py и миксины в core/
+HUB_UI_PATHS = [HUB_PATH] + [
+    os.path.join(PROJECT_DIR, 'core', n) for n in ('ui_dialogs.py', 'ui_hub_main.py', 'hub_launch.py')
+]
+
+
+def read_hub_ui_sources():
+    out = []
+    for p in HUB_UI_PATHS:
+        with open(p, 'r', encoding='utf-8') as f:
+            out.append(f.read())
+    return (chr(10) * 2).join(out)
 
 spec = importlib.util.spec_from_file_location('hub', HUB_PATH)
 hub = importlib.util.module_from_spec(spec)
@@ -918,8 +930,7 @@ class TestAuditFixesV141(unittest.TestCase):
 
     # --- UI
     def test_modal_dialogs_use_oled_buttons(self):
-        with open(HUB_PATH, 'r', encoding='utf-8') as f:
-            src = f.read()
+        src = read_hub_ui_sources()
         # Единственный допустимый tk.Button — цветные свотчи меток (динамический bg)
         self.assertEqual(src.count('tk.Button('), 1)
 
@@ -2086,11 +2097,58 @@ class TestV15ProxyPack(unittest.TestCase):
         s4 = ce.build_proxy_launch_args('socks4://127.0.0.1:1080')
         self.assertFalse(any(x.startswith('--host-resolver-rules') for x in s4))
 
-        with open(HUB_PATH, 'r', encoding='utf-8') as f:
-            src = f.read()
+        src = read_hub_ui_sources()
         # Все запуски Chrome с прокси идут через единый построитель флагов
         self.assertNotIn("f'--proxy-server=", src)
         self.assertEqual(src.count('build_proxy_launch_args('), 2)
+
+
+class TestV16HubSplit(unittest.TestCase):
+    """V15-1: hub.py разделён на миксины; поведение и реэкспорты сохранены."""
+
+    def test_v15_1_hub_modular_dialogs_and_guide(self):
+        import builtins
+        import importlib
+        import symtable
+        from core.guide_content import build_guide_sections
+        from core.hub_launch import HubLaunchMixin
+        from core.ui_dialogs import HubDialogsMixin
+        from core.ui_hub_main import HubMainUIMixin
+
+        with open(HUB_PATH, 'r', encoding='utf-8') as f:
+            self.assertLess(len(f.read().splitlines()), 1800)
+        for mixin in (HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
+            self.assertTrue(issubclass(hub.HubApp, mixin))
+        for name in ('show_guide', 'edit_profile_meta_dialog', '_build_ui', '_do_launch_selected', 'clean_selected'):
+            self.assertTrue(callable(getattr(hub.HubApp, name)), name)
+
+        sections = build_guide_sections()
+        self.assertGreaterEqual(len(sections), 5)
+        for title, parts in sections:
+            self.assertTrue(title)
+            self.assertTrue(parts)
+
+        # Реэкспорт для обратной совместимости (включая имена с подчёркиванием)
+        for name in ('_parse_cf_trace', 'harden_user_data', 'load_app_config', 'THEME', 'messagebox', 'apply_oled_titlebar'):
+            self.assertTrue(hasattr(hub, name), name)
+
+        # Каждое глобальное имя в вынесенных модулях действительно существует (NameError при открытии окна)
+        missing = {}
+        for modname in ('core.ui_dialogs', 'core.ui_hub_main', 'core.hub_launch', 'core.guide_content', 'core.hub_env'):
+            mod = importlib.import_module(modname)
+            with open(mod.__file__, encoding='utf-8') as f:
+                table = symtable.symtable(f.read(), mod.__file__, 'exec')
+
+            def walk(t):
+                for sym in t.get_symbols():
+                    if sym.is_referenced() and (sym.is_global() or t.get_type() == 'module'):
+                        n = sym.get_name()
+                        if not hasattr(mod, n) and not hasattr(builtins, n):
+                            missing.setdefault(modname, set()).add(n)
+                for ch in t.get_children():
+                    walk(ch)
+            walk(table)
+        self.assertEqual(missing, {})
 
 
 class TestV16AuthProxy(unittest.TestCase):
