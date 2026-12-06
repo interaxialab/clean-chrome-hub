@@ -13,7 +13,7 @@ PROTECTED_PROCESSES = frozenset({
     'system', 'registry', 'smss.exe', 'csrss.exe', 'wininit.exe', 'services.exe',
     'lsass.exe', 'winlogon.exe', 'svchost.exe', 'dwm.exe', 'explorer.exe',
     'taskmgr.exe', 'cmd.exe', 'powershell.exe', 'conhost.exe', 'ctfmon.exe',
-    'python.exe', 'pythonw.exe', 'chrome.exe', 'msedge.exe',
+    'python.exe', 'pythonw.exe', 'chrome.exe', 'msedge.exe', 'brave.exe',
     # VPN-клиенты и службы туннелей
     'wireguard.exe', 'amneziavpn.exe', 'amneziawg.exe', 'hiddify.exe',
     'v2rayn.exe', 'v2ray.exe', 'xray.exe', 'sing-box.exe', 'clash.exe',

@@ -7,6 +7,8 @@ import sys
 import time
 import uuid
 
+from core.browsers import normalize_browser_key
+
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 TRASH_RETENTION_DAYS = 30
 TRASH_QUOTA_BYTES = 10 * 1024 * 1024 * 1024  # 10 GiB
@@ -69,7 +71,7 @@ def save_vault_index(vaults_root, index_dict):
     os.replace(tmp, idx_path)
 
 
-def create_vault_profile(vaults_root, display_name, patch_prefs_fn, harden_fn=None, region=None, chrome_exe=None):
+def create_vault_profile(vaults_root, display_name, patch_prefs_fn, harden_fn=None, region=None, chrome_exe=None, browser='chrome'):
     """Создаёт полностью изолированный Сейф-профиль с отдельным --user-data-dir."""
     os.makedirs(vaults_root, exist_ok=True)
     clean_name = (display_name or '').strip() or 'Сейф'
@@ -91,6 +93,7 @@ def create_vault_profile(vaults_root, display_name, patch_prefs_fn, harden_fn=No
         'id': vid,
         'name': clean_name,
         'created_ts': time.time(),
+        'browser': browser or 'chrome',  # V15-8: Сейф открывается тем браузером, в котором создан
     }
     save_vault_index(vaults_root, idx)
     return {
@@ -101,6 +104,7 @@ def create_vault_profile(vaults_root, display_name, patch_prefs_fn, harden_fn=No
         'email': '(Сейф — без аккаунта)',
         'name': clean_name,
         'is_vault': True,
+        'browser': browser or 'chrome',
     }
 
 
@@ -149,6 +153,7 @@ def list_vault_profiles(vaults_root):
             'email': email or '(Сейф — без аккаунта)',
             'name': name,
             'is_vault': True,
+            'browser': normalize_browser_key(meta.get('browser')),
         })
     return rows
 
@@ -162,6 +167,7 @@ def move_profile_to_trash(
     email='',
     vaults_root=None,
     quota_bytes=TRASH_QUOTA_BYTES,
+    browser=None,
 ):
     """Безопасно переносит профиль или Сейф в обратимую Корзину (30 дней, отказ на симлинки/junction)."""
     if not source_path or not os.path.isdir(source_path):
@@ -203,6 +209,7 @@ def move_profile_to_trash(
         'size_bytes': src_size,
         'deleted_ts': now,
         'expires_ts': now + TRASH_RETENTION_DAYS * 86400,
+        'browser': normalize_browser_key(browser),
     }
     with open(os.path.join(item_dir, 'meta.json'), 'w', encoding='utf-8') as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
@@ -270,7 +277,10 @@ def restore_trash_item(trash_root, item_id, vaults_root=None):
     if meta.get('kind') == 'vault' and vaults_root:
         idx = load_vault_index(vaults_root)
         vid = meta['original_key']
-        idx[vid] = {'id': vid, 'name': meta.get('name', vid), 'created_ts': time.time()}
+        idx[vid] = {
+            'id': vid, 'name': meta.get('name', vid), 'created_ts': time.time(),
+            'browser': normalize_browser_key(meta.get('browser')),
+        }
         save_vault_index(vaults_root, idx)
 
     shutil.rmtree(idir, ignore_errors=True)

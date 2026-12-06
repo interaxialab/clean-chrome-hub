@@ -34,6 +34,19 @@ if APP_DIR not in sys.path:
     sys.path.insert(0, APP_DIR)
 
 # Реэкспорт всех публичных констант и функций из core/ (100% обратная совместимость)
+from core.browsers import (
+    BROWSER_ORDER,
+    all_lock_paths,
+    browser_exe_name,
+    browser_name,
+    browser_user_data_dir,
+    find_browser_exe,
+    get_active_browser,
+    lock_all_path,
+    normalize_browser_key,
+    profile_meta_key,
+    set_active_browser,
+)
 from core.ai_guard import (
     AIAppGuard,
     DEFAULT_AI_GUARD_APPS,
@@ -282,6 +295,10 @@ class HubApp:
 
         self.cfg = load_app_config()
         self.event_log = EventLog(EVENT_LOG_PATH)
+        # V15-8: активный браузер (Chrome / Edge / Brave); если выбранный не установлен — Chrome
+        want_browser = set_active_browser(self.cfg.get('browser_flavor'))
+        if not find_browser_exe(want_browser) and find_browser_exe('chrome'):
+            set_active_browser('chrome')
         self.event_log.record('hub', f'Старт Хаба v.{APP_VERSION}')
         # Аварийный откат пояса/GeoID после неожиданного выключения ПК
         self._crash_recovery = recover_after_crash(RECOVERY_PATH, watcher_alive_fn=any_watcher_alive)
@@ -320,6 +337,7 @@ class HubApp:
         self.ai_guard_var = tk.BooleanVar(value=bool(self.cfg.get('ai_guard_enabled', False)))
         self.doh_var = tk.BooleanVar(value=bool(self.cfg.get('chrome_doh', True)))
         self.speech_block_var = tk.BooleanVar(value=bool(self.cfg.get('block_speech_api', True)))
+        self.browser_var = tk.StringVar(value=get_active_browser())
         self.mask_ip_var = tk.BooleanVar(value=bool(self.cfg.get('mask_ip_ui', False)))
         self.autostart_var = tk.BooleanVar(value=bool(get_autostart_status().get('enabled', False)))
         # Новогодняя тема: переключатель в «Опции ▾», сама гаснет с SEASONAL_THEME_END_DATE
@@ -398,7 +416,7 @@ class HubApp:
             self.root.after(600, lambda k=key_mem: self._launch_profile_by_key(k))
 
     def _load_all_profiles(self):
-        return load_profiles(USER_DATA_DIR) + list_vault_profiles(VAULTS_DIR)
+        return load_profiles(browser_user_data_dir()) + list_vault_profiles(VAULTS_DIR)
 
     def _init_home_tz(self):
         changed = False
@@ -427,7 +445,7 @@ class HubApp:
     def _get_home_tz(self):
         if self.cfg.get('home_tz'):
             return self.cfg['home_tz']
-        for meta in [read_lock_info(LOCK_ALL)] + read_active_pid_locks():
+        for meta in [read_lock_info(p) for p in all_lock_paths()] + read_active_pid_locks():
             if meta and meta.get('orig_tz'):
                 return meta['orig_tz']
         cur = get_current_tz()
@@ -979,6 +997,17 @@ class HubApp:
                 command=self._on_seasonal_toggled,
                 selectcolor=THEME['accent'],
             )
+        br_menu = make_oled_menu(menu, self.fonts, OLED_TOKENS)
+        for bkey in BROWSER_ORDER:
+            installed = bool(find_browser_exe(bkey))
+            br_menu.add_radiobutton(
+                label=browser_name(bkey) + ('' if installed else '  (не установлен)'),
+                variable=self.browser_var, value=bkey,
+                command=lambda k=bkey: self._switch_browser(k),
+                state='normal' if installed else 'disabled',
+                selectcolor=THEME['accent'],
+            )
+        menu.add_cascade(label=f'Браузер: {browser_name()}', menu=br_menu)
         menu.add_separator()
         menu.add_command(label='Аудит утечек и User-Щит (без UAC)...', command=self.show_leak_audit_dialog)
         menu.add_command(label='Журнал событий и диагностика...', command=self.show_event_log_dialog)
@@ -1037,7 +1066,7 @@ class HubApp:
 
     def _get_profile_meta(self, pdir):
         all_meta = self.cfg.get('profile_meta') or {}
-        m = all_meta.get(pdir)
+        m = all_meta.get(profile_meta_key(pdir))
         if not isinstance(m, dict):
             return {'color': 'none', 'note': '', 'home_country': '', 'proxy_url': '', 'pinned': False}
         color = m.get('color', 'none')
@@ -1062,8 +1091,9 @@ class HubApp:
             new_hc = ''
         new_px = cur['proxy_url'] if proxy_url is None else (proxy_url or '').strip()
         new_pin = cur['pinned'] if pinned is None else bool(pinned)
+        meta_key = profile_meta_key(pdir)
         if new_color == 'none' and not new_note and not new_hc and not new_px and not new_pin:
-            all_meta.pop(pdir, None)
+            all_meta.pop(meta_key, None)
         else:
             entry = {'color': new_color, 'note': new_note}
             if new_hc:
@@ -1072,7 +1102,7 @@ class HubApp:
                 entry['proxy_url'] = new_px
             if new_pin:
                 entry['pinned'] = True
-            all_meta[pdir] = entry
+            all_meta[meta_key] = entry
         save_app_config(self.cfg)
         self.refresh_list(select_dir=pdir)
 
@@ -1129,7 +1159,8 @@ class HubApp:
         active_cc = (self.ip_state or {}).get('ipinfo_country', '')
         self.listbox.set_items(self.filtered, self._get_profile_meta, select_dir=keep_dir, active_country=active_cc)
         if hasattr(self, 'count_lbl'):
-            self.count_lbl.config(text=f"Профилей: {len(self.filtered)} / {len(self.profiles)}")
+            br_note = '' if get_active_browser() == 'chrome' else f"  ·  {browser_name()}"
+            self.count_lbl.config(text=f"Профилей: {len(self.filtered)} / {len(self.profiles)}{br_note}")
 
     def _on_listbox_right_click(self, event, row=None):
         target = row or self._selected_profile()
@@ -1198,7 +1229,7 @@ class HubApp:
         return selected
 
     def add_account_dialog(self):
-        next_dir = next_free_profile_dir(USER_DATA_DIR)
+        next_dir = next_free_profile_dir(browser_user_data_dir())
         dlg = tk.Toplevel(self.root)
         dlg.title('Добавить Google-аккаунт (профиль или Сейф Chrome)')
         dlg.geometry('540x430')
@@ -1267,12 +1298,12 @@ class HubApp:
                         VAULTS_DIR, display_name,
                         patch_prefs_fn=patch_prefs_dict,
                         harden_fn=harden_user_data,
-                        region=reg, chrome_exe=chrome_exe,
+                        region=reg, chrome_exe=chrome_exe, browser=get_active_browser(),
                     )
                 else:
                     new_row = create_new_profile_dir(
                         display_name,
-                        user_data_dir=USER_DATA_DIR,
+                        user_data_dir=browser_user_data_dir(),
                         region=reg,
                         update_local_state=not chrome_running,
                     )
@@ -1490,6 +1521,30 @@ class HubApp:
                 if len(out) >= limit:
                     break
         return out
+
+    def _row_browser(self, row):
+        """Браузер строки: Сейф помнит свой, обычные профили — активный браузер Хаба."""
+        if row and row.get('is_vault'):
+            return normalize_browser_key(row.get('browser'))
+        return get_active_browser()
+
+    def _row_exe_name(self, row):
+        return browser_exe_name(self._row_browser(row))
+
+    def _switch_browser(self, key):
+        """V15-8: переключение активного браузера (Chrome / Edge / Brave) для обычных профилей."""
+        key = normalize_browser_key(key)
+        if key == get_active_browser():
+            return
+        if not find_browser_exe(key):
+            self.browser_var.set(get_active_browser())
+            messagebox.showerror('Браузер', f'{browser_name(key)} не найден на этом компьютере.')
+            return
+        set_active_browser(key)
+        self.cfg['browser_flavor'] = key
+        save_app_config(self.cfg)
+        self.event_log.record('browser', f'Активный браузер: {browser_name(key)}')
+        self.reload_profiles()
 
     def _quick_launch_from_tray(self, pdir):
         self._launch_profile_by_key(pdir)
@@ -1952,7 +2007,7 @@ class HubApp:
             messagebox.showwarning('Защита Default', 'Основной системный профиль Default нельзя удалять в Корзину.')
             return
         is_vault = bool(target.get('is_vault'))
-        src_path = target['user_data_dir'] if is_vault else os.path.join(USER_DATA_DIR, target['dir'])
+        src_path = target['user_data_dir'] if is_vault else os.path.join(browser_user_data_dir(), target['dir'])
         kind = 'vault' if is_vault else 'chrome_profile'
         orig_key = target['vault_id'] if is_vault else target['dir']
 
@@ -1977,7 +2032,10 @@ class HubApp:
             return
 
         def _kill_and_move():
-            pids = get_running_chrome_pids(match_token=target['vault_id']) if is_vault else get_running_chrome_pids(exclude_iso=True)
+            pids = (
+                get_running_chrome_pids(match_token=target['vault_id'], exe_name=self._row_exe_name(target))
+                if is_vault else get_running_chrome_pids(exclude_iso=True)
+            )
             if pids:
                 kill_pids(pids)
 
@@ -1985,7 +2043,8 @@ class HubApp:
             try:
                 move_profile_to_trash(
                     TRASH_DIR, src_path, kind=kind, original_key=orig_key,
-                    display_name=target['name'], email=target['email'], vaults_root=VAULTS_DIR
+                    display_name=target['name'], email=target['email'], vaults_root=VAULTS_DIR,
+                    browser=self._row_browser(target),
                 )
                 self.reload_profiles()
                 messagebox.showinfo('Перемещено в Корзину', f"Профиль «{target['name']}» перемещён в Корзину (хранится 30 дней).")
@@ -2394,7 +2453,7 @@ class HubApp:
         warp_note = f"ВКЛ ({st.get('cf_warp_raw')})" if st.get('cf_warp') else 'выкл'
         lines = [
             f'=== ЧИСТЫЙ ХРОМ v.{APP_VERSION} — СВОДКА ПО IP, GOOGLE И AI ===',
-            f"Google Chrome:       v.{chrome_ver}{chrome_upd_note}",
+            f"{browser_name() + ':':<21}v.{chrome_ver}{chrome_upd_note}",
             f"Внешний IPv4:        {disp_ip}",
             f"Внешний IPv6:        {(self._disp_ip(st.get('ipv6_ip')) + ' (' + (st.get('ipv6_country') or '?') + ')' + (' — УТЕЧКА мимо VPN' if st.get('ipv6_leak') else '')) if st.get('ipv6_exposed') else 'не светится'}",
             f"База (консенсус):    {base_cc} — {st['country_name']} ({st['city']})",
@@ -2583,7 +2642,7 @@ class HubApp:
     def show_leak_audit_dialog(self):
         row = self._selected_profile()
         is_vault = bool(row and row.get('is_vault'))
-        ud_dir = row['user_data_dir'] if is_vault else USER_DATA_DIR
+        ud_dir = row['user_data_dir'] if is_vault else browser_user_data_dir()
         p_dir = 'Default' if (is_vault or not row) else row['dir']
         reg, _ = self._resolve_target_region()
 
@@ -2803,7 +2862,7 @@ class HubApp:
             try:
                 res = backup_profile_to_zip(
                     target, meta, dest,
-                    chrome_user_data_dir=USER_DATA_DIR,
+                    chrome_user_data_dir=browser_user_data_dir(),
                     app_version=APP_VERSION,
                     encrypt=do_enc,
                 )
@@ -3315,12 +3374,12 @@ class HubApp:
         # Каждый Сейф/изолированная сессия получает СВОЙ lock: пояс/GeoID возвращаются,
         # только когда закрыт последний браузер Хаба (glob-шаблон проверяется в момент выхода).
         pid_peers = [pid_lock_glob(), LOCK_PID, LEGACY_LOCK_PID]
+        # Пояс/GeoID возвращаются только когда закрыт последний браузер Хаба (Chrome, Edge, Brave, Сейфы)
+        peer_locks = all_lock_paths() + [LEGACY_LOCK_ALL] + pid_peers
         if mode == 'all':
-            my_lock = LOCK_ALL
-            peer_locks = pid_peers
+            my_lock = lock_all_path()
         else:
             my_lock = make_pid_lock_path(token)
-            peer_locks = [LOCK_ALL, LEGACY_LOCK_ALL] + pid_peers
         exp_cc = (expected_country or (self.ip_state or {}).get('ipinfo_country') or reg['country'] or '').strip().upper()
         job_path = os.path.join(TEMP_DIR, f'clean_chrome_job_{mode}_{int(time.time() * 1000)}.json')
         job = {
@@ -3412,9 +3471,9 @@ class HubApp:
 
         if not self._confirm_ip_if_bad(st, proxy_geo=active_proxy_geo):
             return
-        chrome_exe = find_chrome()
+        chrome_exe = find_chrome(self._row_browser(row))
         if not chrome_exe:
-            messagebox.showerror('Ошибка', 'chrome.exe не найден!')
+            messagebox.showerror('Ошибка', f'{browser_name(self._row_browser(row))} не найден на этом компьютере.')
             return
 
         reg, _ = self._resolve_target_region(st, proxy_geo=active_proxy_geo)
@@ -3468,14 +3527,14 @@ class HubApp:
                 if not self._confirm_proxy_restart(row, same_vault[0], effective_proxy, reg['country'], reason=conflict_reason):
                     return
                 self._run_kill_async(
-                    lambda: kill_pids(get_running_chrome_pids(exclude_iso=False, match_token=vault_token)),
+                    lambda: kill_pids(get_running_chrome_pids(exclude_iso=False, match_token=vault_token, exe_name=self._row_exe_name(row))),
                     lambda: self._finish_launch_vault(row, reg, chrome_exe, args, cur_ip, vault_token, effective_proxy, expected_country=expected_country),
                 )
                 return
             self._finish_launch_vault(row, reg, chrome_exe, args, cur_ip, vault_token, effective_proxy, expected_country=expected_country)
             return
 
-        active_meta = read_lock_info(LOCK_ALL)
+        active_meta = read_lock_info(lock_all_path())
         if active_meta:
             active_ip = active_meta.get('expected_ip') or ''
             if self.kill_switch_var.get() and active_ip and cur_ip and cur_ip != active_ip:
@@ -3499,7 +3558,7 @@ class HubApp:
             def after_conflict_kill():
                 self._set_launch_buttons_state(False)
                 self._relaunch_when_lock_free(
-                    LOCK_ALL, lambda: self._do_launch_selected(row, st, cur_ip, start_url=start_url, proxy_geo=active_proxy_geo)
+                    lock_all_path(), lambda: self._do_launch_selected(row, st, cur_ip, start_url=start_url, proxy_geo=active_proxy_geo)
                 )
             self._run_kill_async(lambda: kill_pids(get_running_chrome_pids(exclude_iso=True)), after_conflict_kill)
             return
@@ -3555,7 +3614,7 @@ class HubApp:
 
     def _finish_launch_regular(self, reg, chrome_exe, args, cur_ip, effective_proxy, expected_country=''):
         orig_tz, orig_geo, target_geo = self._apply_region_os_state(reg)
-        harden_user_data(chrome_exe, USER_DATA_DIR, region=reg, doh_enabled=bool(self.doh_var.get()))
+        harden_user_data(chrome_exe, browser_user_data_dir(), region=reg, doh_enabled=bool(self.doh_var.get()))
         self._spawn_watcher(
             'all', orig_tz, reg, chrome_exe, '', args, cur_ip,
             orig_geoid=orig_geo, target_geoid=target_geo, proxy=effective_proxy,
@@ -3621,7 +3680,7 @@ class HubApp:
             return
         chrome_exe = find_chrome()
         if not chrome_exe:
-            messagebox.showerror('Ошибка', 'chrome.exe не найден!')
+            messagebox.showerror('Ошибка', f'{browser_name()} не найден на этом компьютере.')
             return
 
         reg, _ = self._resolve_target_region(st)
@@ -3776,7 +3835,7 @@ class HubApp:
         reg, is_fb = self._resolve_target_region()
         is_vault = bool(row.get('is_vault'))
         vault_tok = row.get('vault_id') or row['dir']
-        running = get_running_chrome_pids(match_token=vault_tok) if is_vault else get_running_chrome_pids(exclude_iso=True)
+        running = get_running_chrome_pids(match_token=vault_tok, exe_name=self._row_exe_name(row)) if is_vault else get_running_chrome_pids(exclude_iso=True)
         is_soft = (mode == 'soft')
         scope_desc = f"один {'Сейф' if is_vault else 'профиль'} — {row['dir']} ({row['email']})"
         body = self._build_clean_warning_text(mode, scope_desc, bool(running), reg, is_fallback=is_fb)
@@ -3804,19 +3863,19 @@ class HubApp:
 
         def worker():
             try:
-                pids = get_running_chrome_pids(match_token=vault_tok) if is_vault else get_running_chrome_pids(exclude_iso=True)
+                pids = get_running_chrome_pids(match_token=vault_tok, exe_name=self._row_exe_name(row)) if is_vault else get_running_chrome_pids(exclude_iso=True)
                 if pids:
                     kill_pids(pids)
                 if is_vault:
                     pdir = os.path.join(row['user_data_dir'], 'Default')
                     removed, failed = clean_profile_dir(pdir, mode=mode)
-                    chrome_exe = find_chrome()
+                    chrome_exe = find_chrome(self._row_browser(row))
                     harden_user_data(chrome_exe, row['user_data_dir'], target_profile='Default', region=reg)
                 else:
-                    pdir = os.path.join(USER_DATA_DIR, row['dir'])
+                    pdir = os.path.join(browser_user_data_dir(), row['dir'])
                     removed, failed = clean_profile_dir(pdir, mode=mode)
                     chrome_exe = find_chrome()
-                    harden_user_data(chrome_exe, USER_DATA_DIR, target_profile=row['dir'], region=reg)
+                    harden_user_data(chrome_exe, browser_user_data_dir(), target_profile=row['dir'], region=reg)
                 res = (True, removed, failed, '')
             except Exception as e:
                 res = (False, 0, 0, str(e))
@@ -3840,7 +3899,7 @@ class HubApp:
         )
 
     def clean_all_profiles(self, mode='full'):
-        dirs = list_profile_dirs(USER_DATA_DIR)
+        dirs = list_profile_dirs(browser_user_data_dir())
         has_iso = os.path.isdir(os.path.join(ISO_DIR, 'Default'))
         if not dirs and not has_iso:
             messagebox.showinfo('Нет профилей', 'Папки профилей Chrome не найдены.')
@@ -3882,12 +3941,12 @@ class HubApp:
                 total_failed = 0
                 cleaned_count = 0
                 for dname in dirs:
-                    r, f = clean_profile_dir(os.path.join(USER_DATA_DIR, dname), mode=mode)
+                    r, f = clean_profile_dir(os.path.join(browser_user_data_dir(), dname), mode=mode)
                     total_removed += r
                     total_failed += f
                     cleaned_count += 1
                 chrome_exe = find_chrome()
-                harden_user_data(chrome_exe, USER_DATA_DIR, target_profile=None, region=reg)
+                harden_user_data(chrome_exe, browser_user_data_dir(), target_profile=None, region=reg)
                 if has_iso:
                     r, f = clean_profile_dir(os.path.join(ISO_DIR, 'Default'), mode=mode)
                     total_removed += r
