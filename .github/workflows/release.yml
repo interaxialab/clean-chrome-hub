@@ -70,10 +70,23 @@ jobs:
           $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToUpper()
           $exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToUpper()
           $bt = [char]96
+          # Описание изменений — раздел «## Новое в v.X.Y.Z» из README.md (до следующего «## »);
+          # его же показывает окно обновления Хаба. Без раздела релиз не публикуется.
+          $readme = Get-Content README.md -Encoding utf8
+          $head = "## Новое в v.$($env:VER)"
+          $start = [Array]::IndexOf($readme, $head)
+          if ($start -lt 0) { Write-Error "README.md: нет раздела '$head'"; exit 1 }
+          $changes = @()
+          for ($i = $start + 1; $i -lt $readme.Count; $i++) {
+            if ($readme[$i] -like '## *') { break }
+            $changes += $readme[$i]
+          }
+          $changes = ($changes -join "`n").Trim()
+          if (-not $changes) { Write-Error "README.md: раздел '$head' пуст"; exit 1 }
           $notes = @(
             "## Чистый хром v.$($env:VER)",
             '',
-            'Описание изменений будет добавлено к релизу отдельно.',
+            $changes,
             '',
             '## Контрольные суммы (SHA-256)',
             "- ${bt}CleanChrome_v$($env:VER)_Setup.exe${bt}: ${bt}$exeHash${bt}",
