@@ -270,4 +270,6 @@ def apply_oled_titlebar(win):
         pass
 
 
-__all__ = [n for n in list(globals()) if not n.startswith('__')]
+# filter+lambda, а не list comprehension: с Python 3.12 (PEP 709) переменная comprehension
+# попадает в таблицу символов модуля и ломает проверку имён в тестах
+__all__ = list(filter(lambda name: not name.startswith('__'), list(globals())))
