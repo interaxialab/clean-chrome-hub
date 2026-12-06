@@ -2151,6 +2151,56 @@ class TestV16HubSplit(unittest.TestCase):
         self.assertEqual(missing, {})
 
 
+class TestV161UpdateDialog(unittest.TestCase):
+    """v1.6.1: кнопка «Скачать и установить» не уходит за край окна обновления."""
+
+    def test_update_dialog_buttons_packed_before_notes(self):
+        import types
+        import tkinter as tk
+        from unittest import mock
+        from core import ui_dialogs
+
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('Tk дисплей недоступен в этом окружении')
+        root.withdraw()
+        created = []
+
+        class HiddenToplevel(tk.Toplevel):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self.withdraw()  # до первого цикла событий: окно не появляется на экране
+                created.append(self)
+
+            def grab_set(self):
+                pass
+
+        try:
+            fake = types.SimpleNamespace(root=root, exit_app=lambda: None)
+            info = {'latest_version': '9.9.9', 'tag': 'v9.9.9', 'notes': 'строка' + chr(10) * 200}
+            with mock.patch.object(tk, 'Toplevel', HiddenToplevel),                     mock.patch.object(ui_dialogs, 'apply_oled_titlebar', lambda _w: None):
+                ui_dialogs.HubDialogsMixin._show_update_dialog(fake, info)
+            self.assertEqual(len(created), 1)
+            dlg = created[0]
+            dlg.update_idletasks()
+            slaves = dlg.pack_slaves()
+            texts = [w for w in slaves if isinstance(w, tk.Text)]
+            self.assertEqual(len(texts), 1)
+            bars = [w for w in slaves if isinstance(w, tk.Frame) and w.winfo_children()]
+            self.assertTrue(bars)
+            bar = bars[0]
+            # панель с кнопками упакована к низу раньше поля описания — поле не может её вытеснить
+            self.assertEqual(bar.pack_info()['side'], 'bottom')
+            self.assertLess(slaves.index(bar), slaves.index(texts[0]))
+            # длинное описание не раздувает окно: всё помещается в стартовые 440 px
+            self.assertLessEqual(dlg.winfo_reqheight(), 440)
+            dlg.destroy()
+        finally:
+            root.update()
+            root.destroy()
+
+
 class TestV16AuthProxy(unittest.TestCase):
     """V15-2: прокси с логином/паролем — разбор, DPAPI, экспорт без пароля, анонимизация, форвардер."""
 

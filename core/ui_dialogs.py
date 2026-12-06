@@ -813,20 +813,22 @@ class HubDialogsMixin:
             bg=THEME['bg'], fg=THEME['muted'], font=('Segoe UI', 9), anchor='w'
         ).pack(fill='x', padx=16, pady=(0, 8))
 
+        # Кнопки и статус пакуются к низу ДО поля описания: иначе при масштабе Windows > 100%
+        # поле с expand=True забирает всю высоту и «Скачать и установить» уходит за край окна.
+        bar = tk.Frame(dlg, bg=THEME['bg'])
+        bar.pack(side='bottom', fill='x', padx=16, pady=(0, 14))
+
+        status_lbl = tk.Label(dlg, text='', bg=THEME['bg'], fg=THEME['warn'], font=('Segoe UI', 9), anchor='w')
+        status_lbl.pack(side='bottom', fill='x', padx=16, pady=(0, 6))
+
         txt = tk.Text(
-            dlg, bg=THEME['card'], fg=THEME['fg'], relief='flat', font=('Segoe UI', 9),
+            dlg, bg=THEME['card'], fg=THEME['fg'], relief='flat', font=('Segoe UI', 9), height=8,
             wrap='word', padx=12, pady=10, highlightbackground=THEME['border'], highlightthickness=1
         )
         txt.pack(fill='both', expand=True, padx=16, pady=(0, 10))
         notes = info.get('notes') or f"Релиз {info.get('tag', '')} готов к установке."
         txt.insert('1.0', notes)
         txt.config(state='disabled')
-
-        status_lbl = tk.Label(dlg, text='', bg=THEME['bg'], fg=THEME['warn'], font=('Segoe UI', 9), anchor='w')
-        status_lbl.pack(fill='x', padx=16, pady=(0, 6))
-
-        bar = tk.Frame(dlg, bg=THEME['bg'])
-        bar.pack(fill='x', padx=16, pady=(0, 14))
 
         def start_update():
             upd_btn.config(state='disabled')
