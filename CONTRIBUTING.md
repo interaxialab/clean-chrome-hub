@@ -57,7 +57,7 @@ python build_release.py
 ## Правила для Pull Request
 
 1. **Ноль внешних Python-зависимостей** — только стандартная библиотека Python 3.10+ и Win32 API.
-2. **Все тесты зелёные:** `python tests\test_hub.py` и GitHub Actions CI.
+2. **Все тесты зелёные:** `python tests\test_hub.py`, линтер `ruff check .` и GitHub Actions CI.
 3. **Никаких личных данных** в коде, тестах и скриншотах (никаких email, IP, токенов и путей с именем пользователя).
 4. **Окончания строк:** `.bat` — строго CRLF без BOM; `.ps1` с кириллицей — UTF-8 с BOM.
 5. **Не трогать реальные профили Chrome, реестр и часовой пояс ОС в тестах** — только `tempfile.mkdtemp()`.

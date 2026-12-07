@@ -21,7 +21,6 @@ from core.browsers import (
 )
 from core.constants import (
     BLOCKED_AI_COUNTRIES,
-    CHROME_CANDIDATES,
     CONFIG_PATH,
     COUNTRY_PROFILES,
     DEFAULT_DOH_TEMPLATE,
@@ -33,7 +32,6 @@ from core.constants import (
     KILL_EVENT_PATH,
     LEGACY_LOCK_ALL,
     LEGACY_LOCK_PID,
-    LOCK_ALL,
     LOCK_PID,
     PROFILE_SOFT_DIRS,
     PROFILE_SOFT_FILES,
