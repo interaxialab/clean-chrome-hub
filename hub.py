@@ -807,8 +807,8 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         if new_val and pre:
             messagebox.showinfo(
                 'AI Guard включён',
-                f"Защита настольных AI-программ включена.\n\n"
-                f"Уже открытые процессы НЕ закрыты, чтобы не потерять данные:\n• " + '\n• '.join(pre)
+                "Защита настольных AI-программ включена.\n\n"
+                "Уже открытые процессы НЕ закрыты, чтобы не потерять данные:\n• " + '\n• '.join(pre)
             )
 
     def _toggle_geo_sync(self):

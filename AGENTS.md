@@ -82,4 +82,5 @@
 
 1. `python -W default tests\test_hub.py` (0 ошибок, 0 `ResourceWarning`).
 2. `python build_release.py` (собирает ZIP + EXE и прогоняет `py_compile` + CRLF-проверку).
-3. Если менялись установщик/новые модули — проверить распаковку ZIP и `install.ps1 -SkipSystemHooks` во временную папку.
+3. `ruff check .` — линтер (правила pyflakes, настройки в `ruff.toml`). Он проверяется в CI; локально: `pip install ruff`. В само приложение ruff не входит.
+4. Если менялись установщик/новые модули — проверить распаковку ZIP и `install.ps1 -SkipSystemHooks` во временную папку.

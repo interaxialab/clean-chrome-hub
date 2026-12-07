@@ -11,7 +11,6 @@ class HubMainUIMixin:
         surface = THEME['surface']
         border = THEME['border']
         fg = THEME['fg']
-        fg_sec = THEME['fg_sec']
         muted = THEME['muted']
         accent = THEME['accent']
         f_ui = self.fonts['ui']

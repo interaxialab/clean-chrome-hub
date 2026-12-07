@@ -585,7 +585,7 @@ class TestCleanChromeHub(unittest.TestCase):
         self.assertEqual(merged['home_tz'], 'UTC')
         self.assertEqual(merged['profile_meta']['Profile 1']['home_country'], 'JP')
 
-        pdir = self._create_dummy_profile(self.tmp, name='Profile 4')
+        self._create_dummy_profile(self.tmp, name='Profile 4')
         zip_p = os.path.join(self.tmp, 'prof4.zip')
         res = backup_manager.backup_profile_to_zip(
             {'dir': 'Profile 4', 'name': 'TestAcc', 'email': 'acc@example.com'},
