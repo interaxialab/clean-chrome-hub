@@ -18,6 +18,10 @@
 Проверить опубликованный релиз так же, как это делает Хаб:
   python tools\\sign_release.py verify vX.Y.Z
 
+Проверить уже скачанные файлы без сети и без gh (для пользователей):
+  python tools\\sign_release.py verify-files <папка>
+  В папке должны лежать SHA256SUMS, SHA256SUMS.sig и скачанные .exe / .zip релиза.
+
 Нужны git и GitHub CLI (gh) с входом в аккаунт. Зависимостей Python нет."""
 
 import argparse
@@ -39,6 +43,7 @@ from core.updater import (  # noqa: E402
     UPDATE_SUMS_ASSET,
     parse_sha256sums,
     verify_release_manifest,
+    verify_sums_signature,
 )
 
 DEFAULT_KEY_PATH = os.environ.get('CLEANCHROME_SIGNING_KEY') or os.path.join(
@@ -195,6 +200,31 @@ def cmd_verify(args):
     print(f'Подпись {tag} верна. SHA-256 архива: {sha}')
 
 
+def cmd_verify_files(args):
+    folder = os.path.abspath(args.folder)
+    try:
+        with open(os.path.join(folder, UPDATE_SUMS_ASSET), 'rb') as f:
+            sums_bytes = f.read()
+        with open(os.path.join(folder, UPDATE_SIG_ASSET), 'rb') as f:
+            sig_bytes = f.read()
+    except FileNotFoundError as e:
+        raise SignError(f'В папке нет файла {os.path.basename(e.filename)}: {folder}') from None
+    sums = verify_sums_signature(sums_bytes, sig_bytes)
+    print('Подпись SHA256SUMS верна (ключ разработчика «Чистого хрома»).')
+    checked = 0
+    for name, sha in sorted(sums.items()):
+        path = os.path.join(folder, name)
+        if not os.path.exists(path):
+            print(f'{name}: не скачан — пропущен')
+            continue
+        if _sha256(path) != sha:
+            raise SignError(f'{name}: SHA-256 НЕ совпадает с подписанным списком — файл подменён или повреждён!')
+        print(f'{name}: подлинный (SHA-256 совпадает с подписанным списком)')
+        checked += 1
+    if not checked:
+        raise SignError('В папке нет ни одного файла релиза из SHA256SUMS.')
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description='Подпись релиза «Чистого хрома» (Ed25519).')
     ap.add_argument('--key', default=DEFAULT_KEY_PATH, help=f'путь к закрытому ключу (по умолчанию {DEFAULT_KEY_PATH})')
@@ -205,9 +235,12 @@ def main(argv=None):
     p_sign.add_argument('--no-publish', action='store_true', help='только подписать, оставить черновиком')
     p_verify = sub.add_parser('verify', help='проверить подпись опубликованного релиза')
     p_verify.add_argument('tag')
+    p_files = sub.add_parser('verify-files', help='проверить скачанные файлы релиза в папке (без сети)')
+    p_files.add_argument('folder')
     args = ap.parse_args(argv)
     try:
-        {'keygen': cmd_keygen, 'sign': cmd_sign, 'verify': cmd_verify}[args.command](args)
+        commands = {'keygen': cmd_keygen, 'sign': cmd_sign, 'verify': cmd_verify, 'verify-files': cmd_verify_files}
+        commands[args.command](args)
     except (SignError, RuntimeError) as e:
         print(f'Ошибка: {e}', file=sys.stderr)
         return 1

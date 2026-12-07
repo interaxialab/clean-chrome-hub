@@ -282,11 +282,10 @@ def trusted_update_keys(pubkeys=None):
     return keys
 
 
-def verify_release_manifest(sums_bytes, sig_bytes, zip_name, current_version=APP_VERSION, pubkeys=None):
-    """Проверяет подпись SHA256SUMS и возвращает SHA-256 архива zip_name из подписанного списка.
+def verify_sums_signature(sums_bytes, sig_bytes, pubkeys=None):
+    """Проверяет подпись SHA256SUMS ключами из сборки и возвращает {имя файла: SHA-256}.
 
-    Fail-closed: без ключа, без подписи, с неверной подписью, без архива в списке или с версией
-    не новее текущей (защита от отката на старый подписанный релиз) — исключение RuntimeError."""
+    Fail-closed: без ключа, без подписи или с неверной подписью — RuntimeError."""
     keys = trusted_update_keys(pubkeys)
     if not keys:
         raise RuntimeError(
@@ -303,9 +302,17 @@ def verify_release_manifest(sums_bytes, sig_bytes, zip_name, current_version=APP
             'Обновление отменено.'
         )
     try:
-        sums = parse_sha256sums(sums_bytes.decode('utf-8'))
+        return parse_sha256sums(sums_bytes.decode('utf-8'))
     except UnicodeDecodeError:
         raise RuntimeError('Файл SHA256SUMS релиза повреждён.') from None
+
+
+def verify_release_manifest(sums_bytes, sig_bytes, zip_name, current_version=APP_VERSION, pubkeys=None):
+    """Проверяет подпись SHA256SUMS и возвращает SHA-256 архива zip_name из подписанного списка.
+
+    Fail-closed: без ключа, без подписи, с неверной подписью, без архива в списке или с версией
+    не новее текущей (защита от отката на старый подписанный релиз) — исключение RuntimeError."""
+    sums = verify_sums_signature(sums_bytes, sig_bytes, pubkeys)
     m = _RELEASE_ZIP_RE.match(zip_name or '')
     if not m or zip_name not in sums:
         raise RuntimeError(f'Архив {zip_name or "(без имени)"} не указан в подписанном списке SHA256SUMS.')

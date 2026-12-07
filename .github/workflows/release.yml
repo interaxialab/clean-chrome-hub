@@ -98,7 +98,10 @@ jobs:
             '',
             '## Контрольные суммы (SHA-256)',
             "- ${bt}CleanChrome_v$($env:VER)_Setup.exe${bt}: ${bt}$exeHash${bt}",
-            "- ${bt}CleanChrome_v$($env:VER)_Setup.zip${bt}: ${bt}$zipHash${bt}"
+            "- ${bt}CleanChrome_v$($env:VER)_Setup.zip${bt}: ${bt}$zipHash${bt}",
+            '',
+            '## Проверка подлинности',
+            "Автообновление Хаба проверяет подпись разработчика само. Если скачиваете вручную, положите рядом с файлом ${bt}SHA256SUMS${bt} и ${bt}SHA256SUMS.sig${bt} и выполните в клоне репозитория ${bt}python tools\sign_release.py verify-files <папка>${bt}, либо ${bt}gh attestation verify <файл> -R $($env:GITHUB_REPOSITORY)${bt}."
           ) -join "`n"
           Set-Content -Path dist\RELEASE_NOTES.md -Value $notes -Encoding utf8
 
