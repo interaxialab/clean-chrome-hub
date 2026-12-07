@@ -22,7 +22,7 @@
 │   ├── constants.py        # APP_VERSION='1.7.0', SEASONAL_THEME_END_DATE (2027-03-01), пути, COUNTRY_PROFILES, IANA_TO_WINDOWS_TZ, THEME, GITHUB_REPO
 │   ├── chrome_engine.py    # Поиск Chrome, 3x WebRTC/DoH/TTS харденинг, патчинг, профили, normalize_proxy_url, build_proxy_launch_args (L3: --host-resolver-rules MAP * ~NOTFOUND с EXCLUDE хоста прокси — без него Chrome теряет сеть), parse_windows_proxy_settings (L1), proxy_dns_leak_warning, launch_conflict, resolve_launch_region, collect_tz_status_snapshot, WATCHER_SOURCE
 │   ├── ip_checker.py       # Параллельная проверка IP, check_proxy_geo, консенсус гео-баз (analyze_geo_consensus), эвристика провайдера, WARP, утечка IPv6 (analyze_ipv6_exposure), mask_ip_address, summarize_proxy_probe (кнопка «Проверить» прокси), Google Terms/One/валюты/YT/Search CAPTCHA и 6 AI (TTFB)
-│   ├── updater.py          # Защищённый автообновлятор GitHub Releases (SHA-256, Zip-Slip/Bomb, backup_prev откат)
+│   ├── updater.py          # Защищённый автообновлятор GitHub Releases (подпись Ed25519 SHA256SUMS, SHA-256, защита от отката, Zip-Slip/Bomb, backup_prev)
 │   ├── event_log.py        # Кольцевой JSONL журнал событий + anonymize_text + анонимный отчёт для чата/Issues
 │   ├── ui_oled.py          # Obsidian True OLED дизайн-система: токены, HiDPI, OledButton (Tab/Enter/Space), OledDotPill, ProfileListView, ShieldRing (кольцо 5 слоёв защиты), LatencySparkline (пульс сети)
 │   ├── ui_seasonal.py      # Новогодняя тема: SnowOverlay (снег поверх окна, сугробы, смахивание мышью, ≤24 FPS), гаснет сама с SEASONAL_THEME_END_DATE
@@ -74,7 +74,7 @@
 7. **Неприкосновенные данные Chrome:** никогда не удалять `Bookmarks`, `AccountBookmarks`, `Login Data`, `Login Data For Account`, `Web Data`, `History`, `Extensions`, `Sessions`.
 8. **Обязательное подтверждение опасных действий** (модальное окно с галочкой — сброс следов, удаление в Корзину).
 9. **Приватность:** никаких имён пользователей, email, IP, кук, токенов или паролей в репозитории и тестах.
-10. **Синхронность версий:** при релизе обновлять одновременно `core/constants.py` (`APP_VERSION`) и `VERSION`, затем запускать `python build_release.py`. Релиз публикует `release.yml` по тегу `vX.Y.Z` (тег обязан совпадать с `VERSION`).
+10. **Синхронность версий:** при релизе обновлять одновременно `core/constants.py` (`APP_VERSION`) и `VERSION`, затем запускать `python build_release.py`. По тегу `vX.Y.Z` (тег обязан совпадать с `VERSION`) `release.yml` собирает релиз и создаёт **черновик**. Публикует его только мейнтейнер командой `python tools\sign_release.py sign vX.Y.Z` на своём ПК: скрипт проверяет файлы и происхождение сборки, подписывает `SHA256SUMS` ключом Ed25519 и прикладывает `SHA256SUMS.sig`. Хаб ставит только обновления с верной подписью ключом из `UPDATE_SIGNING_PUBKEYS` (`core/constants.py`). Не публикуйте релиз в обход скрипта, не меняйте `UPDATE_SIGNING_PUBKEYS` без просьбы мейнтейнера и никогда не кладите закрытый ключ (`*.key`) в репозиторий.
 
 ---
 

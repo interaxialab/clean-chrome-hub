@@ -1,8 +1,10 @@
 name: Release
 
-# Публикует GitHub Release по тегу vX.Y.Z: тесты, сборка ZIP + EXE, SHA-256 в описании,
-# подпись происхождения сборки (build provenance). Автообновлятор Хаба берёт SHA-256
-# из поля digest ассета, которое GitHub заполняет сам.
+# По тегу vX.Y.Z: тесты, сборка ZIP + EXE, SHA256SUMS, подпись происхождения сборки
+# (build provenance) и ЧЕРНОВИК GitHub Release. Черновик не виден автообновлятору Хаба.
+# Дальше мейнтейнер на своём ПК запускает `python tools\sign_release.py sign vX.Y.Z`:
+# скрипт проверяет файлы черновика, подписывает SHA256SUMS ключом Ed25519 (SHA256SUMS.sig)
+# и публикует релиз. Хаб устанавливает только релизы с верной подписью.
 
 on:
   push:
@@ -113,10 +115,14 @@ jobs:
           $exe = "dist\CleanChrome_v$($env:VER)_Setup.exe"
           gh release view "$env:GITHUB_REF_NAME" --repo "$env:GITHUB_REPOSITORY" *> $null
           if ($LASTEXITCODE -eq 0) {
-            # Релиз уже создан вручную — заменяем файлы на собранные и подписанные в CI
+            # Релиз уже создан — заменяем файлы на собранные в CI. Старая подпись к новым
+            # файлам не подходит: удаляем её, релиз нужно заново подписать sign_release.py.
             gh release upload "$env:GITHUB_REF_NAME" $zip $exe dist\SHA256SUMS --clobber --repo "$env:GITHUB_REPOSITORY"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release delete-asset "$env:GITHUB_REF_NAME" SHA256SUMS.sig --yes --repo "$env:GITHUB_REPOSITORY" *> $null
+            $global:LASTEXITCODE = 0
           } else {
             gh release create "$env:GITHUB_REF_NAME" $zip $exe dist\SHA256SUMS --repo "$env:GITHUB_REPOSITORY" `
-              --title "Чистый хром v.$($env:VER)" --notes-file dist\RELEASE_NOTES.md --latest
+              --title "Чистый хром v.$($env:VER)" --notes-file dist\RELEASE_NOTES.md --draft
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

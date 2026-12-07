@@ -18,7 +18,7 @@ python hub.py
 python build_release.py
 ```
 
-Чтобы автообновлятор в вашем форке проверял релизы вашего репозитория, задайте переменную окружения `CLEAN_CHROME_GITHUB_REPO=your-user/your-fork` или измените значение по умолчанию в `core/constants.py`.
+Чтобы автообновлятор в вашем форке проверял релизы вашего репозитория, задайте переменную окружения `CLEAN_CHROME_GITHUB_REPO=your-user/your-fork` или измените значение по умолчанию в `core/constants.py`. Обновления подписываются ключом Ed25519: создайте свой ключ (`python tools\sign_release.py keygen`), замените `UPDATE_SIGNING_PUBKEYS` в `core/constants.py` на свой открытый ключ и после сборки релиза подписывайте его командой `python tools\sign_release.py sign vX.Y.Z`. Без этого автообновление в форке будет отклонять ваши релизы.
 
 ---
 
