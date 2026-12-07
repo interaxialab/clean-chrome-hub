@@ -297,9 +297,13 @@ class TestCleanChromeHub(unittest.TestCase):
 
         sha = hub._sha256_file(zip_p)
         with self.assertRaises(RuntimeError):
-            hub.apply_update_from_zip(zip_p, target_dir=target, expected_sha256='0' * 64)
+            hub.apply_update_from_zip(zip_p, target_dir=target, expected_sha256='0' * 64,
+                                      backup_dir=os.path.join(self.tmp, 'bk'))
 
-        self.assertTrue(hub.apply_update_from_zip(zip_p, target_dir=target, expected_sha256=sha))
+        # backup_dir — только во временной папке: значение по умолчанию (BACKUP_DIR) — настоящий
+        # бэкап установленного Хаба в %LOCALAPPDATA%, тест не должен его стирать.
+        self.assertTrue(hub.apply_update_from_zip(
+            zip_p, target_dir=target, expected_sha256=sha, backup_dir=os.path.join(self.tmp, 'bk')))
         with open(os.path.join(target, 'VERSION'), 'r', encoding='utf-8') as f:
             self.assertEqual(f.read().strip(), '1.0.1')
         self.assertTrue(os.path.exists(os.path.join(target, 'installer', 'install.ps1')))
@@ -3650,6 +3654,102 @@ class TestV18SignedUpdates(unittest.TestCase):
         self.assertFalse(sr._is_inside(drive + os.sep + os.path.join('keys', 'release.key'), PROJECT_DIR))
         self.assertTrue(sr._is_inside(os.path.join(PROJECT_DIR, 'a', 'b.key'), PROJECT_DIR))
 
+
+class TestV181KeyRecoveryAndManualCheck(unittest.TestCase):
+    """v1.8.1: резервный ключ подписи и офлайн-проверка скачанных файлов (только временные папки)."""
+
+    SEED = bytes(range(32))
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='cch_v181_')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _load_sign_release(self):
+        spec_s = importlib.util.spec_from_file_location('sign_release_t2', os.path.join(PROJECT_DIR, 'tools', 'sign_release.py'))
+        sr = importlib.util.module_from_spec(spec_s)
+        spec_s.loader.exec_module(sr)
+        return sr
+
+    def test_build_trusts_two_distinct_keys(self):
+        from core import updater
+        from core.constants import UPDATE_SIGNING_PUBKEYS
+        keys = updater.trusted_update_keys()
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(len(set(keys)), 2)
+        self.assertEqual(len(UPDATE_SIGNING_PUBKEYS), 2)
+
+    def test_any_trusted_key_is_enough(self):
+        from core import ed25519, updater
+        backup_seed = bytes(range(1, 33))
+        keys = (ed25519.public_key_from_seed(self.SEED).hex(), ed25519.public_key_from_seed(backup_seed).hex())
+        sums = f'{"a" * 64}  CleanChrome_v9.9.9_Setup.zip\n'.encode()
+        for seed in (self.SEED, backup_seed):
+            sig = ed25519.sign(seed, sums).hex().encode()
+            self.assertEqual(updater.verify_sums_signature(sums, sig, keys), {'CleanChrome_v9.9.9_Setup.zip': 'A' * 64})
+        stranger = ed25519.sign(bytes(range(2, 34)), sums).hex().encode()
+        with self.assertRaises(RuntimeError):
+            updater.verify_sums_signature(sums, stranger, keys)
+
+    def test_verify_files_accepts_genuine_and_rejects_tampered(self):
+        import contextlib
+        import io as _io
+        from unittest import mock
+        from core import ed25519, updater
+        sr = self._load_sign_release()
+        exe = os.path.join(self.tmp, 'CleanChrome_v9.9.9_Setup.exe')
+        with open(exe, 'wb') as f:
+            f.write(b'MZ' + b'x' * 100)
+        sums = (f'{sr._sha256(exe).lower()}  CleanChrome_v9.9.9_Setup.exe\n'
+                f'{"a" * 64}  CleanChrome_v9.9.9_Setup.zip\n').encode()
+        with open(os.path.join(self.tmp, 'SHA256SUMS'), 'wb') as f:
+            f.write(sums)
+        with open(os.path.join(self.tmp, 'SHA256SUMS.sig'), 'wb') as f:
+            f.write(ed25519.sign(self.SEED, sums).hex().encode() + b'\n')
+        keys = (ed25519.public_key_from_seed(self.SEED).hex(),)
+        out, err = _io.StringIO(), _io.StringIO()
+        with mock.patch.object(updater, 'UPDATE_SIGNING_PUBKEYS', keys), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(sr.main(['verify-files', self.tmp]), 0)  # zip не скачан — пропущен
+            with open(exe, 'ab') as f:
+                f.write(b'evil')
+            self.assertEqual(sr.main(['verify-files', self.tmp]), 1)  # подменённый exe
+            os.remove(os.path.join(self.tmp, 'SHA256SUMS.sig'))
+            self.assertEqual(sr.main(['verify-files', self.tmp]), 1)  # нет подписи
+        self.assertIn('подлинный', out.getvalue())
+        self.assertIn('НЕ совпадает', err.getvalue())
+        with contextlib.redirect_stderr(_io.StringIO()):  # настоящие ключи сборки не примут чужую подпись
+            with open(os.path.join(self.tmp, 'SHA256SUMS.sig'), 'wb') as f:
+                f.write(ed25519.sign(self.SEED, sums).hex().encode())
+            self.assertEqual(sr.main(['verify-files', self.tmp]), 1)
+
+    def test_docs_explain_manual_verification(self):
+        with open(os.path.join(PROJECT_DIR, 'README.md'), encoding='utf-8') as f:
+            readme = f.read()
+        self.assertIn('verify-files', readme)
+        self.assertIn('gh attestation verify', readme)
+        with open(os.path.join(PROJECT_DIR, '.github', 'workflows', 'release.yml'), encoding='utf-8') as f:
+            rel = f.read()
+        self.assertIn('Проверка подлинности', rel)
+        self.assertIn('verify-files', rel)
+
+
+class TestSuiteSafety(unittest.TestCase):
+    """Тесты не должны трогать настоящие данные пользователя (AGENTS.md)."""
+
+    def test_update_calls_in_tests_always_use_temp_backup_dir(self):
+        # apply_update_from_zip по умолчанию стирает и перезаписывает настоящий бэкап
+        # %LOCALAPPDATA%\CleanChromeHub\backup_prev — в тестах backup_dir обязателен.
+        import ast
+        with open(os.path.abspath(__file__), encoding='utf-8') as f:
+            tree = ast.parse(f.read())
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                 and getattr(n.func, 'attr', getattr(n.func, 'id', '')) == 'apply_update_from_zip']
+        self.assertGreater(len(calls), 3)
+        for call in calls:
+            self.assertIn('backup_dir', [k.arg for k in call.keywords],
+                          f'Строка {call.lineno}: apply_update_from_zip без backup_dir')
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
