@@ -3645,6 +3645,10 @@ class TestV18SignedUpdates(unittest.TestCase):
             self.assertEqual(sr.main(['--key', os.path.join(PROJECT_DIR, 'x.key'), 'keygen']), 1)
         self.assertFalse(os.path.exists(os.path.join(PROJECT_DIR, 'x.key')))
         self.assertEqual(sr.load_seed(key_path), seed)
+        # ключ на другом диске, чем репозиторий (как в CI): не «внутри», без ValueError
+        drive = 'Q:' if not PROJECT_DIR.upper().startswith('Q:') else 'R:'
+        self.assertFalse(sr._is_inside(drive + os.sep + os.path.join('keys', 'release.key'), PROJECT_DIR))
+        self.assertTrue(sr._is_inside(os.path.join(PROJECT_DIR, 'a', 'b.key'), PROJECT_DIR))
 
 
 if __name__ == '__main__':

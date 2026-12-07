@@ -71,9 +71,19 @@ def load_seed(path):
     return seed
 
 
+def _is_inside(path, folder):
+    """path лежит внутри folder (пути на разных дисках — не внутри, без ValueError)."""
+    path = os.path.normcase(os.path.realpath(path))
+    folder = os.path.normcase(os.path.realpath(folder))
+    try:
+        return os.path.commonpath([path, folder]) == folder
+    except ValueError:
+        return False
+
+
 def cmd_keygen(args):
     path = os.path.abspath(args.key)
-    if os.path.commonpath([path, ROOT]) == ROOT:
+    if _is_inside(path, ROOT):
         raise SignError('Закрытый ключ нельзя хранить внутри папки репозитория.')
     if os.path.exists(path):
         raise SignError(f'Ключ уже существует, перезапись запрещена: {path}')
