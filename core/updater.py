@@ -1,5 +1,11 @@
-"""Защищённый автообновлятор из GitHub Releases: SHA-256, защита от Zip-Slip / Zip-Bomb,
-allowlist расширений, компиляция всех .py (включая core/*.py) и автооткат через backup_prev."""
+"""Защищённый автообновлятор из GitHub Releases: подпись Ed25519 списка SHA256SUMS, SHA-256 архива,
+защита от отката версии, Zip-Slip / Zip-Bomb, allowlist расширений, компиляция всех .py
+(включая core/*.py) и автооткат через backup_prev.
+
+Цепочка доверия: мейнтейнер подписывает SHA256SUMS релиза закрытым ключом на своём ПК
+(tools/sign_release.py); Хаб проверяет подпись открытым ключом из UPDATE_SIGNING_PUBKEYS,
+берёт из подписанного списка SHA-256 архива и сверяет его со скачанным файлом. Поэтому
+подменённый релиз не установится даже при взломе GitHub-аккаунта или CDN."""
 
 import hashlib
 import json
@@ -10,12 +16,14 @@ import subprocess
 import tempfile
 import zipfile
 
+from core import ed25519
 from core.constants import (
     APP_DIR,
     APP_VERSION,
     BACKUP_DIR,
     GITHUB_LATEST_RELEASE_API,
     GITHUB_REPO,
+    UPDATE_SIGNING_PUBKEYS,
 )
 from core.ip_checker import _curl_request
 
@@ -41,6 +49,20 @@ def parse_semver(ver_str):
     while len(nums) < 3:
         nums.append(0)
     return tuple(nums)
+
+
+UPDATE_SUMS_ASSET = 'SHA256SUMS'
+UPDATE_SIG_ASSET = 'SHA256SUMS.sig'
+UPDATE_MANIFEST_MAX_BYTES = 64 * 1024
+_RELEASE_ZIP_RE = re.compile(r'^CleanChrome_v(\d+\.\d+\.\d+)_Setup\.zip$')
+_SUMS_LINE_RE = re.compile(r'^([0-9A-Fa-f]{64}) [ *](\S.*)$')
+
+
+def _asset_url(assets, name):
+    for a in assets or []:
+        if (a.get('name') or '') == name:
+            return a.get('browser_download_url') or ''
+    return ''
 
 
 def check_github_update(current_version=APP_VERSION, api_url=GITHUB_LATEST_RELEASE_API):
@@ -79,6 +101,8 @@ def check_github_update(current_version=APP_VERSION, api_url=GITHUB_LATEST_RELEA
                 break
 
     zip_url = (zip_asset or {}).get('browser_download_url') or ''
+    sums_url = _asset_url(assets, UPDATE_SUMS_ASSET)
+    sig_url = _asset_url(assets, UPDATE_SIG_ASSET)
     zip_name = (zip_asset or {}).get('name') or ''
     digest = ((zip_asset or {}).get('digest') or '').strip()
     expected_sha256 = digest.split(':', 1)[1].strip().upper() if digest.lower().startswith('sha256:') else ''
@@ -93,6 +117,8 @@ def check_github_update(current_version=APP_VERSION, api_url=GITHUB_LATEST_RELEA
         'zip_url': zip_url,
         'zip_name': zip_name,
         'expected_sha256': expected_sha256,
+        'sums_url': sums_url,
+        'sig_url': sig_url,
         'release_url': data.get('html_url') or f'https://github.com/{GITHUB_REPO}/releases/latest',
         'notes': (data.get('body') or '').strip(),
     }
@@ -215,6 +241,82 @@ def apply_update_from_zip(zip_path, target_dir=APP_DIR, expected_sha256='', back
         shutil.rmtree(stage, ignore_errors=True)
 
 
+def parse_sha256sums(text):
+    """Разбирает файл в формате sha256sum: {имя файла: SHA-256 в верхнем регистре}."""
+    sums = {}
+    for raw in (text or '').splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = _SUMS_LINE_RE.match(line)
+        if not m:
+            raise RuntimeError(f'Некорректная строка в SHA256SUMS: {line[:80]}')
+        name = m.group(2).strip()
+        if name in sums:
+            raise RuntimeError(f'Файл указан в SHA256SUMS дважды: {name}')
+        sums[name] = m.group(1).upper()
+    return sums
+
+
+def decode_signature(sig_bytes):
+    """SHA256SUMS.sig — подпись Ed25519 в hex (128 символов)."""
+    try:
+        text = bytes(sig_bytes or b'').decode('ascii').strip()
+        sig = bytes.fromhex(text)
+    except (UnicodeDecodeError, ValueError):
+        sig = b''
+    if len(sig) != ed25519.SIGNATURE_BYTES:
+        raise RuntimeError('Файл подписи обновления повреждён.')
+    return sig
+
+
+def trusted_update_keys(pubkeys=None):
+    keys = []
+    for k in (UPDATE_SIGNING_PUBKEYS if pubkeys is None else pubkeys):
+        try:
+            kb = bytes.fromhex((k or '').strip())
+        except ValueError:
+            continue
+        if len(kb) == ed25519.PUBLIC_KEY_BYTES:
+            keys.append(kb)
+    return keys
+
+
+def verify_release_manifest(sums_bytes, sig_bytes, zip_name, current_version=APP_VERSION, pubkeys=None):
+    """Проверяет подпись SHA256SUMS и возвращает SHA-256 архива zip_name из подписанного списка.
+
+    Fail-closed: без ключа, без подписи, с неверной подписью, без архива в списке или с версией
+    не новее текущей (защита от отката на старый подписанный релиз) — исключение RuntimeError."""
+    keys = trusted_update_keys(pubkeys)
+    if not keys:
+        raise RuntimeError(
+            'В этой сборке не задан ключ проверки подписи обновлений — автообновление отключено. '
+            'Скачайте релиз вручную со страницы GitHub.'
+        )
+    sums_bytes = bytes(sums_bytes or b'')
+    if not sums_bytes or len(sums_bytes) > UPDATE_MANIFEST_MAX_BYTES:
+        raise RuntimeError('Файл SHA256SUMS релиза пуст или слишком большой.')
+    sig = decode_signature(sig_bytes)
+    if not any(ed25519.verify(k, sums_bytes, sig) for k in keys):
+        raise RuntimeError(
+            'Подпись обновления не прошла проверку — файлы релиза могли быть подменены. '
+            'Обновление отменено.'
+        )
+    try:
+        sums = parse_sha256sums(sums_bytes.decode('utf-8'))
+    except UnicodeDecodeError:
+        raise RuntimeError('Файл SHA256SUMS релиза повреждён.') from None
+    m = _RELEASE_ZIP_RE.match(zip_name or '')
+    if not m or zip_name not in sums:
+        raise RuntimeError(f'Архив {zip_name or "(без имени)"} не указан в подписанном списке SHA256SUMS.')
+    if parse_semver(m.group(1)) <= parse_semver(current_version):
+        raise RuntimeError(
+            f'Подписанный архив v{m.group(1)} не новее установленной версии v{current_version} — '
+            'обновление отменено (защита от отката).'
+        )
+    return sums[zip_name]
+
+
 UPDATE_ALLOWED_URL_PREFIXES = (
     'https://github.com/',
     'https://objects.githubusercontent.com/',
@@ -223,24 +325,37 @@ UPDATE_ALLOWED_URL_PREFIXES = (
 _SHA256_HEX_RE = re.compile(r'^[0-9A-Fa-f]{64}$')
 
 
-def validate_update_info(update_info):
-    """Проверяет данные релиза перед скачиванием: только HTTPS-адрес GitHub и обязательный SHA-256.
+def _check_github_url(url, what):
+    if not url.startswith(UPDATE_ALLOWED_URL_PREFIXES):
+        raise RuntimeError(f'Отклонён адрес загрузки {what} (разрешён только HTTPS GitHub): {url}')
+    return url
 
-    Без контрольной суммы обновление не применяется (fail-closed): обновлённый hub.py
-    исполняется с правами пользователя, поэтому подмена архива = выполнение чужого кода."""
+
+def validate_update_info(update_info):
+    """Проверяет данные релиза перед скачиванием: HTTPS-адреса GitHub, подписанный SHA256SUMS.
+
+    Возвращает (zip_url, sums_url, sig_url, api_sha256). Без файлов подписи обновление не
+    применяется (fail-closed): обновлённый hub.py исполняется с правами пользователя, поэтому
+    подмена архива = выполнение чужого кода. api_sha256 (digest от GitHub) — дополнительная
+    сверка; главный источник SHA-256 — подписанный список."""
     info = update_info or {}
     zip_url = (info.get('zip_url') or '').strip()
     if not zip_url:
         raise RuntimeError('В релизе не найден ZIP-архив для обновления.')
-    if not zip_url.startswith(UPDATE_ALLOWED_URL_PREFIXES):
-        raise RuntimeError(f'Отклонён адрес загрузки обновления (разрешён только HTTPS GitHub): {zip_url}')
-    sha = (info.get('expected_sha256') or '').strip()
-    if not _SHA256_HEX_RE.match(sha):
+    _check_github_url(zip_url, 'обновления')
+    sums_url = (info.get('sums_url') or '').strip()
+    sig_url = (info.get('sig_url') or '').strip()
+    if not sums_url or not sig_url:
         raise RuntimeError(
-            'В релизе нет контрольной суммы SHA-256 архива — автообновление отменено из соображений '
-            'безопасности. Скачайте релиз вручную со страницы GitHub.'
+            'Релиз не подписан (нет SHA256SUMS или SHA256SUMS.sig) — автообновление отменено из '
+            'соображений безопасности. Скачайте релиз вручную со страницы GitHub.'
         )
-    return zip_url, sha.upper()
+    _check_github_url(sums_url, 'SHA256SUMS')
+    _check_github_url(sig_url, 'подписи')
+    api_sha = (info.get('expected_sha256') or '').strip()
+    if api_sha and not _SHA256_HEX_RE.match(api_sha):
+        raise RuntimeError('GitHub вернул некорректную контрольную сумму архива.')
+    return zip_url, sums_url, sig_url, api_sha.upper()
 
 
 def safe_asset_filename(name):
@@ -252,18 +367,42 @@ def safe_asset_filename(name):
     return base[:120]
 
 
-def download_and_apply_update(update_info, target_dir=APP_DIR):
-    zip_url, expected_sha = validate_update_info(update_info)
+def _curl_download(url, path, max_bytes, max_time=120):
+    res = subprocess.run(
+        ['curl.exe', '-f', '-L', '-s', '--proto', '=https', '--proto-redir', '=https',
+         '--max-time', str(max_time), '--max-filesize', str(max_bytes), '-o', path, url],
+        stderr=subprocess.PIPE,
+        creationflags=0x08000000,
+    )
+    return res.returncode == 0 and os.path.exists(path)
+
+
+def _read_small(path, max_bytes):
+    with open(path, 'rb') as f:
+        return f.read(max_bytes + 1)
+
+
+def download_and_apply_update(update_info, target_dir=APP_DIR, current_version=APP_VERSION):
+    zip_url, sums_url, sig_url, api_sha = validate_update_info(update_info)
+    zip_name = (update_info.get('zip_name') or '').strip()
     tmp_dir = tempfile.mkdtemp(prefix='cc_dl_')
     try:
-        zip_path = os.path.join(tmp_dir, safe_asset_filename(update_info.get('zip_name')))
-        res = subprocess.run(
-            ['curl.exe', '-f', '-L', '-s', '--proto', '=https', '--proto-redir', '=https',
-             '--max-time', '120', '--max-filesize', str(UPDATE_MAX_UNCOMPRESSED_BYTES), '-o', zip_path, zip_url],
-            stderr=subprocess.PIPE,
-            creationflags=0x08000000,
+        sums_path = os.path.join(tmp_dir, UPDATE_SUMS_ASSET)
+        sig_path = os.path.join(tmp_dir, UPDATE_SIG_ASSET)
+        for url, path in ((sums_url, sums_path), (sig_url, sig_path)):
+            if not _curl_download(url, path, UPDATE_MANIFEST_MAX_BYTES, max_time=30):
+                raise RuntimeError('Не удалось скачать подпись релиза с GitHub.')
+        expected_sha = verify_release_manifest(
+            _read_small(sums_path, UPDATE_MANIFEST_MAX_BYTES),
+            _read_small(sig_path, UPDATE_MANIFEST_MAX_BYTES),
+            zip_name,
+            current_version=current_version,
         )
-        if res.returncode != 0 or not os.path.exists(zip_path) or os.path.getsize(zip_path) < 1024:
+        if api_sha and api_sha != expected_sha:
+            raise RuntimeError('SHA-256 архива в подписанном списке и на GitHub не совпадают — обновление отменено.')
+
+        zip_path = os.path.join(tmp_dir, safe_asset_filename(zip_name))
+        if not _curl_download(zip_url, zip_path, UPDATE_MAX_UNCOMPRESSED_BYTES) or os.path.getsize(zip_path) < 1024:
             raise RuntimeError('Не удалось скачать архив обновления с GitHub.')
         apply_update_from_zip(
             zip_path,

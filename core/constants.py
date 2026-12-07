@@ -14,6 +14,12 @@ ICON_PATH = os.path.join(APP_DIR, 'icon.ico')
 SEASONAL_THEME_END_DATE = datetime.date(2027, 3, 1)
 GITHUB_REPO = os.environ.get('CLEAN_CHROME_GITHUB_REPO', 'interaxialab/clean-chrome-hub')
 GITHUB_LATEST_RELEASE_API = f'https://api.github.com/repos/{GITHUB_REPO}/releases/latest'
+# Открытые ключи Ed25519 (hex), которыми подписан SHA256SUMS релиза (tools/sign_release.py).
+# Автообновление ставит только релизы с верной подписью одним из этих ключей. В форке
+# создайте свой ключ (python tools\sign_release.py keygen) и замените значение здесь.
+UPDATE_SIGNING_PUBKEYS = (
+    '9a676975fbb371674bcafd68bc2a0514c58b754550a1ac7f20e4b7a92947afb1',
+)
 TELEGRAM_CHAT_URL = 'https://t.me/+73KogL_TiNg0NTYy'
 TELEGRAM_TOPIC_URL = 'https://t.me/c/5784026794/2'
 

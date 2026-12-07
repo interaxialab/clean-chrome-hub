@@ -791,10 +791,12 @@ class TestAuditFixesV141(unittest.TestCase):
     def test_updater_requires_sha256_and_https_github(self):
         from core import updater
         good = {'zip_url': 'https://github.com/o/r/releases/download/v1/CleanChrome_Setup.zip',
+                'sums_url': 'https://github.com/o/r/releases/download/v1/SHA256SUMS',
+                'sig_url': 'https://github.com/o/r/releases/download/v1/SHA256SUMS.sig',
                 'expected_sha256': 'a' * 64}
-        self.assertEqual(updater.validate_update_info(good)[1], 'A' * 64)
+        self.assertEqual(updater.validate_update_info(good)[3], 'A' * 64)
         for bad in (
-            dict(good, expected_sha256=''),
+            dict(good, sig_url=''),
             dict(good, expected_sha256='xyz'),
             dict(good, zip_url='http://github.com/o/r/x.zip'),
             dict(good, zip_url='https://evil.example/x.zip'),
@@ -2842,7 +2844,9 @@ class TestV15SecurityPack(unittest.TestCase):
             info = updater.check_github_update(current_version='1.0.0')
         self.assertTrue(info['update_available'])
         self.assertEqual(info['zip_name'], 'CleanChrome_v9.9.9_Setup.zip')
-        self.assertEqual(updater.validate_update_info(info)[1], 'A' * 64)
+        self.assertEqual(info['expected_sha256'], 'A' * 64)
+        with self.assertRaises(RuntimeError):  # без SHA256SUMS.sig автообновление не ставит релиз
+            updater.validate_update_info(info)
 
 
 class TestVisualsAndSeasonalTheme(unittest.TestCase):
@@ -3462,6 +3466,189 @@ class TestV17InboxPack(unittest.TestCase):
             rel = f.read()
         self.assertIn('SHA256SUMS', rel)
         self.assertEqual(rel.count('dist\\SHA256SUMS --'), 2)  # и при создании, и при обновлении релиза
+
+
+class TestV18SignedUpdates(unittest.TestCase):
+    """v1.8: подпись обновлений Ed25519 (SHA256SUMS + SHA256SUMS.sig) — без сети, реестра и реальных путей."""
+
+    # RFC 8032, раздел 7.1, тесты 1 и 2
+    RFC_VECTORS = (
+        ('9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
+         'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a', '',
+         'e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b'),
+        ('4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb',
+         '3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c', '72',
+         '92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00'),
+    )
+    SEED = bytes(range(32))
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='cch_v18_')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _signed(self, version='9.9.9', seed=None, extra=''):
+        from core import ed25519
+        seed = seed or self.SEED
+        sums = (f'{"b" * 64}  CleanChrome_v{version}_Setup.exe\n'
+                f'{"a" * 64}  CleanChrome_v{version}_Setup.zip\n{extra}').encode('utf-8')
+        sig = ed25519.sign(seed, sums).hex().encode('ascii') + b'\n'
+        pub = ed25519.public_key_from_seed(self.SEED).hex()
+        return sums, sig, (pub,)
+
+    def test_ed25519_rfc8032_vectors_and_tampering(self):
+        from core import ed25519
+        for sk, pk, msg, sig in self.RFC_VECTORS:
+            sk, pk, msg, sig = (bytes.fromhex(x) for x in (sk, pk, msg, sig))
+            self.assertEqual(ed25519.public_key_from_seed(sk), pk)
+            self.assertEqual(ed25519.sign(sk, msg), sig)
+            self.assertTrue(ed25519.verify(pk, msg, sig))
+            self.assertFalse(ed25519.verify(pk, msg + b'!', sig))
+            bad = bytearray(sig)
+            bad[5] ^= 1
+            self.assertFalse(ed25519.verify(pk, msg, bytes(bad)))
+            # неканоническое s + q отклоняется
+            s_big = int.from_bytes(sig[32:], 'little') + ed25519._Q
+            if s_big < 2 ** 256:
+                self.assertFalse(ed25519.verify(pk, msg, sig[:32] + s_big.to_bytes(32, 'little')))
+        self.assertFalse(ed25519.verify(b'\x00' * 31, b'', b'\x00' * 64))
+        self.assertFalse(ed25519.verify(b'\x00' * 32, b'', b'\x00' * 63))
+        self.assertFalse(ed25519.verify(None, b'', None))
+        with self.assertRaises(ValueError):
+            ed25519.sign(b'short', b'')
+
+    def test_signed_manifest_accepts_only_valid_newer_release(self):
+        from core import updater
+        sums, sig, keys = self._signed()
+        zip_name = 'CleanChrome_v9.9.9_Setup.zip'
+        self.assertEqual(updater.verify_release_manifest(sums, sig, zip_name, '1.7.0', keys), 'A' * 64)
+        other_sums, other_sig, _ = self._signed(seed=bytes(range(1, 33)))
+        bad_sig = bytearray(sig)
+        bad_sig[0:2] = b'00' if sig[0:2] != b'00' else b'11'
+        cases = (
+            (sums, sig, zip_name, '1.7.0', ()),                              # нет ключа в сборке
+            (sums, bytes(bad_sig), zip_name, '1.7.0', keys),                 # подпись испорчена
+            (sums + b'\n', sig, zip_name, '1.7.0', keys),                     # список изменён после подписи
+            (other_sums, other_sig, zip_name, '1.7.0', keys),                 # подписан чужим ключом
+            (sums, b'not-hex', zip_name, '1.7.0', keys),                      # битый файл подписи
+            (sums, b'', zip_name, '1.7.0', keys),                             # подписи нет
+            (sums, sig, 'CleanChrome_v9.9.8_Setup.zip', '1.7.0', keys),       # архива нет в списке
+            (sums, sig, 'evil.zip', '1.7.0', keys),                           # чужое имя
+            (sums, sig, zip_name, '9.9.9', keys),                             # не новее (откат)
+            (sums, sig, zip_name, '10.0.0', keys),                            # старее установленной
+        )
+        for args in cases:
+            with self.assertRaises(RuntimeError, msg=repr(args[2:4])):
+                updater.verify_release_manifest(*args)
+        dup_sums, dup_sig, _ = self._signed(extra=f'{"c" * 64}  CleanChrome_v9.9.9_Setup.zip\n')
+        with self.assertRaises(RuntimeError):
+            updater.verify_release_manifest(dup_sums, dup_sig, zip_name, '1.7.0', keys)
+        # ключ из сборки — валидный 32-байтный ключ Ed25519
+        self.assertTrue(updater.trusted_update_keys())
+        self.assertEqual(updater.trusted_update_keys(('zz', 'ab' * 31, '')), [])
+
+    def test_update_info_requires_signature_assets_and_github_https(self):
+        from core import updater
+        base = 'https://github.com/o/r/releases/download/v9.9.9/'
+        good = {'zip_url': base + 'CleanChrome_v9.9.9_Setup.zip', 'zip_name': 'CleanChrome_v9.9.9_Setup.zip',
+                'sums_url': base + 'SHA256SUMS', 'sig_url': base + 'SHA256SUMS.sig', 'expected_sha256': 'a' * 64}
+        self.assertEqual(updater.validate_update_info(good)[3], 'A' * 64)
+        self.assertEqual(updater.validate_update_info(dict(good, expected_sha256=''))[3], '')
+        for bad in (
+            dict(good, sums_url=''),
+            dict(good, sig_url=''),
+            dict(good, sig_url='https://evil.example/SHA256SUMS.sig'),
+            dict(good, sums_url='http://github.com/o/r/SHA256SUMS'),
+            dict(good, expected_sha256='xyz'),
+        ):
+            with self.assertRaises(RuntimeError):
+                updater.validate_update_info(bad)
+
+    def test_download_verifies_signature_before_zip_and_passes_signed_sha(self):
+        from unittest import mock
+        from core import updater
+        sums, sig, keys = self._signed()
+        base = 'https://github.com/o/r/releases/download/v9.9.9/'
+        info = {'zip_url': base + 'CleanChrome_v9.9.9_Setup.zip', 'zip_name': 'CleanChrome_v9.9.9_Setup.zip',
+                'sums_url': base + 'SHA256SUMS', 'sig_url': base + 'SHA256SUMS.sig', 'expected_sha256': 'a' * 64}
+        served = {info['sums_url']: sums, info['sig_url']: sig, info['zip_url']: b'Z' * 2048}
+        fetched = []
+
+        def fake_download(url, path, max_bytes, max_time=120):
+            fetched.append(url)
+            with open(path, 'wb') as f:
+                f.write(served[url])
+            return True
+
+        with mock.patch.object(updater, '_curl_download', side_effect=fake_download), \
+                mock.patch.object(updater, 'UPDATE_SIGNING_PUBKEYS', keys), \
+                mock.patch.object(updater, 'apply_update_from_zip', return_value=True) as apply_mock:
+            updater.download_and_apply_update(info, target_dir=os.path.join(self.tmp, 'app'), current_version='1.7.0')
+            self.assertEqual(apply_mock.call_args.kwargs['expected_sha256'], 'A' * 64)
+            self.assertEqual(fetched[-1], info['zip_url'])  # архив качается только после проверки подписи
+
+            fetched.clear()
+            served[info['sig_url']] = self._signed(seed=bytes(range(1, 33)))[1]
+            apply_mock.reset_mock()
+            with self.assertRaises(RuntimeError):
+                updater.download_and_apply_update(info, target_dir=os.path.join(self.tmp, 'app'), current_version='1.7.0')
+            self.assertNotIn(info['zip_url'], fetched)
+            apply_mock.assert_not_called()
+
+            served[info['sig_url']] = sig
+            with self.assertRaises(RuntimeError):  # digest GitHub расходится с подписанным списком
+                updater.download_and_apply_update(dict(info, expected_sha256='c' * 64),
+                                                  target_dir=os.path.join(self.tmp, 'app'), current_version='1.7.0')
+            apply_mock.assert_not_called()
+
+    def test_github_release_parsing_and_draft_release_workflow(self):
+        import json as _json
+        from unittest import mock
+        from core import updater
+        base = 'https://github.com/x/y/releases/download/v9.9.9/'
+        assets = [{'name': n, 'browser_download_url': base + n}
+                  for n in ('CleanChrome_v9.9.9_Setup.exe', 'CleanChrome_v9.9.9_Setup.zip', 'SHA256SUMS', 'SHA256SUMS.sig')]
+        payload = {'tag_name': 'v9.9.9', 'assets': assets, 'html_url': base, 'body': ''}
+        with mock.patch.object(updater, '_curl_request', return_value={'status': 200, 'body': _json.dumps(payload)}):
+            info = updater.check_github_update(current_version='1.0.0')
+        self.assertEqual(info['sums_url'], base + 'SHA256SUMS')
+        self.assertEqual(info['sig_url'], base + 'SHA256SUMS.sig')
+        with open(os.path.join(PROJECT_DIR, '.github', 'workflows', 'release.yml'), encoding='utf-8') as f:
+            rel = f.read()
+        self.assertIn('--draft', rel)
+        self.assertNotIn('--latest', rel)  # публикует только sign_release.py после подписи
+        self.assertIn('delete-asset', rel)
+        # скрипт подписи и закрытые ключи не попадают в релиз
+        spec_b = importlib.util.spec_from_file_location('build_release_t', os.path.join(PROJECT_DIR, 'build_release.py'))
+        br = importlib.util.module_from_spec(spec_b)
+        spec_b.loader.exec_module(br)
+        shipped = br.get_zip_release_files()
+        self.assertIn(os.path.join('core', 'ed25519.py'), shipped)
+        self.assertFalse(any('sign_release' in s or s.endswith('.key') for s in shipped))
+
+    def test_sign_release_keygen_writes_outside_repo_and_never_overwrites(self):
+        import contextlib
+        import io as _io
+        spec_s = importlib.util.spec_from_file_location('sign_release_t', os.path.join(PROJECT_DIR, 'tools', 'sign_release.py'))
+        sr = importlib.util.module_from_spec(spec_s)
+        spec_s.loader.exec_module(sr)
+        key_path = os.path.join(self.tmp, 'k', 'release.key')
+        out = _io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(sr.main(['--key', key_path, 'keygen']), 0)
+        seed = sr.load_seed(key_path)
+        from core import ed25519
+        self.assertIn(ed25519.public_key_from_seed(seed).hex(), out.getvalue())
+        with contextlib.redirect_stderr(_io.StringIO()):
+            self.assertEqual(sr.main(['--key', key_path, 'keygen']), 1)  # перезапись запрещена
+            self.assertEqual(sr.main(['--key', os.path.join(PROJECT_DIR, 'x.key'), 'keygen']), 1)
+        self.assertFalse(os.path.exists(os.path.join(PROJECT_DIR, 'x.key')))
+        self.assertEqual(sr.load_seed(key_path), seed)
+        # ключ на другом диске, чем репозиторий (как в CI): не «внутри», без ValueError
+        drive = 'Q:' if not PROJECT_DIR.upper().startswith('Q:') else 'R:'
+        self.assertFalse(sr._is_inside(drive + os.sep + os.path.join('keys', 'release.key'), PROJECT_DIR))
+        self.assertTrue(sr._is_inside(os.path.join(PROJECT_DIR, 'a', 'b.key'), PROJECT_DIR))
 
 
 if __name__ == '__main__':
