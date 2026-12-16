@@ -34,6 +34,16 @@ from core.browsers import (
     set_active_browser,
 )
 from core.auth_proxy import LocalAuthProxyForwarder, decrypt_proxy_auth, encrypt_proxy_auth
+from core.account_wizard import (
+    GOOGLE_COUNTRY_FORM_URL,
+    GOOGLE_SIGNIN_URL,
+    GOOGLE_SIGNUP_URL,
+    GOOGLE_TERMS_VERIFY_URL,
+    build_default_account_name,
+    build_signup_url,
+    evaluate_registration_readiness,
+    next_account_number,
+)
 from core.ai_guard import (
     AIAppGuard,
     DEFAULT_AI_GUARD_APPS,
@@ -159,6 +169,7 @@ from core.ip_checker import (
     analyze_geo_consensus,
     check_ip_and_ai_services,
     check_proxy_geo,
+    check_registration_proxy,
     detect_provider_heuristic,
     mask_ip_address,
     parse_cf_warp,

@@ -384,6 +384,11 @@ class HubMainUIMixin:
             )
         menu.add_cascade(label=f'Браузер: {browser_name()}', menu=br_menu)
         menu.add_separator()
+        menu.add_command(
+            label='Создать новый Google-аккаунт под регион VPN...',
+            command=lambda: self.add_account_dialog(initial_mode='signup'),
+        )
+        menu.add_separator()
         menu.add_command(label='Аудит утечек и User-Щит (без UAC)...', command=self.show_leak_audit_dialog)
         menu.add_command(label='Журнал событий и диагностика...', command=self.show_event_log_dialog)
         menu.add_command(label='Настроить AI Guard (настольные AI)...', command=self.show_ai_guard_dialog)
@@ -772,6 +777,18 @@ class HubMainUIMixin:
             tun_txt = self.active_vpn_adapter['name'] if self.active_vpn_adapter else 'нет TUN'
             self.tray.update_tooltip(f"Чистый хром v.{APP_VERSION} | {tun_txt} | AI Guard: {'ВКЛ' if self.ai_guard.enabled else 'выкл'}")
 
+    def change_account_region(self, row):
+        """REG-3: официальная форма Google для смены страны аккаунта."""
+        if messagebox.askokcancel(
+            'Смена региона аккаунта',
+            f"Откроется официальная форма Google в профиле «{row['name']}».\n\n"
+            f"Перед отправкой проверьте:\n"
+            f"• включён VPN нужной страны;\n"
+            f"• закрыт российский платёжный профиль на payments.google.com.\n\n"
+            f"Решение принимает Google, срок и результат Хаб не контролирует.",
+        ):
+            self._open_url_in_profile(row, build_signup_url('country_form'))
+
     def _on_listbox_right_click(self, event, row=None):
         target = row or self._selected_profile()
         if not target:
@@ -797,6 +814,11 @@ class HubMainUIMixin:
         )
         menu.add_command(label='Открыть профиль', command=self.launch_selected)
         menu.add_command(label='Открыть ссылку в этом профиле...', command=lambda r=target: self.open_external_link_dialog(target_row=r))
+        menu.add_command(
+            label='Проверить регион аккаунта (Google Terms)',
+            command=lambda r=target: self._open_url_in_profile(r, build_signup_url('verify_terms')),
+        )
+        menu.add_command(label='Сменить регион аккаунта (форма Google)...', command=lambda r=target: self.change_account_region(r))
         menu.add_command(label='Ярлык профиля на Рабочем столе', command=lambda r=target: self.create_profile_shortcut(r))
         menu.add_command(label='Сделать ZIP-бэкап профиля...', command=lambda r=target: self.backup_selected_profile_dialog(r))
         menu.add_separator()

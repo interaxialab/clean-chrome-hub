@@ -16,6 +16,7 @@
 - `core/ui_oled.py`        — минималистичная дизайн-система Obsidian True OLED (HiDPI), кольцо защиты и пульс сети
 - `core/ui_seasonal.py`    — новогодняя тема: снег поверх окна (до SEASONAL_THEME_END_DATE)
 - `core/browsers.py`       — Chrome / Edge / Brave: exe, User Data, блокировки (V15-8)
+- `core/account_wizard.py` — готовность к регистрации Google-аккаунта под регион VPN (REG-1)
 - `core/auth_proxy.py`     — локальный форвардер прокси с логином/паролем (V15-2)
 
 Окно Хаба (V15-1) собрано из миксинов поверх общего пространства имён `core/hub_env.py`:

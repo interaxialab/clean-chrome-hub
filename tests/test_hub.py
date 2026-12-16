@@ -1,3 +1,4 @@
+import gc
 import importlib.util
 import json
 import os
@@ -26,7 +27,18 @@ hub = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hub)
 
 
-class TestCleanChromeHub(unittest.TestCase):
+class HubTestCase(unittest.TestCase):
+    """База тестов: закрытое окно Tk держат циклы ссылок, и сборщик мусора мог удалить его в потоке
+    следующего теста — процесс падал с Tcl_AsyncDelete. Собираем мусор в главном потоке после каждого теста."""
+
+    def run(self, result=None):
+        try:
+            return super().run(result)
+        finally:
+            gc.collect()
+
+
+class TestCleanChromeHub(HubTestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix='clean_chrome_test_')
 
@@ -637,7 +649,7 @@ class TestCleanChromeHub(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(PROJECT_DIR, fname)), f'Отсутствует {fname}')
 
 
-class TestAuditFixesV141(unittest.TestCase):
+class TestAuditFixesV141(HubTestCase):
     """Регрессионные тесты на исправления аудита (прокси, lock-файлы, шлюз, апдейтер, Корзина, Win32)."""
 
     def setUp(self):
@@ -941,7 +953,7 @@ class TestAuditFixesV141(unittest.TestCase):
         self.assertEqual(src.count('tk.Button('), 1)
 
 
-class TestP2Hardening(unittest.TestCase):
+class TestP2Hardening(HubTestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix='clean_chrome_p2_')
 
@@ -2043,7 +2055,7 @@ class TestP2Hardening(unittest.TestCase):
         self.assertFalse(st['geo_country_mismatch'])
 
 
-class TestV15ProxyPack(unittest.TestCase):
+class TestV15ProxyPack(HubTestCase):
     """v1.5: L1 (закрепление системного прокси Windows), L3 (запрет локального DNS при прокси)."""
 
     def test_l1_system_proxy_parsing_and_pinning(self):
@@ -2109,7 +2121,7 @@ class TestV15ProxyPack(unittest.TestCase):
         self.assertEqual(src.count('build_proxy_launch_args('), 2)
 
 
-class TestV16HubSplit(unittest.TestCase):
+class TestV16HubSplit(HubTestCase):
     """V15-1: hub.py разделён на миксины; поведение и реэкспорты сохранены."""
 
     def test_v15_1_hub_modular_dialogs_and_guide(self):
@@ -2157,7 +2169,7 @@ class TestV16HubSplit(unittest.TestCase):
         self.assertEqual(missing, {})
 
 
-class TestV161UpdateDialog(unittest.TestCase):
+class TestV161UpdateDialog(HubTestCase):
     """v1.6.1: кнопка «Скачать и установить» не уходит за край окна обновления."""
 
     def test_update_dialog_buttons_packed_before_notes(self):
@@ -2207,7 +2219,7 @@ class TestV161UpdateDialog(unittest.TestCase):
             root.destroy()
 
 
-class TestV16AuthProxy(unittest.TestCase):
+class TestV16AuthProxy(HubTestCase):
     """V15-2: прокси с логином/паролем — разбор, DPAPI, экспорт без пароля, анонимизация, форвардер."""
 
     def test_v15_2_proxy_spec_dpapi_storage_and_anonymizer(self):
@@ -2442,7 +2454,7 @@ class TestV16AuthProxy(unittest.TestCase):
         self.assertNotIn('errors', seen, seen.get('errors'))
 
 
-class TestV16BrowserFlavors(unittest.TestCase):
+class TestV16BrowserFlavors(HubTestCase):
     """V15-8: Chrome / Edge / Brave — конфиг, пути, имя процесса для Kill-Switch, Сейфы и метки."""
 
     def tearDown(self):
@@ -2557,7 +2569,7 @@ class TestV16BrowserFlavors(unittest.TestCase):
             browsers.set_active_browser('chrome')
 
 
-class TestV15ProfileShortcuts(unittest.TestCase):
+class TestV15ProfileShortcuts(HubTestCase):
     """v1.5: V15-5 — ярлыки профилей на Рабочем столе и ключ --profile (CLI + IPC)."""
 
     def test_v15_5_ipc_profile_signal_and_shortcut_sanitization(self):
@@ -2624,7 +2636,7 @@ class TestV15ProfileShortcuts(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-class TestV15UxPack(unittest.TestCase):
+class TestV15UxPack(HubTestCase):
     """v1.5: V15-4 (уведомления трея, быстрый запуск), V15-7 (закреплённые профили), V15-3 (проверка прокси)."""
 
     def test_v15_4_tray_notify_clips_and_fails_closed(self):
@@ -2732,7 +2744,7 @@ class TestV15UxPack(unittest.TestCase):
         self.assertNotIn('мс', txt)
 
 
-class TestV15SecurityPack(unittest.TestCase):
+class TestV15SecurityPack(HubTestCase):
     """v1.5: L5 (шлюз без частных адресов), L7 (Privacy Sandbox, Shared Dictionary), L2 (утечка IPv6), V15-9 (release.yml)."""
 
     def test_l5_gateway_blocks_private_linklocal_cgnat_and_loopback_ips(self):
@@ -2853,7 +2865,7 @@ class TestV15SecurityPack(unittest.TestCase):
             updater.validate_update_info(info)
 
 
-class TestVisualsAndSeasonalTheme(unittest.TestCase):
+class TestVisualsAndSeasonalTheme(HubTestCase):
     """v1.5: «Кольцо защиты» + «Пульс сети» и новогодняя тема (снег) — без реального Chrome/реестра."""
 
     def setUp(self):
@@ -3261,7 +3273,7 @@ class TestVisualsAndSeasonalTheme(unittest.TestCase):
         self.assertEqual(hist.caption(), 'RTT 42 мс · 1 проверка · 1 смена IP')
 
 
-class TestV17InboxPack(unittest.TestCase):
+class TestV17InboxPack(HubTestCase):
     """v1.7: проверенные идеи из Issues #23, #24, #26, #27 (без реального реестра, экрана и сети)."""
 
     def setUp(self):
@@ -3472,7 +3484,7 @@ class TestV17InboxPack(unittest.TestCase):
         self.assertEqual(rel.count('dist\\SHA256SUMS --'), 2)  # и при создании, и при обновлении релиза
 
 
-class TestV18SignedUpdates(unittest.TestCase):
+class TestV18SignedUpdates(HubTestCase):
     """v1.8: подпись обновлений Ed25519 (SHA256SUMS + SHA256SUMS.sig) — без сети, реестра и реальных путей."""
 
     # RFC 8032, раздел 7.1, тесты 1 и 2
@@ -3655,7 +3667,7 @@ class TestV18SignedUpdates(unittest.TestCase):
         self.assertTrue(sr._is_inside(os.path.join(PROJECT_DIR, 'a', 'b.key'), PROJECT_DIR))
 
 
-class TestV181KeyRecoveryAndManualCheck(unittest.TestCase):
+class TestV181KeyRecoveryAndManualCheck(HubTestCase):
     """v1.8.1: резервный ключ подписи и офлайн-проверка скачанных файлов (только временные папки)."""
 
     SEED = bytes(range(32))
@@ -3735,7 +3747,315 @@ class TestV181KeyRecoveryAndManualCheck(unittest.TestCase):
         self.assertIn('verify-files', rel)
 
 
-class TestSuiteSafety(unittest.TestCase):
+class TestRegAccountWizard(HubTestCase):
+    """REG-1…REG-5: создание Google-аккаунта под регион VPN (без сети, реестра и настоящих профилей)."""
+
+    ALL_ON = {'is_vault': True, 'kill_switch': True, 'doh': True, 'geo_sync': True, 'speech_block': True}
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='clean_chrome_reg_')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @staticmethod
+    def _state(cc='JP', **over):
+        st = {
+            'ip': '203.0.113.10', 'ipinfo_country': cc, 'iana_tz': 'Asia/Tokyo', 'g_terms': 'Japan', 'g_terms_code': 'JP',
+            'clean_level': 'good', 'flags': ['Residential'], 'pc_type': 'Residential', 'org': 'AS64500 Example ISP',
+            'ipv6_leak': False,
+        }
+        st.update(over)
+        return st
+
+    @staticmethod
+    def _by_key(res):
+        return {c['key']: c for c in res['checks']}
+
+    def test_reg1_readiness_block_warn_ready(self):
+        ev = hub.evaluate_registration_readiness
+        on = self.ALL_ON
+
+        res = ev(self._state(), options=on)
+        self.assertEqual((res['level'], res['can_launch'], res['ip_type']), ('ready', True, 'residential'))
+        self.assertEqual((res['country'], res['timezone']), ('JP', 'Asia/Tokyo'))
+
+        # Страна в блоке, не определена или Google видит РФ
+        for st in (
+            self._state('RU'), self._state('?'), self._state(''),
+            self._state(g_terms='Russian Federation', g_terms_code=''),
+            self._state(g_terms='Russia', g_terms_code='RU'),
+        ):
+            res = ev(st, options=on)
+            self.assertEqual((res['level'], res['can_launch']), ('block', False), st)
+
+        self.assertEqual(ev(self._state('RU'), options=on)['country_label'], 'RU — Россия')
+        self.assertEqual(ev(self._state('ZZ'), options=on)['country_label'], 'ZZ')
+
+        # Расхождение Google Terms с IP и неизвестный Terms — предупреждение
+        self.assertEqual(self._by_key(ev(self._state(g_terms='Germany', g_terms_code='DE'), options=on))['google_terms']['status'], 'warn')
+        self.assertEqual(self._by_key(ev(self._state(g_terms='unknown', g_terms_code='?'), options=on))['google_terms']['status'], 'warn')
+
+        # IPv6 мимо VPN: блок, пока трафик браузера не закрыт шлюзом или прокси
+        leak = self._state(ipv6_leak=True)
+        self.assertEqual(ev(leak, options=on)['level'], 'block')
+        self.assertEqual(ev(leak, options={**on, 'vpn_guard': True})['level'], 'warn')
+
+        # Датацентр: можно, но с честным предупреждением
+        res = ev(self._state(clean_level='warn', flags=['Datacenter/Hosting']), options=on)
+        self.assertEqual((res['level'], res['can_launch'], res['ip_type']), ('warn', True, 'datacenter'))
+        self.assertIn('SMS', self._by_key(res)['ip_reputation']['detail'])
+        self.assertIn('+7', self._by_key(res)['ip_reputation']['detail'])
+
+        # Данных ещё нет; обычный профиль; выключенный слой; ручной регион не совпал с IP
+        self.assertEqual(ev(None, options=on)['level'], 'warn')
+        self.assertEqual(self._by_key(ev(self._state(), options={**on, 'is_vault': False}))['isolation']['status'], 'warn')
+        self.assertIn('DoH', self._by_key(ev(self._state(), options={**on, 'doh': False}))['hardening']['detail'])
+        self.assertEqual(
+            self._by_key(ev(self._state(), target_region={'country': 'US'}, options=on))['exit_country']['status'], 'warn')
+
+    def test_reg1_proxy_replaces_system_network(self):
+        ev = hub.evaluate_registration_readiness
+        on = {**self.ALL_ON, 'has_custom_proxy': True}
+        ru = self._state('RU', g_terms='Russia', g_terms_code='RU')
+        nl = {'ip': '198.51.100.7', 'country': 'NL', 'iana_tz': 'Europe/Amsterdam', 'org': 'AS64501 Example ISP',
+              'g_terms': 'Netherlands', 'g_terms_code': 'NL', 'flags': [], 'clean_level': 'good'}
+        res = ev(ru, nl, options=on)
+        self.assertEqual((res['level'], res['country'], res['timezone']), ('ready', 'NL', 'Europe/Amsterdam'))
+        # И наоборот: хорошая системная сеть не прикрывает плохой прокси
+        self.assertEqual(ev(self._state(), {**nl, 'country': 'RU'}, options=on)['level'], 'block')
+        self.assertEqual(ev(self._state(), {**nl, 'g_terms': 'Russia', 'g_terms_code': 'RU'}, options=on)['level'], 'block')
+        # Прокси не проверен / не ответил — системная страна не подставляется
+        res = ev(self._state(), None, options=on)
+        self.assertEqual((res['level'], res['country']), ('warn', ''))
+        self.assertEqual(ev(self._state(), None, options={**on, 'proxy_failed': True})['level'], 'block')
+        # Репутация неизвестна — «резидентский» не обещаем
+        self.assertEqual(ev(ru, {'ip': '198.51.100.7', 'country': 'NL'}, options=on)['ip_type'], 'unknown')
+
+    def test_reg2_signup_urls_and_default_name(self):
+        self.assertEqual(hub.build_signup_url(), hub.GOOGLE_SIGNUP_URL)
+        self.assertEqual(hub.build_signup_url('signup', 'ja'), 'https://accounts.google.com/signup?hl=ja')
+        self.assertEqual(hub.build_signup_url('signin'), hub.GOOGLE_SIGNIN_URL)
+        self.assertEqual(hub.build_signup_url('verify_terms'), hub.GOOGLE_TERMS_VERIFY_URL)
+        self.assertEqual(hub.build_signup_url('country_form'), hub.GOOGLE_COUNTRY_FORM_URL)
+        for bad in ('en&continue=https://evil.example', '', None, 'ru'):
+            self.assertEqual(hub.build_signup_url('signup', bad), hub.GOOGLE_SIGNUP_URL)
+        with self.assertRaises(ValueError):
+            hub.build_signup_url('other')
+
+        name = hub.build_default_account_name
+        self.assertEqual(name('jp', 1), 'Google JP #1')
+        self.assertEqual(name('JP', 2, is_vault=False), 'Аккаунт JP #2')
+        self.assertEqual(name('JP'), 'Аккаунт JP')
+        for bad in ('', None, '?', 'XX', '../', 'JPN'):
+            self.assertEqual(name(bad, 1), 'Google VPN #1')
+        num = hub.next_account_number
+        self.assertEqual(num([], 'JP'), 1)
+        self.assertEqual(num(['Google JP #1', 'Google JP #4', 'Google US #9', 'Google JP #x', None], 'JP'), 5)
+
+    def test_reg2_registration_proxy_check(self):
+        from unittest import mock
+        from core import ip_checker
+        geo = {'ip': '198.51.100.7', 'country': 'NL', 'iana_tz': 'Europe/Amsterdam', 'utc_offset': None, 'city': '', 'org': ''}
+        seen = []
+
+        def fake_curl(url, *a):
+            seen.append(a[-1])
+            if 'policies.google.com' in url:
+                return {'body': 'Country version:</b> <a>Netherlands</a>'}
+            return {'body': json.dumps({'risk': {'is_datacenter': True, 'risk_score': 5}})}
+        with mock.patch.object(ip_checker, 'check_proxy_geo', side_effect=lambda *a, **k: dict(geo)), \
+                mock.patch.object(ip_checker, '_curl_request', side_effect=fake_curl):
+            res = ip_checker.check_registration_proxy('http://127.0.0.1:18080')
+        self.assertEqual(seen, ['http://127.0.0.1:18080'] * 2)  # оба запроса — только через прокси
+        self.assertEqual((res['g_terms_code'], res['clean_level'], res['flags']), ('NL', 'warn', ['Datacenter/Hosting']))
+        with mock.patch.object(ip_checker, 'check_proxy_geo', side_effect=lambda *a, **k: dict(geo)), \
+                mock.patch.object(ip_checker, '_curl_request', return_value={'body': '[]'}):
+            res = ip_checker.check_registration_proxy('http://127.0.0.1:18080')
+        self.assertEqual((res['g_terms'], res['clean_level']), ('unknown', None))
+        with mock.patch.object(ip_checker, 'check_proxy_geo', return_value=None):
+            self.assertIsNone(ip_checker.check_registration_proxy('http://127.0.0.1:18080'))
+
+    def test_reg3_vault_creation_persists_home_country_and_dpapi_proxy(self):
+        from unittest import mock
+        from core import ui_dialogs
+        app = hub.HubApp.__new__(hub.HubApp)
+        app.cfg = {}
+        app.refresh_list = lambda select_dir=None: None
+        vaults = os.path.join(self.tmp, 'vaults')
+        reg = hub.build_region_config('JP')
+        spec = hub.parse_proxy_spec('http://reguser:S3cret-Pw@198.51.100.10:8080')
+        with mock.patch.object(ui_dialogs, 'VAULTS_DIR', vaults), \
+                mock.patch.object(ui_dialogs, 'find_chrome', return_value=None), \
+                mock.patch.object(hub, 'save_app_config'):
+            row = app._create_account_profile('Google JP #1', True, reg, home_country='JP', note='n', proxy_spec=spec)
+            # Сбой DPAPI не оставляет недоделанный Сейф
+            with mock.patch.object(ui_dialogs, 'encrypt_proxy_auth', side_effect=OSError('x')):
+                with self.assertRaises(RuntimeError):
+                    app._create_account_profile('Google JP #2', True, reg, proxy_spec=spec)
+        self.assertEqual(len([d for d in os.listdir(vaults) if d.startswith('vault_')]), 1)
+
+        with open(os.path.join(row['user_data_dir'], 'Default', 'Preferences'), encoding='utf-8') as f:
+            prefs = json.load(f)
+        self.assertEqual(prefs['countryid_at_install'], hub.country_code_to_chrome_id('JP'))
+        self.assertEqual(prefs['intl']['accept_languages'], reg['accept_lang'])
+
+        meta = app._get_profile_meta(row['dir'])
+        self.assertEqual((meta['home_country'], meta['proxy_url']), ('JP', 'http://198.51.100.10:8080'))
+        self.assertEqual(hub.decrypt_proxy_auth(meta['proxy_auth_dpapi']), ('reguser', 'S3cret-Pw'))
+        exported = os.path.join(self.tmp, 'export.json')
+        hub.export_settings_json(app.cfg, exported)
+        with open(exported, encoding='utf-8') as f:
+            exp_text = f.read()
+        for text in (json.dumps(app.cfg), exp_text):
+            self.assertNotIn('S3cret-Pw', text)
+            self.assertNotIn('reguser', text)
+        self.assertNotIn('proxy_auth_dpapi', exp_text)
+
+    def _signup_app(self, st, proxy_geo=None, proxy=''):
+        from unittest import mock
+        app = hub.HubApp.__new__(hub.HubApp)
+        for n in ('kill_switch_var', 'doh_var', 'geo_sync_var', 'speech_block_var', 'vpn_guard_var'):
+            setattr(app, n, mock.Mock(get=lambda: True))
+        app.active_vpn_adapter = {'if_index': 5}
+        app.vpn_gateway = None
+        app.ip_state = None
+        app.root = None
+        app.event_log = mock.Mock()
+        app._tray_notify = mock.Mock()
+        app._ensure_vpn_gateway = mock.Mock()
+        app._selected_region_mode = lambda: 'AUTO'
+        app._resolve_profile_proxy_for_check = lambda row: (proxy, bool(proxy))
+        app._prepare_fresh_ip_then = lambda cb, proxy='', is_custom_proxy=False: cb(st, '203.0.113.10', proxy_geo)
+        app._do_launch_selected = mock.Mock(return_value=True)
+        return app
+
+    def test_reg2_signup_launch_is_fail_closed(self):
+        from unittest import mock
+        from core import hub_launch
+        row = {'dir': 'vault:x', 'is_vault': True}
+        px = 'http://127.0.0.1:18080'
+        good = self._signup_app(self._state())
+        good._launch_signup(row)
+        self.assertEqual(good._do_launch_selected.call_args.kwargs['start_url'], hub.GOOGLE_SIGNUP_URL)
+        good._tray_notify.assert_called_once()
+
+        cancelled = self._signup_app(self._state())
+        cancelled._do_launch_selected.return_value = None
+        cancelled._launch_signup(row)
+        cancelled._tray_notify.assert_not_called()
+
+        nl = {'ip': '198.51.100.7', 'country': 'NL'}
+        blocked = (
+            (self._signup_app(self._state('RU')), None),
+            (self._signup_app(None), None),
+            # VPN Guard включён, но шлюз не поднялся — IPv6 реально не перекрыт
+            (self._signup_app(self._state(ipv6_leak=True)), None),
+            (self._signup_app(self._state(), None, px), None),  # прокси перестал отвечать
+            (self._signup_app(self._state(), nl, px), {**nl, 'g_terms': 'Russia', 'g_terms_code': 'RU'}),
+        )
+        for app, probe in blocked:
+            with mock.patch.object(hub_launch.messagebox, 'showwarning') as warn:
+                app._launch_signup(row, probe)
+            warn.assert_called_once()
+            app._do_launch_selected.assert_not_called()
+
+    def test_reg2_dialog_signup_flow_tk(self):
+        """Настоящий диалог: режимы, имя, Сейф по умолчанию, блокировка и создание через проверку."""
+        import time
+        import tkinter as tk
+        from unittest import mock
+        from core import ui_dialogs
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('Tk дисплей недоступен в этом окружении')
+        root.withdraw()
+        try:
+            app = self._signup_app(None)
+            app.root = root
+            app.fonts = {'ui': 'Segoe UI', 'display': 'Segoe UI', 'mono': 'Consolas'}
+            app.profiles = [{'name': 'Google JP #1', 'dir': 'vault:a'}]
+            app.reload_profiles = mock.Mock()
+            app._pinned_system_proxy = lambda: ''
+            app._apply_ip_state = lambda st: setattr(app, 'ip_state', st)
+            app._create_account_profile = mock.Mock(return_value={'dir': 'vault:b', 'is_vault': True})
+            app._launch_signup = mock.Mock()
+            app._show_registration_blocked = mock.Mock()
+            app._open_url_in_profile = mock.Mock()
+
+            # root.after из чужого потока требует mainloop — в тесте выполняем проверку сразу
+            class SyncThread:
+                def __init__(self, target, daemon=None):
+                    self.start = target
+
+            def walk(w):
+                yield w
+                for c in w.winfo_children():
+                    yield from walk(c)
+
+            def texts():
+                return [str(w.cget('text')) for w in walk(root) if isinstance(w, tk.Label)]
+
+            def click(label):
+                btn = next(w for w in walk(root) if isinstance(w, ui_dialogs.OledButton) and w._text == label)
+                btn._command()
+
+            def wait(cond):
+                end = time.monotonic() + 5
+                while not cond() and time.monotonic() < end:
+                    root.update()
+                    time.sleep(0.01)
+                self.assertTrue(cond())
+
+            with mock.patch.object(ui_dialogs, 'next_free_profile_dir', return_value='Profile 7'), \
+                    mock.patch.object(ui_dialogs, 'check_ip_and_ai_services') as m_ip, \
+                    mock.patch.object(ui_dialogs, 'messagebox'), \
+                    mock.patch.object(ui_dialogs, 'threading', mock.Mock(Thread=SyncThread)), \
+                    mock.patch.object(tk.Toplevel, 'grab_set'):
+                m_ip.return_value = self._state('RU', g_terms='Russia', g_terms_code='RU')
+                app.add_account_dialog(initial_mode='signup')
+                root.update()
+                click('Создать профиль')
+                wait(lambda: app._show_registration_blocked.called)
+                app._create_account_profile.assert_not_called()
+                self.assertIn('Регистрация заблокирована', texts())
+
+                m_ip.return_value = self._state()
+                click('Проверить готовность')
+                wait(lambda: 'Готово к регистрации под JP' in texts())
+                click('Создать профиль')
+                wait(lambda: app._launch_signup.called)
+                args, kwargs = app._create_account_profile.call_args
+                self.assertEqual(args[:2], ('Google JP #2', True))
+                self.assertEqual(kwargs['home_country'], 'JP')
+
+                # Вызов без аргументов работает как раньше: вход, обычный профиль, без ожидания сети
+                m_ip.reset_mock()
+                app.add_account_dialog()
+                root.update()
+                click('Создать профиль')
+                args, kwargs = app._create_account_profile.call_args
+                self.assertEqual(args[:2], ('Аккаунт #7', False))
+                self.assertEqual(app._open_url_in_profile.call_args[0][1], hub.GOOGLE_SIGNIN_URL)
+                m_ip.assert_not_called()
+        finally:
+            root.destroy()
+
+    def test_reg3_reg4_menus_guide_and_agents_map(self):
+        src = read_hub_ui_sources()
+        for label in ('Создать новый Google-аккаунт под регион VPN...', 'Проверить регион аккаунта (Google Terms)',
+                      'Сменить регион аккаунта (форма Google)...'):
+            self.assertIn(label, src)
+        from core.guide_content import build_guide_sections
+        self.assertTrue(any('под регион VPN' in title for title, _ in build_guide_sections()))
+        with open(os.path.join(PROJECT_DIR, 'AGENTS.md'), encoding='utf-8') as f:
+            agents = f.read()
+        self.assertIn('account_wizard.py', agents)
+        self.assertLess(len(agents), 12000)
+
+
+class TestSuiteSafety(HubTestCase):
     """Тесты не должны трогать настоящие данные пользователя (AGENTS.md)."""
 
     def test_update_calls_in_tests_always_use_temp_backup_dir(self):

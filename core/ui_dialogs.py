@@ -143,22 +143,13 @@ class HubDialogsMixin:
             except ValueError as e:
                 messagebox.showerror('Некорректный прокси', str(e), parent=dlg)
                 return
-            clean_px = spec['base_url'] if spec else ''
-            auth_blob = ''
-            if spec and spec['username']:
-                try:
-                    auth_blob = encrypt_proxy_auth(spec['username'], spec['password'])
-                except Exception as e:
-                    messagebox.showerror('Пароль прокси', f'Не удалось зашифровать пароль (DPAPI): {e}', parent=dlg)
-                    return
-            warn = proxy_dns_leak_warning(clean_px)
-            if warn:
-                if not messagebox.askyesno(
-                    'Предупреждение об утечке DNS (SOCKS4)',
-                    f"{warn}\n\nВсё равно сохранить прокси {clean_px}?",
-                    parent=dlg,
-                ):
-                    return
+            try:
+                clean_px, auth_blob = self._build_proxy_meta(spec)
+            except RuntimeError as e:
+                messagebox.showerror('Пароль прокси', str(e), parent=dlg)
+                return
+            if not self._confirm_proxy_dns_leak(clean_px, dlg):
+                return
             self._set_profile_meta(
                 target['dir'],
                 color=picked_color[0],
@@ -180,101 +171,328 @@ class HubDialogsMixin:
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
         dlg.bind('<Return>', lambda _e: on_save())
 
-    def add_account_dialog(self):
+    def _build_proxy_meta(self, spec):
+        """(чистый URL, DPAPI-блоб) для _set_profile_meta; ошибка шифрования -> RuntimeError."""
+        if not spec:
+            return '', ''
+        blob = ''
+        if spec['username']:
+            try:
+                blob = encrypt_proxy_auth(spec['username'], spec['password'])
+            except Exception as e:
+                raise RuntimeError(f'Не удалось зашифровать пароль (DPAPI): {e}') from e
+        return spec['base_url'], blob
+
+    def _confirm_proxy_dns_leak(self, proxy_url, parent):
+        warn = proxy_dns_leak_warning(proxy_url)
+        return not warn or messagebox.askyesno(
+            'Предупреждение об утечке DNS (SOCKS4)',
+            f"{warn}\n\nВсё равно сохранить прокси {proxy_url}?",
+            parent=parent,
+        )
+
+    def _create_account_profile(self, display_name, is_vault, reg, home_country='', color='none', note='', proxy_spec=None):
+        """Создаёт Сейф или профиль и сразу сохраняет метку, страну и прокси (пароль — только DPAPI)."""
+        # Шифруем до создания папки: сбой DPAPI не должен оставить профиль без прокси
+        clean_px, auth_blob = self._build_proxy_meta(proxy_spec)
+        if is_vault:
+            new_row = create_vault_profile(
+                VAULTS_DIR, display_name,
+                patch_prefs_fn=patch_prefs_dict,
+                harden_fn=harden_user_data,
+                region=reg, chrome_exe=find_chrome(), browser=get_active_browser(),
+            )
+        else:
+            new_row = create_new_profile_dir(
+                display_name,
+                user_data_dir=browser_user_data_dir(),
+                region=reg,
+                update_local_state=not get_running_chrome_pids(exclude_iso=True),
+            )
+        # Прокси и страна пишутся всегда: у освободившегося имени папки могла остаться чужая метка
+        self._set_profile_meta(
+            new_row['dir'], color=color, note=note, home_country=home_country,
+            proxy_url=clean_px, proxy_auth=auth_blob,
+        )
+        return new_row
+
+    def add_account_dialog(self, initial_mode='signin'):
         next_dir = next_free_profile_dir(browser_user_data_dir())
         dlg = tk.Toplevel(self.root)
         dlg.title('Добавить Google-аккаунт (профиль или Сейф Chrome)')
-        dlg.geometry('540x430')
-        dlg.minsize(500, 400)
+        dlg.geometry('900x560')
+        dlg.minsize(860, 540)
         dlg.configure(bg=THEME['bg'])
         dlg.transient(self.root)
         dlg.grab_set()
         apply_oled_titlebar(dlg)
 
-        tk.Label(
-            dlg, text=f'Создание нового профиля Chrome ({next_dir} или Сейф)',
-            bg=THEME['bg'], fg=THEME['accent'], font=('Segoe UI', 11, 'bold'), anchor='w'
-        ).pack(fill='x', padx=16, pady=(14, 10))
+        # Кнопки — первыми снизу, чтобы длинный список проверок не вытеснил их за край окна
+        bar = tk.Frame(dlg, bg=THEME['bg'])
+        bar.pack(side='bottom', fill='x', padx=16, pady=(8, 14))
+        body = tk.Frame(dlg, bg=THEME['bg'])
+        body.pack(fill='both', expand=True, padx=16, pady=(14, 0))
+        body.grid_columnconfigure(0, weight=1, uniform='cols')
+        body.grid_columnconfigure(1, weight=1, uniform='cols')
+        body.grid_rowconfigure(0, weight=1)
+        left = tk.Frame(body, bg=THEME['bg'])
+        left.grid(row=0, column=0, sticky='nsew', padx=(0, 14))
+        card = tk.Frame(body, bg=THEME['card'], highlightbackground=THEME['border'], highlightthickness=1)
+        card.grid(row=0, column=1, sticky='nsew')
 
-        tk.Label(dlg, text='Название профиля (например: Рабочий, Gemini Pro #2):', bg=THEME['bg'], fg=THEME['fg'], font=('Segoe UI', 9), anchor='w').pack(fill='x', padx=16)
-        name_var = tk.StringVar(value=f"Аккаунт {next_dir.replace('Profile ', '#')}")
-        name_ent = tk.Entry(
-            dlg, textvariable=name_var, bg=THEME['card'], fg='#ffffff', insertbackground='#ffffff',
-            relief='flat', font=('Segoe UI', 10), highlightbackground=THEME['border'], highlightcolor=THEME['accent'], highlightthickness=1
-        )
-        name_ent.pack(fill='x', padx=16, pady=(4, 10), ipady=5)
-        name_ent.focus_set()
-        name_ent.select_range(0, tk.END)
+        # --- Левая колонка: сценарий и поля ---
+        def add_label(text, pady=(0, 4)):
+            tk.Label(
+                left, text=text, bg=THEME['bg'], fg=THEME['fg'], font=('Segoe UI', 9), anchor='w',
+            ).pack(fill='x', pady=pady)
 
-        tk.Label(dlg, text='Заметка (необязательно — подписка, регион, статус):', bg=THEME['bg'], fg=THEME['fg'], font=('Segoe UI', 9), anchor='w').pack(fill='x', padx=16)
+        def add_entry(var, font=('Segoe UI', 10)):
+            ent = tk.Entry(
+                left, textvariable=var, bg=THEME['card'], fg='#ffffff', insertbackground='#ffffff',
+                relief='flat', font=font, highlightbackground=THEME['border'],
+                highlightcolor=THEME['accent'], highlightthickness=1,
+            )
+            ent.pack(fill='x', pady=(0, 10), ipady=5)
+            return ent
+
+        mode_var = tk.StringVar(value=initial_mode if initial_mode in ('signup', 'signin') else 'signin')
+        for val, txt in (
+            ('signup', 'Создать новый аккаунт под регион VPN (рекомендуется)'),
+            ('signin', 'Войти в существующий Google-аккаунт'),
+        ):
+            tk.Radiobutton(
+                left, text=txt, value=val, variable=mode_var, command=lambda: on_mode_changed(),
+                bg=THEME['bg'], fg=THEME['fg'], selectcolor=THEME['card'],
+                activebackground=THEME['bg'], activeforeground='#ffffff', font=('Segoe UI', 9, 'bold'),
+            ).pack(anchor='w')
+
+        add_label('Название профиля:', pady=(10, 4))
+        name_var = tk.StringVar()
+        name_ent = add_entry(name_var)
+        add_label('Заметка (необязательно):')
         note_var = tk.StringVar()
-        tk.Entry(
-            dlg, textvariable=note_var, bg=THEME['card'], fg='#ffffff', insertbackground='#ffffff',
-            relief='flat', font=('Segoe UI', 10), highlightbackground=THEME['border'], highlightcolor=THEME['accent'], highlightthickness=1
-        ).pack(fill='x', padx=16, pady=(4, 10), ipady=5)
+        add_entry(note_var)
+        add_label('Свой прокси (необязательно): socks5://логин:пароль@хост:порт')
+        proxy_var = tk.StringVar()
+        add_entry(proxy_var, font=(self.fonts['mono'], 9))
 
-        tk.Label(dlg, text='Цвет метки:', bg=THEME['bg'], fg=THEME['fg'], font=('Segoe UI', 9), anchor='w').pack(fill='x', padx=16, pady=(0, 4))
-        sw_holder = tk.Frame(dlg, bg=THEME['bg'])
-        sw_holder.pack(fill='x', padx=13, pady=(0, 10))
+        add_label('Цвет метки:')
+        sw_holder = tk.Frame(left, bg=THEME['bg'])
+        sw_holder.pack(fill='x', pady=(0, 8))
         picked_color = self._build_color_swatch_picker(sw_holder, initial_color='green')
 
-        vault_var = tk.BooleanVar(value=False)
+        vault_var = tk.BooleanVar()
         tk.Checkbutton(
-            dlg, text='Создать как изолированный Сейф (отдельный --user-data-dir, нулевая связь с другими)',
-            variable=vault_var, bg=THEME['bg'], fg='#38bdf8', selectcolor=THEME['card'],
+            left, text='Изолированный Сейф (ничего общего с другими профилями)',
+            variable=vault_var, command=lambda: refresh_card(),
+            bg=THEME['bg'], fg='#38bdf8', selectcolor=THEME['card'],
             activebackground=THEME['bg'], activeforeground='#7dd3fc', font=('Segoe UI', 9, 'bold')
-        ).pack(anchor='w', padx=16, pady=(0, 6))
-
+        ).pack(anchor='w')
         open_now_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(
-            dlg, text='Сразу открыть новый профиль на странице входа в Google',
-            variable=open_now_var, bg=THEME['bg'], fg=THEME['fg'], selectcolor=THEME['card'],
+        open_now_cb = tk.Checkbutton(
+            left, variable=open_now_var, bg=THEME['bg'], fg=THEME['fg'], selectcolor=THEME['card'],
             activebackground=THEME['bg'], activeforeground='#ffffff', font=('Segoe UI', 9)
-        ).pack(anchor='w', padx=16, pady=(0, 12))
+        )
+        open_now_cb.pack(anchor='w')
 
-        bar = tk.Frame(dlg, bg=THEME['bg'])
-        bar.pack(fill='x', padx=16, pady=(0, 14))
+        # --- Правая колонка: карточка готовности ---
+        head_lbl = tk.Label(card, bg=THEME['card'], font=('Segoe UI', 11, 'bold'), anchor='w', justify='left', wraplength=380)
+        head_lbl.pack(fill='x', padx=14, pady=(12, 0))
+        region_lbl = tk.Label(card, bg=THEME['card'], fg=THEME['fg_sec'], font=('Segoe UI', 9), anchor='w')
+        region_lbl.pack(fill='x', padx=14, pady=(2, 8))
+        check_btn = OledButton(
+            card, text='Проверить готовность', command=lambda: run_probe(), variant='secondary',
+            height=30, padx=12, bg_parent=THEME['card'],
+        )
+        check_btn.pack(side='bottom', anchor='w', padx=14, pady=(6, 12))
+        checks_box = tk.Frame(card, bg=THEME['card'])
+        checks_box.pack(fill='both', expand=True, padx=14)
+
+        # probe: результат последней проверки и поле прокси, для которого он получен
+        ui = {'busy': False, 'auto_name': None, 'probe': None}
+
+        def probe_is_current():
+            probe = ui['probe']
+            return bool(probe and probe['text'] == proxy_var.get().strip())
+
+        def current_geo():
+            """(состояние системной сети, гео прокси, прокси задан, прокси не ответил)."""
+            if probe_is_current():
+                probe = ui['probe']
+                return self.ip_state, probe['geo'], probe['via_proxy'], probe['via_proxy'] and not probe['geo']
+            return self.ip_state, None, bool(proxy_var.get().strip()), False
+
+        def current_region():
+            st, geo, via_proxy, _failed = current_geo()
+            # Прокси без ответа: регион системной сети к нему не относится
+            return self._resolve_target_region(st, proxy_geo=(geo or {}) if via_proxy else None)
+
+        def current_readiness():
+            st, geo, via_proxy, failed = current_geo()
+            reg, is_fallback = current_region()
+            return evaluate_registration_readiness(
+                st, geo, None if is_fallback else reg,
+                self._registration_options(bool(vault_var.get()), via_proxy, failed),
+            )
+
+        def refresh_card():
+            ready = current_readiness()
+            signup = mode_var.get() == 'signup'
+            color = {'ready': THEME['good'], 'warn': THEME['warn'], 'block': THEME['bad']}[ready['level']]
+            if ui['busy']:
+                head_lbl.config(text='Проверяю IP, Google Terms и репутацию…', fg=THEME['fg_sec'])
+            elif signup:
+                head_lbl.config(text=ready['headline'], fg=color)
+            else:
+                head_lbl.config(text='Состояние сети (для справки)', fg=color)
+            region_lbl.config(text=(
+                '  ·  '.join(x for x in (ready['country_label'], ready['timezone']) if x)
+                if ready['country'] else 'Страна ещё не определена'
+            ))
+            for w in checks_box.winfo_children():
+                w.destroy()
+            marks = {'ok': ('✓', THEME['good']), 'warn': ('⚠', THEME['warn']), 'block': ('✕', THEME['bad'])}
+            for chk in ready['checks']:
+                mark, fg = marks[chk['status']]
+                tk.Label(
+                    checks_box, text=f"{mark}  {chk['title']}", bg=THEME['card'], fg=fg,
+                    font=('Segoe UI', 9, 'bold'), anchor='w', justify='left', wraplength=380,
+                ).pack(fill='x', pady=(3, 0))
+                if chk['detail'] and chk['status'] != 'ok':
+                    tk.Label(
+                        checks_box, text=chk['detail'], bg=THEME['card'], fg=THEME['fg_sec'],
+                        font=('Segoe UI', 8), anchor='w', justify='left', wraplength=360,
+                    ).pack(fill='x', padx=(18, 0))
+            if signup:
+                tk.Label(
+                    checks_box, text='\n'.join(ready['advisories']), bg=THEME['card'], fg=THEME['muted'],
+                    font=('Segoe UI', 8), anchor='w', justify='left', wraplength=380,
+                ).pack(fill='x', pady=(8, 0))
+            if signup:
+                names = [p.get('name') for p in self.profiles]
+                is_vault = bool(vault_var.get())
+                cc = '' if ready['country'] in BLOCKED_AI_COUNTRIES else ready['country']
+                auto = build_default_account_name(cc, next_account_number(names, cc, is_vault), is_vault)
+            else:
+                auto = f"Аккаунт {next_dir.replace('Profile ', '#')}"
+            # Имя, которое пользователь правил руками, не трогаем
+            if ui['auto_name'] is None or name_var.get() == ui['auto_name']:
+                name_var.set(auto)
+                ui['auto_name'] = auto
+
+        def on_mode_changed():
+            signup = mode_var.get() == 'signup'
+            vault_var.set(signup)
+            open_now_cb.config(text=(
+                'Сразу открыть страницу регистрации Google' if signup else 'Сразу открыть страницу входа в Google'))
+            refresh_card()
+
+        def set_busy(busy):
+            ui['busy'] = busy
+            for b in (check_btn, create_btn):
+                b.config(state='disabled' if busy else 'normal')
+
+        def run_probe(on_ready=None):
+            if ui['busy']:
+                return
+            text = proxy_var.get().strip()
+            try:
+                spec = self._resolve_entered_proxy(text)
+            except ValueError as e:
+                messagebox.showerror('Некорректный прокси', str(e), parent=dlg)
+                return
+            # curl не видит системный прокси Windows, а Chrome через него пойдёт — проверяем его явно
+            sys_px = '' if spec else self._pinned_system_proxy()
+            set_busy(True)
+            refresh_card()
+
+            def worker():
+                st, geo, fwd = None, None, None
+                try:
+                    if spec and spec['username']:
+                        # Временный форвардер: пароль не попадает в командную строку curl
+                        fwd = LocalAuthProxyForwarder(
+                            spec['scheme'], spec['host'], spec['port'], spec['username'], spec['password'])
+                        fwd.start()
+                        geo = check_registration_proxy(fwd.proxy_url)
+                    elif spec or sys_px:
+                        geo = check_registration_proxy(spec['base_url'] if spec else sys_px)
+                    # Системная сеть нужна и при прокси: по ней видна утечка IPv6
+                    st = check_ip_and_ai_services()
+                except Exception:
+                    pass  # пустой результат ниже трактуется как «не проверено» / «прокси не ответил»
+                finally:
+                    if fwd is not None:
+                        fwd.stop()
+
+                def done():
+                    if st:
+                        self._apply_ip_state(st)
+                    try:
+                        if not dlg.winfo_exists():
+                            return
+                        ui['probe'] = {
+                            'text': text, 'geo': geo, 'via_proxy': bool(spec or sys_px),
+                            'ok': bool(st or geo), 'ts': time.monotonic(),
+                        }
+                        set_busy(False)
+                        refresh_card()
+                    except tk.TclError:
+                        return
+                    if on_ready and probe_is_current():
+                        on_ready()
+                try:
+                    self.root.after(0, done)
+                except Exception:
+                    pass
+            threading.Thread(target=worker, daemon=True).start()
 
         def on_create():
-            display_name = name_var.get().strip() or next_dir
-            note_val = note_var.get().strip()
-            color_val = picked_color[0]
+            if ui['busy']:
+                return
+            needs_probe = mode_var.get() == 'signup' or bool(proxy_var.get().strip())
+            probe_fresh = probe_is_current() and ui['probe']['ok'] and time.monotonic() - ui['probe']['ts'] < 60
+            if needs_probe and not probe_fresh:
+                run_probe(on_ready=create_now)
+            else:
+                create_now()
+
+        def create_now():
+            signup = mode_var.get() == 'signup'
             open_now = bool(open_now_var.get())
             is_vault = bool(vault_var.get())
-            reg, _ = self._resolve_target_region()
-            chrome_exe = find_chrome()
-            chrome_running = bool(get_running_chrome_pids(exclude_iso=True))
+            if signup and open_now:
+                ready = current_readiness()
+                # Без данных о сети регистрацию не открываем: проверка только что не удалась
+                if not ready['can_launch'] or not ready['country']:
+                    self._show_registration_blocked(ready, parent=dlg)
+                    return
             try:
-                if is_vault:
-                    new_row = create_vault_profile(
-                        VAULTS_DIR, display_name,
-                        patch_prefs_fn=patch_prefs_dict,
-                        harden_fn=harden_user_data,
-                        region=reg, chrome_exe=chrome_exe, browser=get_active_browser(),
-                    )
-                else:
-                    new_row = create_new_profile_dir(
-                        display_name,
-                        user_data_dir=browser_user_data_dir(),
-                        region=reg,
-                        update_local_state=not chrome_running,
-                    )
+                spec = self._resolve_entered_proxy(proxy_var.get())
+            except ValueError as e:
+                messagebox.showerror('Некорректный прокси', str(e), parent=dlg)
+                return
+            if spec and not self._confirm_proxy_dns_leak(spec['base_url'], dlg):
+                return
+            reg, is_fallback = current_region()
+            home_cc = '' if is_fallback or reg['country'] in BLOCKED_AI_COUNTRIES else reg['country']
+            display_name = name_var.get().strip() or next_dir
+            probe_geo = current_geo()[1]
+            try:
+                new_row = self._create_account_profile(
+                    display_name, is_vault, reg, home_country=home_cc,
+                    color=picked_color[0], note=note_var.get().strip(), proxy_spec=spec,
+                )
             except Exception as e:
                 messagebox.showerror('Ошибка создания профиля', str(e), parent=dlg)
                 return
-
-            self._set_profile_meta(new_row['dir'], color=color_val, note=note_val)
             self.reload_profiles(select_dir=new_row['dir'])
             dlg.destroy()
 
-            if open_now:
-                px, is_custom = self._resolve_profile_proxy_for_check(new_row)
-                self._prepare_fresh_ip_then(
-                    lambda st, cur_ip, proxy_geo: self._do_launch_selected(
-                        new_row, st, cur_ip, start_url='https://accounts.google.com/', proxy_geo=proxy_geo
-                    ),
-                    proxy=px, is_custom_proxy=is_custom,
-                )
+            if open_now and signup:
+                self._launch_signup(new_row, probe_geo)
+            elif open_now:
+                self._open_url_in_profile(new_row, build_signup_url('signin'))
             else:
                 kind_txt = 'изолированный Сейф' if is_vault else f"профиль {new_row['dir']}"
                 messagebox.showinfo(
@@ -283,12 +501,15 @@ class HubDialogsMixin:
                     f"Откройте его из списка, чтобы войти в Google-аккаунт."
                 )
 
-        OledButton(
-            bar, text='Создать профиль', command=on_create, variant='primary', height=32, padx=12,
-        ).pack(side='left')
+        create_btn = OledButton(bar, text='Создать профиль', command=on_create, variant='primary', height=32, padx=12)
+        create_btn.pack(side='left')
         OledButton(
             bar, text='Отмена', command=dlg.destroy, variant='secondary', height=32, padx=12,
         ).pack(side='right')
+        proxy_var.trace_add('write', lambda *_: refresh_card())
+        on_mode_changed()
+        name_ent.focus_set()
+        name_ent.select_range(0, tk.END)
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
         dlg.bind('<Return>', lambda _e: on_create())
 
@@ -699,11 +920,7 @@ class HubDialogsMixin:
                 return
             row = all_profs[idx]
             dlg.destroy()
-            px, is_custom = self._resolve_profile_proxy_for_check(row)
-            self._prepare_fresh_ip_then(
-                lambda st, cur_ip, proxy_geo: self._do_launch_selected(row, st, cur_ip, start_url=u, proxy_geo=proxy_geo),
-                proxy=px, is_custom_proxy=is_custom,
-            )
+            self._open_url_in_profile(row, u)
 
         OledButton(
             bar, text='Открыть в выбранном профиле', command=on_go, variant='primary', height=32, padx=12,
