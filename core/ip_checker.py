@@ -296,7 +296,7 @@ def check_proxy_geo(proxy, timeout=4):
 
     Использует только уже применяемые в Хабе сервисы: Cloudflare trace, ipinfo.io/json
     и при неизвестных IANA-зоне и стране — ip-api.com для подбора utc_offset.
-    Возвращает {'ip', 'country', 'iana_tz', 'utc_offset', 'city'} или None при сбое/мусоре."""
+    Возвращает {'ip', 'country', 'iana_tz', 'utc_offset', 'city', 'org'} или None при сбое/мусоре."""
     proxy_args = build_curl_proxy_args(proxy)
     if not proxy_args:
         return None
@@ -315,6 +315,7 @@ def check_proxy_geo(proxy, timeout=4):
     country = (tr.get('loc') or '').strip().upper()
     iana_tz = ''
     city = ''
+    org = ''
     utc_offset = None
 
     try:
@@ -331,6 +332,7 @@ def check_proxy_geo(proxy, timeout=4):
                     country = info_cc
                 iana_tz = str(info.get('timezone') or '').strip()
                 city = str(info.get('city') or '').strip()
+                org = str(info.get('org') or '').strip()
                 off_val = info.get('offset')
                 if isinstance(off_val, (int, float)) and not isinstance(off_val, bool):
                     utc_offset = off_val
@@ -372,12 +374,44 @@ def check_proxy_geo(proxy, timeout=4):
         'iana_tz': iana_tz,
         'utc_offset': utc_offset,
         'city': city,
+        'org': org,
     }
 
 
-def _curl_request(url, method='GET', headers=None, data=None, follow=True, timeout=5):
+def check_registration_proxy(proxy, timeout=5):
+    """REG-2: check_proxy_geo + то, что важно при регистрации: Google Terms и репутация IP через сам прокси.
+
+    Данные системной сети к прокси не относятся. Сервис не ответил — поле остаётся 'unknown' / None."""
+    geo = check_proxy_geo(proxy, timeout=timeout)
+    if not geo:
+        return None
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_terms = ex.submit(
+            _curl_request, 'https://policies.google.com/terms?hl=en', 'GET', None, None, True, timeout, proxy)
+        f_risk = ex.submit(
+            _curl_request, 'https://api.ipquery.io/?format=json', 'GET', None, None, True, timeout, proxy)
+        terms_body = f_terms.result()['body']
+        risk_body = f_risk.result()['body']
+    geo['g_terms'] = _parse_google_terms_country(terms_body)
+    geo['g_terms_code'] = _short_terms_code(geo['g_terms'])
+    geo['flags'], geo['clean_level'] = [], None
+    try:
+        risk = json.loads(risk_body).get('risk')
+    except (ValueError, AttributeError):
+        risk = None
+    if isinstance(risk, dict) and risk:
+        geo['flags'] = [name for key, name in (
+            ('is_tor', 'Tor'), ('is_vpn', 'VPN'), ('is_proxy', 'Proxy'), ('is_datacenter', 'Datacenter/Hosting'),
+        ) if risk.get(key)]
+        score = risk.get('risk_score')
+        risky = isinstance(score, (int, float)) and score >= 33
+        geo['clean_level'] = 'warn' if geo['flags'] or risky else 'good'
+    return geo
+
+
+def _curl_request(url, method='GET', headers=None, data=None, follow=True, timeout=5, proxy=''):
     ua = get_chrome_user_agent()
-    cmd = ['curl.exe', '-s', '-i', '--max-time', str(timeout), '-A', ua]
+    cmd = ['curl.exe', '-s', '-i', '--max-time', str(timeout), '-A', ua] + build_curl_proxy_args(proxy)
     if follow:
         cmd.append('-L')
     if method and method != 'GET':

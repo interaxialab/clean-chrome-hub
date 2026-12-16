@@ -5,7 +5,67 @@ from core.hub_env import *  # noqa: F401,F403
 
 
 class HubLaunchMixin:
+    def _open_url_in_profile(self, row, url):
+        """Открывает url в профиле/Сейфе обычным защищённым запуском со свежей проверкой IP."""
+        px, is_custom = self._resolve_profile_proxy_for_check(row)
+        self._prepare_fresh_ip_then(
+            lambda st, cur_ip, proxy_geo: self._do_launch_selected(row, st, cur_ip, start_url=url, proxy_geo=proxy_geo),
+            proxy=px, is_custom_proxy=is_custom,
+        )
+
+    def _registration_options(self, is_vault, has_proxy=False, proxy_failed=False):
+        """Флаги для evaluate_registration_readiness; VPN Guard без TUN-адаптера не защищает."""
+        return {
+            'is_vault': is_vault,
+            'kill_switch': bool(self.kill_switch_var.get()),
+            'doh': bool(self.doh_var.get()),
+            'geo_sync': bool(self.geo_sync_var.get()),
+            'speech_block': bool(self.speech_block_var.get()),
+            'vpn_guard': bool(self.vpn_guard_var.get() and self.active_vpn_adapter),
+            'has_custom_proxy': has_proxy,
+            'proxy_failed': proxy_failed,
+        }
+
+    def _show_registration_blocked(self, ready, parent=None):
+        reasons = [c for c in ready['checks'] if c['status'] == 'block'] or ready['checks'][:1]
+        lines = '\n'.join(f"• {c['title']}. {c['detail']}" for c in reasons)
+        messagebox.showwarning(
+            'Регистрация остановлена',
+            f"Сейчас регистрировать аккаунт нельзя:\n\n{lines}\n\n"
+            f"Включите или смените VPN либо укажите зарубежный прокси и повторите проверку.",
+            parent=parent or self.root,
+        )
+
+    def _launch_signup(self, row, probe_geo=None):
+        """REG-2: страница регистрации Google; готовность ещё раз проверяется прямо перед запуском."""
+        px, is_custom = self._resolve_profile_proxy_for_check(row)
+
+        def on_fresh(st, cur_ip, proxy_geo):
+            geo = proxy_geo
+            if geo and probe_geo and geo.get('ip') == probe_geo.get('ip'):
+                geo = {**probe_geo, **geo}  # Google Terms и репутация того же IP уже проверены в диалоге
+            reg, is_fallback = self._resolve_target_region(st, proxy_geo=(geo or {}) if is_custom else None)
+            if not is_custom:
+                self._ensure_vpn_gateway()
+            opts = self._registration_options(bool(row.get('is_vault')), is_custom, is_custom and not geo)
+            # Перед запуском важен не адаптер, а реально поднятый шлюз
+            opts['vpn_guard'] = bool(opts['vpn_guard'] and self.vpn_gateway and self.vpn_gateway.is_running)
+            ready = evaluate_registration_readiness(st, geo, None if is_fallback else reg, opts)
+            if not ready['can_launch'] or not ready['country']:
+                self.event_log.record('account', 'Регистрация остановлена проверкой готовности', level='warn')
+                self._show_registration_blocked(ready)
+                return
+            if self._do_launch_selected(row, st, cur_ip, start_url=build_signup_url('signup'), proxy_geo=proxy_geo):
+                self.event_log.record(
+                    'account', f"Открыта регистрация Google (регион={ready['country']}, IP={ready['ip_type']})", level='good')
+                self._tray_notify(
+                    'Регистрация Google-аккаунта',
+                    'После регистрации проверьте регион: ПКМ по профилю → Проверить регион аккаунта (Google Terms).')
+
+        self._prepare_fresh_ip_then(on_fresh, proxy=px, is_custom_proxy=is_custom)
+
     def _do_launch_selected(self, row, st, cur_ip, start_url=None, proxy_geo=None):
+        """Запуск профиля; True — браузер запущен или перезапускается, None — запуск отменён."""
         is_vault = bool(row.get('is_vault'))
         prof_meta = self._get_profile_meta(row['dir'])
         try:
@@ -92,9 +152,9 @@ class HubLaunchMixin:
                     lambda: kill_pids(get_running_chrome_pids(exclude_iso=False, match_token=vault_token, exe_name=self._row_exe_name(row))),
                     lambda: self._finish_launch_vault(row, reg, chrome_exe, args, cur_ip, vault_token, effective_proxy, expected_country=expected_country),
                 )
-                return
+                return True
             self._finish_launch_vault(row, reg, chrome_exe, args, cur_ip, vault_token, effective_proxy, expected_country=expected_country)
-            return
+            return True
 
         active_meta = read_lock_info(lock_all_path())
         if active_meta:
@@ -112,7 +172,7 @@ class HubLaunchMixin:
             conflict_reason = launch_conflict(active_meta, effective_proxy, reg['country'])
             if not conflict_reason:
                 subprocess.Popen([chrome_exe] + args)
-                return
+                return True
             # Chrome уже открыт Хабом с ДРУГИМ прокси или регионом: новые флаги будут проигнорированы,
             # и профиль молча унаследует чужой прокси/язык/гео. Только полный перезапуск.
             if not self._confirm_proxy_restart(row, active_meta, effective_proxy, reg['country'], reason=conflict_reason):
@@ -123,7 +183,7 @@ class HubLaunchMixin:
                     lock_all_path(), lambda: self._do_launch_selected(row, st, cur_ip, start_url=start_url, proxy_geo=active_proxy_geo)
                 )
             self._run_kill_async(lambda: kill_pids(get_running_chrome_pids(exclude_iso=True)), after_conflict_kill)
-            return
+            return True
 
         running = get_running_chrome_pids(exclude_iso=True)
         if running:
@@ -137,9 +197,10 @@ class HubLaunchMixin:
                 lambda: kill_pids(running),
                 lambda: self._finish_launch_regular(reg, chrome_exe, args, cur_ip, effective_proxy, expected_country=expected_country),
             )
-            return
+            return True
 
         self._finish_launch_regular(reg, chrome_exe, args, cur_ip, effective_proxy, expected_country=expected_country)
+        return True
 
     def _spawn_watcher(
         self, mode, orig_tz, reg, chrome_exe, clean_dir, chrome_args, expected_ip,
