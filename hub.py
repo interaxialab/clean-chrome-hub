@@ -9,6 +9,7 @@
 - `core/win_system.py`     — GeoID, crash-recovery, нативный Win32 системный трей
 - `core/win_net.py`        — Win32 TUN/VPN адаптеры, поиск VPN-клиентов, сокетный шлюз (0 мс)
 - `core/win_proc.py`       — Win32 PEB поиск chrome.exe (< 10 мс), Single-Instance и IPC
+- `core/kill_switch.py`    — логика Kill-Switch (встраивается в watcher)
 - `core/ai_guard.py`       — Win32-сторож настольных AI-программ
 - `core/privacy_shield.py` — read-only аудит утечек и обратимый HKCU user-щит (без UAC)
 - `core/vault_trash.py`    — изолированные Сейфы и обратимая 30-дневная Корзина
@@ -74,6 +75,7 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         self._tz_refreshing = False
         self._tz_poll_active = False
         self._launching = False
+        self._ks_state = 'idle'
         self._last_focus_reload = 0.0
         self.update_info = None
         self._checking_update = False
@@ -563,6 +565,10 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         return out
 
     _PROXY_PW_PLACEHOLDER = '••••••'
+    _KS_BLIND_TEXT = (
+        'Kill-Switch не видит IP и не заметит обрыв VPN. '
+        'Проверьте VPN, при сомнении закройте браузер.'
+    )
 
     @staticmethod
     def _proxy_display_text(base_url, creds):
@@ -837,8 +843,25 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
             self.seasonal_var.set(False)  # 1 марта 2027: тема гаснет сама, без перезапуска
             self._apply_seasonal_theme()
         self.active_vpn_adapter = get_best_vpn_adapter()
+        self._sync_kill_switch_state()
         self._refresh_protection_layers()
         self.root.after(5000, self._poll_vpn_adapter)
+
+    def _sync_kill_switch_state(self):
+        """Читает реальное состояние слежения из watcher и сообщает, когда Kill-Switch «ослеп»."""
+        prev, cur = self._ks_state, read_kill_switch_state()
+        self._ks_state = cur
+        if cur == prev:
+            return
+        if cur == 'blind':
+            self.event_log.record('kill_switch', 'Kill-Switch не может проверить IP: узлы не отвечают', level='warn')
+            self._show_alert_banner(self._KS_BLIND_TEXT)
+            self._tray_notify('Kill-Switch не видит IP', self._KS_BLIND_TEXT, 'warn')
+        elif prev == 'blind':
+            if self.alert_lbl.cget('text') == self._KS_BLIND_TEXT:
+                self._hide_alert_banner()
+            if cur == 'watching':
+                self.event_log.record('kill_switch', 'Kill-Switch снова следит за IP', level='good')
 
     def _on_vpn_tunnel_dropped(self, _if_index, adapter_name):
         # Вызывается из фонового потока шлюза — kill Chrome и откат пояса делаем вне GUI-потока
@@ -1164,7 +1187,7 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
     def launch_isolated(self):
         px, is_custom = self._resolve_profile_proxy_for_check(None)
         self._prepare_fresh_ip_then(
-            lambda st, cur_ip, _proxy_geo: self._do_launch_isolated(st, cur_ip),
+            lambda st, cur_ip, proxy_geo: self._do_launch_isolated(st, cur_ip, proxy_geo=proxy_geo),
             proxy=px, is_custom_proxy=is_custom,
         )
 

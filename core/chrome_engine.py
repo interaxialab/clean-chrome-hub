@@ -41,6 +41,7 @@ from core.constants import (
     USER_DATA_DIR,
     WATCH_PY,
 )
+from core.kill_switch import KS_BLIND, KS_WATCHING, is_ipv4
 from core.win_proc import get_chrome_pids
 
 
@@ -239,7 +240,14 @@ def proxy_conflict(active_meta, effective_proxy):
     return launch_conflict(active_meta, effective_proxy, region='') == 'proxy'
 
 
-WATCHER_SOURCE = r'''import ctypes, glob, json, os, re, shutil, subprocess, sys, threading, time
+def _read_kill_switch_module():
+    """Код core/kill_switch.py для встраивания в watcher (он работает отдельным файлом в %TEMP%)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'kill_switch.py')
+    with open(path, 'r', encoding='utf-8') as f:
+        return f.read()
+
+
+_WATCHER_TEMPLATE = r'''import ctypes, glob, json, os, re, shutil, subprocess, sys, threading, time
 from ctypes import wintypes
 
 user32 = ctypes.windll.user32
@@ -252,7 +260,8 @@ user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 
 CREATE_NO_WINDOW = 0x08000000
-IP_RE = re.compile(r'^[\da-fA-F\.:]+$')
+
+# __KILL_SWITCH_MODULE__
 
 def pid_alive(pid):
     h = kernel32.OpenProcess(0x1000, False, int(pid))
@@ -307,57 +316,6 @@ def has_visible_chrome(target_pids=None):
         return True
     user32.EnumWindows(ENUM_CB(cb), 0)
     return bool(found)
-
-def _valid_ip(val):
-    s = (val or '').strip()
-    return bool(s and ('.' in s or ':' in s) and IP_RE.match(s))
-
-def _build_proxy_args(proxy=''):
-    px = (proxy or '').strip().rstrip('/')
-    if not px:
-        return []
-    low = px.lower()
-    if low.startswith('socks5h://'):
-        return ['--socks5-hostname', px[len('socks5h://'):]]
-    if low.startswith('socks5://'):
-        return ['--socks5-hostname', px[len('socks5://'):]]
-    return ['-x', px]
-
-def quick_check_ip(timeout=2, proxy=''):
-    proxy_args = _build_proxy_args(proxy)
-    for url, is_trace in (
-        ('https://1.1.1.1/cdn-cgi/trace', True),
-        ('https://www.cloudflare.com/cdn-cgi/trace', True),
-        ('https://icanhazip.com', False),
-        ('https://api.ipify.org', False),
-    ):
-        try:
-            cmd = ['curl.exe', '-s', '--max-time', str(timeout)] + proxy_args + [url]
-            out = subprocess.check_output(
-                cmd,
-                stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW
-            ).decode('utf-8', 'ignore').strip()
-        except Exception:
-            continue
-        if not out:
-            continue
-        if is_trace:
-            ip_val, loc_val = '', ''
-            for ln in out.splitlines():
-                if '=' in ln:
-                    k, v = ln.split('=', 1)
-                    k = k.strip()
-                    if k == 'ip':
-                        ip_val = v.strip()
-                    elif k == 'loc':
-                        loc_val = v.strip().upper()
-            if _valid_ip(ip_val):
-                return ip_val, loc_val
-        else:
-            first = out.splitlines()[0].strip()
-            if _valid_ip(first):
-                return first, ''
-    return None, ''
 
 def kill_all_chrome():
     subprocess.run(
@@ -446,6 +404,7 @@ expected_ip = (job.get('expected_ip') or '').strip()
 expected_country = (job.get('expected_country') or '').strip().upper()
 poll_interval = float(job.get('poll_interval', 2.0))
 kill_event_path = job.get('kill_event_path', '')
+ks_state_path = job.get('ks_state_path', '')
 my_lock = job['my_lock']
 peer_locks = job.get('peer_locks', [])
 
@@ -470,6 +429,12 @@ def _restore_tz_and_geo(force=False):
         except OSError:
             pass
 
+if ks_state_path and os.path.exists(ks_state_path):
+    try:
+        os.remove(ks_state_path)  # остался от аварийно завершённого watcher
+    except OSError:
+        pass
+
 lock_meta = {
     'pid': os.getpid(),
     'mode': mode,
@@ -488,35 +453,30 @@ with open(my_lock, 'w', encoding='utf-8') as f:
 stop_event = threading.Event()
 killed_by_ks = [False]
 
-def kill_switch_loop():
-    if not kill_switch or not _valid_ip(expected_ip):
-        return
-    wait_sec = poll_interval
-    while not stop_event.wait(wait_sec):
-        cur_ip, cur_loc = quick_check_ip(timeout=2, proxy=proxy)
-        if not cur_ip:
-            # Сеть временно пропала / VPN переподключается — проверяем чаще
-            wait_sec = 0.5
-            continue
-        wait_sec = poll_interval
-        if cur_ip != expected_ip:
-            killed_by_ks[0] = True
-            kill_all_chrome()
-            _restore_tz_and_geo(force=True)
-            write_kill_event(kill_event_path, {
-                'reason': 'ip_changed',
-                'old_ip': expected_ip,
-                'new_ip': cur_ip,
-                'old_country': expected_country,
-                'new_country': cur_loc,
-                'ts': time.time(),
-            })
-            stop_event.set()
-            return
+def on_ip_changed(new_ip, new_loc):
+    killed_by_ks[0] = True
+    kill_all_chrome()
+    _restore_tz_and_geo(force=True)
+    write_kill_event(kill_event_path, {
+        'reason': 'ip_changed',
+        'old_ip': expected_ip,
+        'new_ip': new_ip,
+        'old_country': expected_country,
+        'new_country': new_loc,
+        'ts': time.time(),
+    })
+    stop_event.set()
 
-ks_thread = threading.Thread(target=kill_switch_loop, daemon=True)
-if kill_switch and _valid_ip(expected_ip):
-    ks_thread.start()
+if kill_switch and is_ipv4(expected_ip):
+    ks_monitor = KillSwitchMonitor(
+        expected_ip,
+        probe_first=lambda: probe_first_ip(timeout=2, proxy=proxy),
+        probe_all=lambda: probe_ip_sources(timeout=2, proxy=proxy),
+        on_state=lambda state: write_state_file(ks_state_path, state),
+    )
+    threading.Thread(
+        target=run_kill_switch, args=(ks_monitor, stop_event, poll_interval, on_ip_changed), daemon=True
+    ).start()
 
 proc = None
 try:
@@ -562,7 +522,7 @@ finally:
     stop_event.set()
     if killed_by_ks[0] or not peer_lock_alive(peer_locks, exclude=my_lock):
         _restore_tz_and_geo(force=killed_by_ks[0])
-    for fp in (my_lock, job_path):
+    for fp in (my_lock, job_path, ks_state_path):
         try:
             if fp and os.path.exists(fp):
                 os.remove(fp)
@@ -589,6 +549,7 @@ finally:
             if os.path.isdir(dp):
                 shutil.rmtree(dp, ignore_errors=True)
 '''
+WATCHER_SOURCE = _WATCHER_TEMPLATE.replace('# __KILL_SWITCH_MODULE__', _read_kill_switch_module())
 
 _WIN_TZ_CACHE = None
 
@@ -952,6 +913,37 @@ def read_active_pid_locks(temp_dir=TEMP_DIR):
             meta['lock_path'] = p
             out.append(meta)
     return out
+
+
+def kill_switch_state_path(lock_path):
+    """Файл состояния слежения рядом с lock-файлом watcher (не попадает под pid_lock_glob)."""
+    return os.path.splitext(lock_path)[0] + '.ks'
+
+
+def read_kill_switch_state(lock_paths=None):
+    """Что на самом деле делает Kill-Switch в открытых Хабом браузерах (худшее состояние из всех).
+
+    'idle' — браузеров нет; 'watching' — следит; 'blind' — узлы проверки IP не отвечают;
+    'unarmed' — браузер открыт без слежения (не был известен исходный IP или защиту включили позже)."""
+    paths = lock_paths if lock_paths is not None else all_lock_paths() + list_pid_lock_paths()
+    states = set()
+    for lp in paths:
+        meta = read_lock_info(lp)
+        if not meta or 'kill_switch' not in meta:
+            continue
+        if not meta.get('kill_switch') or not is_ipv4(meta.get('expected_ip')):
+            states.add('unarmed')
+            continue
+        try:
+            with open(kill_switch_state_path(lp), 'r', encoding='utf-8') as f:
+                blind = json.load(f).get('state') == KS_BLIND
+        except (OSError, ValueError, AttributeError):
+            blind = False
+        states.add(KS_BLIND if blind else KS_WATCHING)
+    for st in (KS_BLIND, 'unarmed', KS_WATCHING):
+        if st in states:
+            return st
+    return 'idle'
 
 
 def any_watcher_alive():

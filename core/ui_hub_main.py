@@ -749,7 +749,13 @@ class HubMainUIMixin:
 
         set_pill('webrtc', 'WebRTC · Пояс · Язык', good_s)
         set_pill('geoid', 'Регион ОС' if self.geo_sync_var.get() else 'Регион ОС · выкл', good_s if self.geo_sync_var.get() else off_s)
-        set_pill('ks', 'Kill-Switch' if self.kill_switch_var.get() else 'Kill-Switch · выкл', good_s if self.kill_switch_var.get() else warn_s)
+        ks_problem = {'blind': 'нет связи', 'unarmed': 'не следит'}.get(self._ks_state, '')
+        if not self.kill_switch_var.get():
+            set_pill('ks', 'Kill-Switch · выкл', warn_s)
+        elif ks_problem:
+            set_pill('ks', f'Kill-Switch · {ks_problem}', warn_s)
+        else:
+            set_pill('ks', 'Kill-Switch', good_s)
 
         if self.vpn_guard_var.get():
             if self.vpn_gateway and self.vpn_gateway.is_running:

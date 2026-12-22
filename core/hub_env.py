@@ -60,7 +60,9 @@ from core.backup_manager import (
 from core.chrome_engine import (
     WATCHER_SOURCE,
     _atomic_write_json,
+    any_watcher_alive,
     build_chrome_hardening_args,
+    build_proxy_launch_args,
     build_region_config,
     clean_profile_dir,
     collect_tz_status_snapshot,
@@ -77,6 +79,7 @@ from core.chrome_engine import (
     has_pending_chrome_update,
     kill_all_chrome_processes,
     kill_pids,
+    kill_switch_state_path,
     launch_conflict,
     list_profile_dirs,
     list_windows_timezones,
@@ -87,7 +90,6 @@ from core.chrome_engine import (
     next_free_profile_dir,
     normalize_proxy_url,
     parse_proxy_spec,
-    build_proxy_launch_args,
     parse_windows_proxy_settings,
     patch_prefs_dict,
     pid_alive,
@@ -95,14 +97,14 @@ from core.chrome_engine import (
     proxy_conflict,
     proxy_dns_leak_warning,
     read_active_pid_locks,
+    read_kill_switch_state,
     read_lock_info,
     resolve_launch_region,
-    sanitize_app_config,
     resolve_windows_tz,
+    sanitize_app_config,
     save_app_config,
     set_tz,
     write_watcher,
-    any_watcher_alive,
 )
 from core.constants import (
     APP_VERSION,
@@ -177,6 +179,7 @@ from core.ip_checker import (
     quick_check_ip_timed,
     summarize_proxy_probe,
 )
+from core.kill_switch import is_ipv4, probe_ip_sources
 from core.privacy_shield import (
     apply_user_shield,
     get_autostart_status,

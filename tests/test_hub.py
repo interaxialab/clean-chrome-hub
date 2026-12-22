@@ -1215,9 +1215,9 @@ class TestP2Hardening(HubTestCase):
         self.assertNotIn('-x', cmd3)
         self.assertNotIn('--socks5-hostname', cmd3)
 
-        # 4) WATCHER_SOURCE использует proxy в quick_check_ip
+        # 4) WATCHER_SOURCE проверяет IP через прокси профиля
         compile(chrome_engine.WATCHER_SOURCE, 'watcher.py', 'exec')
-        self.assertIn('quick_check_ip(timeout=2, proxy=proxy)', chrome_engine.WATCHER_SOURCE)
+        self.assertIn('probe_first_ip(timeout=2, proxy=proxy)', chrome_engine.WATCHER_SOURCE)
         self.assertIn('--socks5-hostname', chrome_engine.WATCHER_SOURCE)
 
     # --- P2-7: предупреждение о локальном DNS для socks4://
@@ -3250,12 +3250,12 @@ class TestVisualsAndSeasonalTheme(HubTestCase):
         with mock.patch.object(ip_checker.subprocess, 'check_output', return_value=trace.encode()):
             self.assertEqual(ip_checker.quick_check_ip_timed(), ('203.0.113.24', 'JP', None, None))
 
-        # 4) Запасной URL: 1.1.1.1 падает, cloudflare.com пуст, icanhazip отвечает
+        # 4) Запасной URL: 1.1.1.1 падает, ipinfo пуст, узел Amazon отвечает
         seq = [OSError('fail'), out('', '0.010|0.020|0.050'), out('198.51.100.7\n', '0.050|0.080|0.090')]
         with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=seq) as m:
             self.assertEqual(ip_checker.quick_check_ip_timed(), ('198.51.100.7', '', 30, 90))
         self.assertEqual(m.call_count, 3)
-        self.assertEqual(m.call_args[0][0][-1], 'https://icanhazip.com')
+        self.assertEqual(m.call_args[0][0][-1], 'https://checkip.amazonaws.com')
         with mock.patch.object(ip_checker.subprocess, 'check_output', side_effect=OSError('offline')):
             self.assertEqual(ip_checker.quick_check_ip_timed(), (None, '', None, None))
 
@@ -4053,6 +4053,285 @@ class TestRegAccountWizard(HubTestCase):
             agents = f.read()
         self.assertIn('account_wizard.py', agents)
         self.assertLess(len(agents), 12000)
+
+
+class TestKillSwitchReliability(HubTestCase):
+    """Kill-Switch проверяется на поведении: без сети, без настоящих процессов браузера и без смены пояса ОС."""
+
+    IP = '203.0.113.5'
+    OTHER = '198.51.100.9'
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='clean_chrome_ks_')
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _monitor(self, first, confirm=(), **kw):
+        """first — ответы обычной проверки по очереди (последний повторяется), confirm — ответ всех узлов."""
+        from core import kill_switch as ks
+        seq = list(first)
+
+        def probe_first():
+            ans = seq.pop(0) if len(seq) > 1 else seq[0]
+            if isinstance(ans, Exception):
+                raise ans
+            return ans
+        return ks.KillSwitchMonitor(self.IP, probe_first, lambda: list(confirm), **kw)
+
+    def test_sources_are_ipv4_only_and_from_independent_networks(self):
+        from core import chrome_engine, ip_checker, kill_switch as ks
+        urls = [u for u, _ in ks.QUICK_IP_URLS]
+        self.assertTrue(any('1.1.1.1' in u for u in urls))
+        self.assertTrue(any('amazonaws.com' in u for u in urls))
+        self.assertTrue(any('ipinfo.io' in u for u in urls))
+        self.assertIs(ip_checker.QUICK_IP_URLS, ks.QUICK_IP_URLS)  # Хаб и watcher сверяют один и тот же IP
+        for bad in ('', None, '2001:db8::1', '999.1.1.1', '1.2.3', '<html>'):
+            self.assertFalse(ks.is_ipv4(bad), bad)
+        self.assertEqual(ks.parse_ip_answer('fl=1\nip=203.0.113.5\nloc=us\n', True), (self.IP, 'US'))
+        self.assertEqual(ks.parse_ip_answer('ip=2001:db8::1\nloc=US\n', True), (None, ''))
+        self.assertEqual(ks.parse_ip_answer('2001:db8::1\n', False), (None, ''))
+        # Модуль встраивается в watcher и не должен зависеть от core/
+        self.assertNotIn('__KILL_SWITCH_MODULE__', chrome_engine.WATCHER_SOURCE)
+        self.assertNotRegex(chrome_engine.WATCHER_SOURCE, r'(?m)^(?:from|import) core')
+
+    def test_blocked_primary_source_falls_back_to_other_networks(self):
+        from unittest import mock
+        from core import kill_switch as ks
+
+        def curl(cmd, **_kw):
+            if 'amazonaws' in cmd[-1]:
+                return b'198.51.100.9\n'
+            raise OSError('blocked')
+        with mock.patch.object(ks.subprocess, 'check_output', side_effect=curl) as m:
+            self.assertEqual(ks.probe_first_ip(proxy='socks5://127.0.0.1:1080'), (self.OTHER, ''))
+        for call in m.call_args_list:
+            self.assertIn('--socks5-hostname', call.args[0])
+
+    def test_silence_is_reported_as_blind_and_recovers(self):
+        now = [100.0]
+        states = []
+        mon = self._monitor([(None, '')], on_state=lambda s: states.append(s), clock=lambda: now[0])
+        for _ in range(3):
+            self.assertEqual(mon.step()[0], 'unknown')
+            now[0] += 2
+        self.assertEqual(states, [])  # короткий сбой сети — не повод для тревоги
+        now[0] += 10
+        mon.step()
+        mon.step()
+        self.assertEqual(states, ['blind'])
+        mon.probe_first = lambda: (self.IP, 'US')
+        self.assertEqual(mon.step()[0], 'ok')
+        self.assertEqual(states, ['blind', 'watching'])
+
+    def test_state_is_retried_until_written(self):
+        now = [0.0]
+        results = [False, True]
+        calls = []
+
+        def on_state(state):
+            calls.append(state)
+            return results.pop(0)
+        mon = self._monitor([(None, '')], on_state=on_state, clock=lambda: now[0])
+        for _ in range(6):
+            mon.step()
+            now[0] += 5
+        self.assertEqual(calls, ['blind', 'blind'])
+
+    def test_ip_change_needs_confirmation(self):
+        # Один узел ответил с другого маршрута, но исходный IP ещё виден — VPN жив
+        alive = self._monitor([(self.OTHER, 'RU')], confirm=[(self.OTHER, ''), (self.IP, 'US')])
+        self.assertEqual([alive.step()[0] for _ in range(5)], ['ok'] * 5)
+        # Исходный IP не видит никто — закрываем с первой же проверки
+        dropped = self._monitor([(self.OTHER, 'RU')], confirm=[(self.OTHER, 'RU')])
+        self.assertEqual(dropped.step(), ('kill', self.OTHER, 'RU'))
+        # Подтвердить некому: второе расхождение закрывает Chrome (fail-closed)
+        silent = self._monitor([(self.OTHER, 'RU')])
+        self.assertEqual([silent.step()[0] for _ in range(2)], ['unknown', 'kill'])
+
+    def test_probe_exception_does_not_stop_watching(self):
+        import threading
+        from core import kill_switch as ks
+        kills = []
+        mon = self._monitor([RuntimeError('boom'), (self.IP, 'US'), (self.OTHER, 'RU')], confirm=[(self.OTHER, 'RU')])
+        ks.run_kill_switch(mon, threading.Event(), 0.001, lambda ip, loc: kills.append((ip, loc)), retry_interval=0.001)
+        self.assertEqual(kills, [(self.OTHER, 'RU')])
+
+        # Chrome закрыли сами, пока шла проверка — срабатывания быть не должно
+        stop = threading.Event()
+        mon = self._monitor([(self.OTHER, 'RU')])
+        mon.probe_all = lambda: stop.set() or [(self.OTHER, 'RU')]
+        ks.run_kill_switch(mon, stop, 0.001, lambda *a: kills.append(a))
+        self.assertEqual(len(kills), 1)
+
+    def _run_watcher_part(self, expected_ip, curl):
+        """Исполняет настоящий код watcher до запуска браузера; curl и taskkill подменены."""
+        import subprocess
+        import sys
+        import time
+        from unittest import mock
+        from core import chrome_engine as ce
+        lock = os.path.join(self.tmp, 'w.pid')
+        job = {
+            'mode': 'all', 'orig_tz': '', 'chrome_exe': 'C:/none/cc_test_browser.exe', 'kill_switch': True,
+            'expected_ip': expected_ip, 'poll_interval': 0.01, 'my_lock': lock, 'expected_country': 'US',
+            'kill_event_path': os.path.join(self.tmp, 'ev.json'), 'ks_state_path': ce.kill_switch_state_path(lock),
+        }
+        job_path = os.path.join(self.tmp, 'job.json')
+        with open(job_path, 'w', encoding='utf-8') as f:
+            json.dump(job, f)
+        head, sep, _tail = ce.WATCHER_SOURCE.partition('proc = None\ntry:\n    proc = subprocess.Popen')
+        self.assertTrue(sep)
+        ns = {}
+        with mock.patch.object(subprocess, 'check_output', side_effect=curl) as m_curl, \
+             mock.patch.object(subprocess, 'run') as m_run, \
+             mock.patch.object(sys, 'argv', ['watch.py', job_path]):
+            exec(compile(head, 'watcher', 'exec'), ns)
+            ns['stop_event'].wait(3 if expected_ip else 0.1)
+            ns['stop_event'].set()
+            time.sleep(0.05)
+        return m_curl, m_run, job
+
+    def test_watcher_code_closes_browser_and_writes_event(self):
+        def curl(cmd, **_kw):
+            return b'ip=198.51.100.9\nloc=RU\n' if 'trace' in cmd[-1] else b'198.51.100.9\n'
+        _c, m_run, job = self._run_watcher_part(self.IP, curl)
+        self.assertEqual([c.args[0] for c in m_run.call_args_list], [['taskkill', '/F', '/IM', 'cc_test_browser.exe', '/T']])
+        ev = hub.consume_kill_event(job['kill_event_path'])
+        self.assertEqual((ev['old_ip'], ev['new_ip'], ev['new_country']), (self.IP, self.OTHER, 'RU'))
+
+    def test_watcher_without_baseline_is_shown_as_unarmed(self):
+        from core import chrome_engine as ce
+        m_curl, m_run, job = self._run_watcher_part('', AssertionError)
+        m_curl.assert_not_called()
+        m_run.assert_not_called()
+        self.assertEqual(ce.read_kill_switch_state([job['my_lock']]), 'unarmed')
+
+    def test_runtime_state_reports_the_worst_browser(self):
+        from core import chrome_engine as ce, kill_switch as ks
+        a, b = os.path.join(self.tmp, 'a.pid'), os.path.join(self.tmp, 'b.pid')
+
+        def lock(path, **meta):
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(f"{os.getpid()}\n{json.dumps({'kill_switch': True, 'expected_ip': self.IP, **meta})}\n")
+        self.assertEqual(ce.read_kill_switch_state([a, b]), 'idle')
+        lock(a)
+        self.assertEqual(ce.read_kill_switch_state([a, b]), 'watching')
+        lock(b, kill_switch=False)
+        self.assertEqual(ce.read_kill_switch_state([a, b]), 'unarmed')
+        self.assertTrue(ks.write_state_file(ce.kill_switch_state_path(a), 'blind'))
+        self.assertEqual(ce.read_kill_switch_state([a, b]), 'blind')
+        # Файл состояния не должен считаться lock-файлом другого watcher
+        import fnmatch
+        lp = ce.make_pid_lock_path('vault_ab12cd34', temp_dir=self.tmp)
+        self.assertFalse(fnmatch.fnmatch(ce.kill_switch_state_path(lp), ce.pid_lock_glob(self.tmp)))
+
+    def test_hub_warns_once_when_blind_and_clears_banner(self):
+        from unittest import mock
+        app = mock.Mock()
+        app._ks_state = 'watching'
+        app._KS_BLIND_TEXT = hub.HubApp._KS_BLIND_TEXT
+        app.alert_lbl.cget.return_value = hub.HubApp._KS_BLIND_TEXT
+        with mock.patch.object(hub, 'read_kill_switch_state', side_effect=['blind', 'blind', 'watching']):
+            for _ in range(3):
+                hub.HubApp._sync_kill_switch_state(app)
+        app._show_alert_banner.assert_called_once()
+        app._tray_notify.assert_called_once()
+        app._hide_alert_banner.assert_called_once()
+
+    def _launch_app(self, sys_proxy='', kill_switch=True):
+        from unittest import mock
+        app = hub.HubApp.__new__(hub.HubApp)
+        for name in ('kill_switch_var', 'doh_var', 'speech_block_var', 'glic_var'):
+            setattr(app, name, mock.Mock(get=mock.Mock(return_value=True)))
+        app.kill_switch_var.get.return_value = kill_switch
+        app.root = mock.Mock()
+        app.event_log = mock.Mock()
+        app._pinned_system_proxy = lambda: sys_proxy
+        app._ensure_vpn_gateway = mock.Mock(return_value=None)
+        app._confirm_ip_if_bad = mock.Mock(return_value=True)
+        app._confirm_bound_country = lambda *a: True
+        app._get_profile_meta = lambda *a: {}
+        app._profile_proxy_endpoint = lambda *a: ''
+        app._selected_region_mode = lambda: 'AUTO'
+        app.ip_state = None
+        app._apply_region_os_state = mock.Mock(return_value=('X', 1, 2))
+        app._spawn_watcher = mock.Mock()
+        app._finish_launch_regular = mock.Mock()
+        app._run_kill_async = lambda kill_fn, on_done: (kill_fn(), on_done())
+        app.restore_home_tz = mock.Mock()
+        app.refresh_tz_label = app._refresh_protection_layers = lambda *a: None
+        return app
+
+    def test_isolated_session_pins_system_proxy_everywhere(self):
+        from unittest import mock
+        from core import hub_launch
+        px = 'http://127.0.0.1:10808'
+        geo = {'ip': self.IP, 'country': 'NL', 'iana_tz': 'Europe/Amsterdam', 'utc_offset': None, 'city': ''}
+        app = self._launch_app(sys_proxy=px)
+        with mock.patch.object(hub_launch, 'find_chrome', return_value='chrome.exe'), \
+             mock.patch.object(hub_launch, 'harden_user_data'):
+            app._do_launch_isolated({'ok': True, 'ipinfo_country': 'RU'}, self.IP, proxy_geo=geo)
+        args, kwargs = app._spawn_watcher.call_args
+        self.assertIn(f'--proxy-server={px}', args[5])
+        self.assertEqual(args[6], self.IP)
+        self.assertEqual((kwargs['proxy'], kwargs['expected_country']), (px, 'NL'))
+        self.assertEqual(args[2]['country'], 'NL')  # регион берём по прокси, а не по системной сети
+        app._ensure_vpn_gateway.assert_not_called()
+
+    def test_launch_without_known_ip_asks_first(self):
+        from unittest import mock
+        from core import hub_launch
+        row = {'dir': 'Profile 1', 'name': 'Test', 'email': ''}
+        st = {'ok': True, 'ipinfo_country': 'NL'}
+        with mock.patch.object(hub_launch, 'find_chrome', return_value='chrome.exe'), \
+             mock.patch.object(hub_launch, 'harden_user_data'), \
+             mock.patch.object(hub_launch, 'read_lock_info', return_value=None), \
+             mock.patch.object(hub_launch, 'get_running_chrome_pids', return_value=[]), \
+             mock.patch.object(hub_launch.messagebox, 'askyesno', return_value=False) as ask:
+            app = self._launch_app()
+            self.assertIsNone(app._do_launch_selected(row, st, ''))
+            app._do_launch_isolated(st, None)
+            self.assertEqual(ask.call_count, 2)
+            app._apply_region_os_state.assert_not_called()  # отказ не должен оставить чужой пояс
+            app._finish_launch_regular.assert_not_called()
+            app._spawn_watcher.assert_not_called()
+            # IP известен или Kill-Switch выключен — лишних вопросов нет
+            self.assertTrue(app._do_launch_selected(row, st, self.IP))
+            self.assertTrue(self._launch_app(kill_switch=False)._do_launch_selected(row, st, ''))
+            self.assertEqual(ask.call_count, 2)
+
+    def test_open_chrome_is_not_closed_by_a_single_odd_answer(self):
+        from unittest import mock
+        from core import hub_launch
+        row = {'dir': 'Profile 1', 'name': 'Test', 'email': ''}
+        st = {'ok': True, 'ipinfo_country': 'NL'}
+        meta = {'expected_ip': self.IP, 'proxy': '', 'region': 'NL', 'kill_switch': True}
+        for answers, closed in (([(self.OTHER, ''), (self.IP, '')], False), ([(self.OTHER, '')], True)):
+            app = self._launch_app()
+            with mock.patch.object(hub_launch, 'find_chrome', return_value='chrome.exe'), \
+                 mock.patch.object(hub_launch, 'read_lock_info', return_value=meta), \
+                 mock.patch.object(hub_launch, 'probe_ip_sources', return_value=answers), \
+                 mock.patch.object(hub_launch, 'kill_all_chrome_processes') as kill, \
+                 mock.patch.object(hub_launch.subprocess, 'Popen') as popen, \
+                 mock.patch.object(hub_launch.messagebox, 'showwarning'):
+                app._do_launch_selected(row, st, self.OTHER)
+            self.assertEqual((kill.called, popen.called), (closed, not closed))
+
+    def test_protection_row_fits_minimum_window_width(self):
+        import tkinter as tk
+        from core import ui_oled
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('Tk недоступен')
+        try:
+            root.withdraw()
+            total = 60  # подпись «ЗАЩИТА»
+            for text in ('VPN Guard · прокси', 'Kill-Switch · нет связи', 'AI Guard · выкл', 'Регион ОС · выкл', 'WebRTC · Пояс · Язык'):
+                total += ui_oled.OledDotPill(root, text=text, height=25, font=('Segoe UI', 8, 'bold'), padx=9).winfo_reqwidth() + 6
+            self.assertLessEqual(total, 880 - 2 * 18 - 2 * 17)
+        finally:
+            root.update()
+            root.destroy()
 
 
 class TestSuiteSafety(HubTestCase):

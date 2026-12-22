@@ -64,8 +64,24 @@ class HubLaunchMixin:
 
         self._prepare_fresh_ip_then(on_fresh, proxy=px, is_custom_proxy=is_custom)
 
-    def _do_launch_selected(self, row, st, cur_ip, start_url=None, proxy_geo=None):
-        """Запуск профиля; True — браузер запущен или перезапускается, None — запуск отменён."""
+    def _confirm_no_kill_switch(self, cur_ip):
+        """True — можно запускать: исходный IP известен, Kill-Switch выключен или пользователь согласился без него."""
+        if not self.kill_switch_var.get() or is_ipv4(cur_ip):
+            return True
+        ok = messagebox.askyesno(
+            'Kill-Switch не сможет следить',
+            'Не удалось определить внешний IP, поэтому Kill-Switch не заметит обрыв VPN и не закроет браузер.\n\n'
+            'Проверьте VPN или прокси и повторите запуск. Открыть без Kill-Switch?',
+            default='no',
+        )
+        if ok:
+            self.event_log.record('launch', 'Запуск без Kill-Switch: внешний IP не определён', level='warn')
+        return ok
+
+    def _do_launch_selected(self, row, st, cur_ip, start_url=None, proxy_geo=None, no_ip_confirmed=False):
+        """Запуск профиля; True — браузер запущен или перезапускается, None — запуск отменён.
+
+        no_ip_confirmed — пользователь уже согласился открыть профиль без известного IP."""
         is_vault = bool(row.get('is_vault'))
         prof_meta = self._get_profile_meta(row['dir'])
         try:
@@ -83,13 +99,15 @@ class HubLaunchMixin:
 
         sys_proxy = '' if custom_proxy else self._pinned_system_proxy()
         active_proxy_geo = proxy_geo if (custom_proxy or sys_proxy) else None
-        if custom_proxy and active_proxy_geo is None:
+        if custom_proxy and active_proxy_geo is None and not no_ip_confirmed:
+            ks_note = ' Kill-Switch следить не сможет.' if self.kill_switch_var.get() else ''
             if not messagebox.askyesno(
                 'Прокси профиля не отвечает',
-                'Прокси профиля не отвечает, регион определить нельзя. Открыть всё равно?',
+                f'Прокси профиля не отвечает, регион определить нельзя.{ks_note} Открыть всё равно?',
                 default='no',
             ):
                 return
+            no_ip_confirmed = True
 
         if not self._confirm_ip_if_bad(st, proxy_geo=active_proxy_geo):
             return
@@ -109,6 +127,11 @@ class HubLaunchMixin:
             or (st or {}).get('ipinfo_country')
             or reg['country']
         )
+        active_meta = None if is_vault else read_lock_info(lock_all_path())
+        # В уже открытый Хабом Chrome профиль добавляется под его watcher — свой исходный IP не нужен
+        joins_running = bool(active_meta) and not launch_conflict(active_meta, effective_proxy, reg['country'])
+        if not joins_running and not no_ip_confirmed and not self._confirm_no_kill_switch(cur_ip):
+            return
 
         args = []
         if is_vault:
@@ -156,18 +179,32 @@ class HubLaunchMixin:
             self._finish_launch_vault(row, reg, chrome_exe, args, cur_ip, vault_token, effective_proxy, expected_country=expected_country)
             return True
 
-        active_meta = read_lock_info(lock_all_path())
         if active_meta:
             active_ip = active_meta.get('expected_ip') or ''
-            if self.kill_switch_var.get() and active_ip and cur_ip and cur_ip != active_ip:
-                def on_ks_killed():
+            # При другом прокси другой IP ожидаем: этот случай разбирает launch_conflict ниже
+            if (self.kill_switch_var.get() and active_ip and cur_ip and cur_ip != active_ip
+                    and not proxy_conflict(active_meta, effective_proxy)):
+                still_same_ip = []
+
+                def confirm_and_kill():
+                    # Один узел мог ответить с другого маршрута: закрываем Chrome, только если старый IP не видит никто
+                    if any(a[0] == active_ip for a in probe_ip_sources(timeout=2, proxy=effective_proxy)):
+                        still_same_ip.append(True)
+                    else:
+                        kill_all_chrome_processes()
+
+                def on_ip_checked():
+                    if still_same_ip:
+                        self._do_launch_selected(
+                            row, st, active_ip, start_url=start_url, proxy_geo=proxy_geo, no_ip_confirmed=no_ip_confirmed)
+                        return
                     self.restore_home_tz()
                     messagebox.showwarning(
                         'IP изменился',
                         f'IP сменился ({active_ip} → {cur_ip}).\n'
                         f'Предыдущий Chrome закрыт для защиты. Нажмите «Открыть профиль» ещё раз для запуска под новым регионом.'
                     )
-                self._run_kill_async(kill_all_chrome_processes, on_ks_killed)
+                self._run_kill_async(confirm_and_kill, on_ip_checked)
                 return
             conflict_reason = launch_conflict(active_meta, effective_proxy, reg['country'])
             if not conflict_reason:
@@ -180,7 +217,8 @@ class HubLaunchMixin:
             def after_conflict_kill():
                 self._set_launch_buttons_state(False)
                 self._relaunch_when_lock_free(
-                    lock_all_path(), lambda: self._do_launch_selected(row, st, cur_ip, start_url=start_url, proxy_geo=active_proxy_geo)
+                    lock_all_path(), lambda: self._do_launch_selected(
+                        row, st, cur_ip, start_url=start_url, proxy_geo=active_proxy_geo, no_ip_confirmed=True)
                 )
             self._run_kill_async(lambda: kill_pids(get_running_chrome_pids(exclude_iso=True)), after_conflict_kill)
             return True
@@ -233,10 +271,11 @@ class HubLaunchMixin:
             'proxy': proxy or '',
             'region': (reg.get('country') or '').strip().upper(),
             'kill_switch': bool(self.kill_switch_var.get()),
-            'expected_ip': expected_ip if _valid_ip_str(expected_ip) else '',
+            'expected_ip': expected_ip if is_ipv4(expected_ip) else '',
             'expected_country': exp_cc,
             'poll_interval': 2.0,
             'kill_event_path': KILL_EVENT_PATH,
+            'ks_state_path': kill_switch_state_path(my_lock),
             'my_lock': my_lock,
             'peer_locks': peer_locks,
         }
@@ -343,17 +382,24 @@ class HubLaunchMixin:
             )
         return True
 
-    def _do_launch_isolated(self, st, cur_ip):
-        if not self._confirm_ip_if_bad(st):
+    def _do_launch_isolated(self, st, cur_ip, proxy_geo=None):
+        # Системный прокси (v2rayN / Clash без TUN) закрепляем и в Chrome, и в Kill-Switch, как в обычном запуске:
+        # curl в watcher его сам не видит, получил бы реальный IP и сразу закрыл бы все окна браузера
+        sys_proxy = self._pinned_system_proxy()
+        active_proxy_geo = proxy_geo if sys_proxy else None
+        if not self._confirm_ip_if_bad(st, proxy_geo=active_proxy_geo):
             return
         chrome_exe = find_chrome()
         if not chrome_exe:
             messagebox.showerror('Ошибка', f'{browser_name()} не найден на этом компьютере.')
             return
 
-        reg, _ = self._resolve_target_region(st)
-        gw = self._ensure_vpn_gateway()
-        use_proxy = bool(gw and gw.is_running)
+        if not self._confirm_no_kill_switch(cur_ip):
+            return
+        reg, _ = self._resolve_target_region(st, proxy_geo=active_proxy_geo)
+        gw = None if sys_proxy else self._ensure_vpn_gateway()
+        effective_proxy = sys_proxy or (gw.proxy_url if (gw and gw.is_running) else '')
+        use_proxy = bool(effective_proxy)
         orig_tz, orig_geo, target_geo = self._apply_region_os_state(reg)
         harden_user_data(chrome_exe, ISO_DIR, target_profile='Default', region=reg, doh_enabled=bool(self.doh_var.get()))
         args = [
@@ -370,12 +416,12 @@ class HubLaunchMixin:
             block_speech_api=bool(self.speech_block_var.get()),
         ))
         if use_proxy:
-            args.extend(build_proxy_launch_args(gw.proxy_url))
+            args.extend(build_proxy_launch_args(effective_proxy))
         args.append('https://one.google.com/about/google-ai-plans/')
         self._spawn_watcher(
             'pid', orig_tz, reg, chrome_exe, ISO_DIR, args, cur_ip,
             orig_geoid=orig_geo, target_geoid=target_geo, watch_dir_token='AI_Isolated_Session',
-            proxy=gw.proxy_url if use_proxy else '',
+            proxy=effective_proxy, expected_country=(active_proxy_geo or {}).get('country') or '',
         )
         self.root.after(1000, self.refresh_tz_label)
         self._refresh_protection_layers()
