@@ -716,7 +716,7 @@ class HubMainUIMixin:
                         return
                     if snap.get('inferred_home_tz') and not self.cfg.get('home_tz'):
                         self.cfg['home_tz'] = snap['inferred_home_tz']
-                        save_app_config(self.cfg)
+                        self._save_cfg()
                     self.tz_lbl.config(text=snap['label_text'])
                     self._sync_chrome_upd_banner(pending_override=snap.get('pending_chrome_update'))
 

@@ -730,7 +730,7 @@ class HubDialogsMixin:
                     new_map = {k: bool(var.get()) for k, var in app_vars.items()}
                     self.ai_guard.set_apps(new_map)
                     self.cfg['ai_guard_apps'] = self.ai_guard.get_apps()
-                    save_app_config(self.cfg)
+                    self._save_cfg()
 
                 tk.Checkbutton(
                     apps_box, text=exe, variable=v, command=on_chk,
@@ -761,7 +761,7 @@ class HubDialogsMixin:
             cur[exe] = True
             self.ai_guard.set_apps(cur)
             self.cfg['ai_guard_apps'] = self.ai_guard.get_apps()
-            save_app_config(self.cfg)
+            self._save_cfg()
             add_var.set('')
             render_apps()
 
@@ -931,6 +931,20 @@ class HubDialogsMixin:
         dlg.bind('<Escape>', lambda _e: dlg.destroy())
         dlg.bind('<Return>', lambda _e: on_go())
 
+    def _copy_meta_to_restored(self, restored):
+        """Профиль вернулся под новым именем: без копии метки он открылся бы без своего прокси."""
+        old, new = restored['original_key'], restored['restored_key']
+        if old == new:
+            return
+        prefix = 'vault:' if restored.get('kind') == 'vault' else ''
+        all_meta = self.cfg.setdefault('profile_meta', {})
+        browser = restored.get('browser')
+        entry = all_meta.get(profile_meta_key(prefix + old, browser))
+        if isinstance(entry, dict):
+            # Порт локального форвардера у каждого профиля свой
+            all_meta[profile_meta_key(prefix + new, browser)] = {k: v for k, v in entry.items() if k != 'proxy_fwd_port'}
+            self._save_cfg()
+
     def show_trash_dialog(self):
         purge_expired_trash(TRASH_DIR)
         dlg = tk.Toplevel(self.root)
@@ -976,11 +990,21 @@ class HubDialogsMixin:
             if not sel:
                 return
             it = items_ref[sel[0]]
+            as_new = os.path.exists(it.get('original_path') or '')
+            if as_new and not messagebox.askyesno(
+                'Место занято',
+                f"Папка профиля «{it.get('name')}» уже занята другим профилем.\n\n"
+                f"Восстановить как новый профиль? Метка и прокси скопируются, занятая папка не изменится.",
+                parent=dlg,
+            ):
+                return
             try:
-                restore_trash_item(TRASH_DIR, it['id'], vaults_root=VAULTS_DIR)
+                restored = restore_trash_item(TRASH_DIR, it['id'], vaults_root=VAULTS_DIR, as_new=as_new)
+                self._copy_meta_to_restored(restored)
                 reload_trash()
                 self.reload_profiles()
-                messagebox.showinfo('Восстановлено', f"Профиль «{it.get('name')}» успешно восстановлен.", parent=dlg)
+                where = f" как «{restored['restored_key']}»" if restored['restored_key'] != restored['original_key'] else ''
+                messagebox.showinfo('Восстановлено', f"Профиль «{it.get('name')}» восстановлен{where}.", parent=dlg)
             except Exception as e:
                 messagebox.showerror('Ошибка восстановления', str(e), parent=dlg)
 
@@ -1094,8 +1118,8 @@ class HubDialogsMixin:
 
         dlg = tk.Toplevel(self.root)
         dlg.title(f"Бэкап профиля — {target['dir']}")
-        dlg.geometry('520x235')
-        dlg.minsize(460, 215)
+        dlg.geometry('520x255')
+        dlg.minsize(460, 235)
         dlg.configure(bg=THEME['bg'])
         dlg.transient(self.root)
         dlg.grab_set()
@@ -1108,7 +1132,8 @@ class HubDialogsMixin:
         tk.Label(
             dlg,
             text='Тяжёлые кэши (Cache, Code Cache, GPUCache) пропускаются автоматически.\n'
-                 'Закладки, куки, пароли, настройки и метки сохраняются.',
+                 'Закладки, куки, пароли, настройки и метки сохраняются.\n'
+                 'Входы и пароли восстановятся только на этом ПК у этого пользователя Windows.',
             bg=THEME['bg'], fg=THEME['muted'], font=(self.fonts['ui'], 8), anchor='w', justify='left'
         ).pack(fill='x', padx=16, pady=(0, 10))
 
@@ -1140,7 +1165,7 @@ class HubDialogsMixin:
             meta = self._get_profile_meta(target['dir'])
             try:
                 res = backup_profile_to_zip(
-                    target, meta, dest,
+                    {**target, 'browser': self._row_browser(target)}, meta, dest,
                     chrome_user_data_dir=browser_user_data_dir(),
                     app_version=APP_VERSION,
                     encrypt=do_enc,
@@ -1151,7 +1176,14 @@ class HubDialogsMixin:
                     f"Файлов: {res['files_added']} (пропущено кэшей/lock: {res['files_skipped']})"
                     f"{enc_note}\nРазмер: {res['size_mb']:.2f} МБ"
                 )
-                if res.get('complete', True):
+                if res['complete'] and not res['login_key']:
+                    self.event_log.record('backup', 'Бэкап без ключа шифрования: входы и пароли не восстановятся', level='warn')
+                    messagebox.showwarning(
+                        'Бэкап без входов и паролей',
+                        'Ключ шифрования браузера не найден: после восстановления придётся войти в аккаунты заново.\n'
+                        f'Закладки и настройки сохранены.\n\n{body}',
+                    )
+                elif res['complete']:
                     messagebox.showinfo('Бэкап создан', body)
                 else:
                     # «Окно не молчит о плохом»: неполная копия — не зелёный «Успех»
@@ -1190,12 +1222,17 @@ class HubDialogsMixin:
                     color=rm.get('color', 'none'),
                     note=rm.get('note', ''),
                     home_country=rm.get('home_country', ''),
+                    proxy_url=rm.get('proxy_url', ''),  # без него Сейф открылся бы с реальным IP
                 )
             self.reload_profiles(select_dir=restored['dir'])
             messagebox.showinfo(
                 'Сейф восстановлен',
                 f"Бэкап восстановлен как новый изолированный Сейф «{restored['name']}».\n"
-                f"Извлечено файлов: {restored['files_extracted']}.",
+                f"Извлечено файлов: {restored['files_extracted']}."
+                + ('' if restored['login_key'] else
+                   '\n\nВ архиве нет ключа шифрования: сохранённые входы и пароли не прочитаются, войдите в аккаунты заново.')
+                + ('\n\nПрокси восстановлен. Если у него был пароль, введите его заново в окне «Метка».'
+                   if rm.get('proxy_url') else ''),
             )
         except Exception as e:
             messagebox.showerror('Ошибка восстановления', str(e))
@@ -1211,7 +1248,7 @@ class HubDialogsMixin:
         try:
             merged = import_settings_json(src, self.cfg, merge=True)
             self.cfg = merged
-            save_app_config(self.cfg)
+            self._save_cfg()
             self.kill_switch_var.set(bool(self.cfg.get('kill_switch', True)))
             self.vpn_guard_var.set(bool(self.cfg.get('vpn_guard', True)))
             self.geo_sync_var.set(bool(self.cfg.get('sync_win_geoid', True)))

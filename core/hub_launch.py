@@ -78,10 +78,31 @@ class HubLaunchMixin:
             self.event_log.record('launch', 'Запуск без Kill-Switch: внешний IP не определён', level='warn')
         return ok
 
-    def _do_launch_selected(self, row, st, cur_ip, start_url=None, proxy_geo=None, no_ip_confirmed=False):
+    def _confirm_shared_timezone(self, reg, skip_lock='', skip_token=''):
+        """Пояс Windows общий: предупреждает, если запуск сменит его уже открытым браузерам."""
+        others = browsers_with_other_timezone(reg['win_tz'], skip_lock=skip_lock, skip_token=skip_token)
+        if not others:
+            return True
+        names = {r.get('vault_id'): r['name'] for r in self.profiles if r.get('vault_id')}
+        lines = '\n'.join(
+            f"  • {names.get(m.get('token')) or ('Чистая сессия' if m.get('mode') == 'pid' else 'Обычный браузер')}"
+            f" — {m.get('region') or '?'}, {m['target_tz']}" for m in others
+        )
+        return messagebox.askyesno(
+            'Часовой пояс сменится у всех',
+            f"Часовой пояс в Windows один на все программы. Уже открыты:\n{lines}\n\n"
+            f"После запуска их пояс станет «{reg['win_tz']}» и перестанет совпадать с их страной: "
+            f"сайты могут это заметить.\n\nВсё равно открыть?",
+            default='no',
+        )
+
+    def _do_launch_selected(
+        self, row, st, cur_ip, start_url=None, proxy_geo=None, no_ip_confirmed=False, tz_confirmed=False,
+    ):
         """Запуск профиля; True — браузер запущен или перезапускается, None — запуск отменён.
 
-        no_ip_confirmed — пользователь уже согласился открыть профиль без известного IP."""
+        no_ip_confirmed — пользователь уже согласился открыть профиль без известного IP,
+        tz_confirmed — и сменить общий часовой пояс другим открытым браузерам."""
         is_vault = bool(row.get('is_vault'))
         prof_meta = self._get_profile_meta(row['dir'])
         try:
@@ -131,6 +152,12 @@ class HubLaunchMixin:
         # В уже открытый Хабом Chrome профиль добавляется под его watcher — свой исходный IP не нужен
         joins_running = bool(active_meta) and not launch_conflict(active_meta, effective_proxy, reg['country'])
         if not joins_running and not no_ip_confirmed and not self._confirm_no_kill_switch(cur_ip):
+            return
+        if not joins_running and not tz_confirmed and not self._confirm_shared_timezone(
+            reg,
+            skip_lock='' if is_vault else lock_all_path(),
+            skip_token=(row.get('vault_id') or row['dir']) if is_vault else '',
+        ):
             return
 
         args = []
@@ -218,7 +245,8 @@ class HubLaunchMixin:
                 self._set_launch_buttons_state(False)
                 self._relaunch_when_lock_free(
                     lock_all_path(), lambda: self._do_launch_selected(
-                        row, st, cur_ip, start_url=start_url, proxy_geo=active_proxy_geo, no_ip_confirmed=True)
+                        row, st, cur_ip, start_url=start_url, proxy_geo=active_proxy_geo,
+                        no_ip_confirmed=True, tz_confirmed=True)
                 )
             self._run_kill_async(lambda: kill_pids(get_running_chrome_pids(exclude_iso=True)), after_conflict_kill)
             return True
@@ -397,6 +425,8 @@ class HubLaunchMixin:
         if not self._confirm_no_kill_switch(cur_ip):
             return
         reg, _ = self._resolve_target_region(st, proxy_geo=active_proxy_geo)
+        if not self._confirm_shared_timezone(reg):
+            return
         gw = None if sys_proxy else self._ensure_vpn_gateway()
         effective_proxy = sys_proxy or (gw.proxy_url if (gw and gw.is_running) else '')
         use_proxy = bool(effective_proxy)

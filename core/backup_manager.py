@@ -11,6 +11,7 @@ import uuid
 import zipfile
 from ctypes import wintypes
 
+from core.browsers import normalize_browser_key
 from core.chrome_engine import sanitize_app_config
 from core.constants import APP_VERSION
 from core.vault_trash import is_symlink_or_junction, load_vault_index, save_vault_index
@@ -199,12 +200,25 @@ def is_path_inside(path, folder):
         return False  # разные диски
 
 
+def read_login_key(user_data_dir):
+    """Раздел os_crypt из Local State — ключ, которым браузер шифрует куки и пароли; {} если его нет.
+
+    Сам ключ уже защищён DPAPI: он читается только на этом ПК под этим пользователем Windows."""
+    try:
+        with open(os.path.join(user_data_dir, 'Local State'), 'r', encoding='utf-8') as f:
+            os_crypt = json.load(f).get('os_crypt')
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return os_crypt if isinstance(os_crypt, dict) and os_crypt.get('encrypted_key') else {}
+
+
 def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_dir='', app_version=APP_VERSION, encrypt=True):
     """Архивирует обычный профиль Chrome или Сейф в компактный .zip без тяжёлых кэшей.
     При encrypt=True чувствительные файлы (Cookies, Login Data, Web Data) шифруются через DPAPI."""
     is_vault = bool(profile_row.get('is_vault'))
     if is_vault:
         src_dir = profile_row.get('user_data_dir') or ''
+        base_ud = src_dir
     else:
         base_ud = profile_row.get('user_data_dir') or chrome_user_data_dir
         src_dir = os.path.join(base_ud, profile_row['dir'])
@@ -215,6 +229,7 @@ def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_
         # Архив внутри архивируемой папки попал бы сам в себя и рос бы во время упаковки
         raise ValueError('Нельзя сохранять бэкап внутрь папки самого профиля — выберите другую папку.')
 
+    login_key = read_login_key(base_ud)
     do_encrypt = bool(encrypt) and (sys.platform == 'win32')
     meta_payload = {
         'format': 'clean_chrome_profile_backup_v1',
@@ -224,6 +239,7 @@ def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_
         'display_name': profile_row.get('name') or profile_row['dir'],
         'email': profile_row.get('email') or '',
         'was_vault': is_vault,
+        'browser': normalize_browser_key(profile_row.get('browser')),
         'encrypted': do_encrypt,
         'profile_meta': strip_proxy_secrets({'_': profile_meta or {}})['_'] if isinstance(profile_meta, dict) else {},
     }
@@ -239,6 +255,10 @@ def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_
     try:
         with zipfile.ZipFile(tmp_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             zf.writestr(BACKUP_META_FILENAME, json.dumps(meta_payload, ensure_ascii=False, indent=2))
+            if login_key and not is_vault:
+                # Local State общий для всех профилей браузера: берём только ключ, без чужих имён и почт
+                zf.writestr('profile_data/Local State', json.dumps({'os_crypt': login_key}))
+                files_added += 1
             for root_d, dirnames, filenames in os.walk(src_dir):
                 # Не уходим по NTFS junction / симлинкам за пределы профиля
                 dirnames[:] = [
@@ -285,6 +305,7 @@ def backup_profile_to_zip(profile_row, profile_meta, dest_zip, chrome_user_data_
         'failed_samples': failed_samples,
         'complete': files_failed == 0,
         'files_encrypted': files_encrypted,
+        'login_key': bool(login_key),
         'encrypted': do_encrypt,
         'size_mb': os.path.getsize(dest_zip) / (1024 * 1024),
     }
@@ -370,7 +391,8 @@ def restore_profile_from_zip(zip_path, vaults_root):
 
     display_name = (meta.get('display_name') or vid).strip()
     idx = load_vault_index(vaults_root)
-    idx[vid] = {'id': vid, 'name': display_name, 'created_ts': time.time()}
+    browser = normalize_browser_key(meta.get('browser'))
+    idx[vid] = {'id': vid, 'name': display_name, 'created_ts': time.time(), 'browser': browser}
     save_vault_index(vaults_root, idx)
 
     return {
@@ -381,6 +403,8 @@ def restore_profile_from_zip(zip_path, vaults_root):
         'name': display_name,
         'email': meta.get('email') or '(Сейф из бэкапа)',
         'is_vault': True,
+        'browser': browser,
+        'login_key': bool(read_login_key(dest_dir)),
         'restored_meta': dict(meta.get('profile_meta') or {}),
         'files_extracted': extracted,
     }

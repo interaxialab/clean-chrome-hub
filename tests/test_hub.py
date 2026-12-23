@@ -4259,6 +4259,7 @@ class TestKillSwitchReliability(HubTestCase):
         app._run_kill_async = lambda kill_fn, on_done: (kill_fn(), on_done())
         app.restore_home_tz = mock.Mock()
         app.refresh_tz_label = app._refresh_protection_layers = lambda *a: None
+        app._confirm_shared_timezone = mock.Mock(return_value=True)  # без настоящих lock-файлов
         return app
 
     def test_isolated_session_pins_system_proxy_everywhere(self):
@@ -4332,6 +4333,194 @@ class TestKillSwitchReliability(HubTestCase):
         finally:
             root.update()
             root.destroy()
+
+
+class TestDataLossProtection(HubTestCase):
+    """Бэкап, Корзина, общий часовой пояс и config.json: данные не теряются молча."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='clean_chrome_data_')
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _write(self, data, *parts):
+        path = os.path.join(self.tmp, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(data if isinstance(data, str) else json.dumps(data))
+        return path
+
+    def _read(self, *parts):
+        with open(os.path.join(self.tmp, *parts), encoding='utf-8') as f:
+            return json.load(f)
+
+    # --- п. 5: ключ шифрования в бэкапе
+    def test_regular_profile_backup_keeps_login_key_without_other_profiles(self):
+        from core import backup_manager, vault_trash
+        self._write('{}', 'ud', 'Profile 1', 'Preferences')
+        crypt = {'encrypted_key': 'S0VZ', 'app_bound_encrypted_key': 'QUJF'}
+        self._write({
+            'os_crypt': crypt,
+            'profile': {'info_cache': {'Profile 2': {'user_name': 'neighbour@example.com'}}},
+        }, 'ud', 'Local State')
+        zp = os.path.join(self.tmp, 'b.zip')
+        row = {'dir': 'Profile 1', 'name': 'T', 'browser': 'edge'}
+        res = backup_manager.backup_profile_to_zip(row, {}, zp, chrome_user_data_dir=os.path.join(self.tmp, 'ud'))
+        self.assertTrue(res['login_key'])
+        with zipfile.ZipFile(zp) as zf:
+            self.assertEqual(json.loads(zf.read('profile_data/Local State')), {'os_crypt': crypt})
+            self.assertFalse(any(b'neighbour' in zf.read(n) for n in zf.namelist()))
+
+        vaults = os.path.join(self.tmp, 'vaults')
+        restored = backup_manager.restore_profile_from_zip(zp, vaults)
+        self.assertTrue(restored['login_key'])
+        self.assertEqual(backup_manager.read_login_key(restored['user_data_dir']), crypt)
+        # Ключ Edge подходит только Edge: Сейф должен открываться тем же браузером
+        self.assertEqual(vault_trash.list_vault_profiles(vaults)[0]['browser'], 'edge')
+
+    def test_backup_without_login_key_is_reported(self):
+        from core import backup_manager
+        self._write('{}', 'ud', 'Profile 1', 'Preferences')
+        zp = os.path.join(self.tmp, 'b.zip')
+        for local_state in (None, 'не json', '[]', '{"os_crypt": {}}'):
+            if local_state is not None:
+                self._write(local_state, 'ud', 'Local State')
+            res = backup_manager.backup_profile_to_zip(
+                {'dir': 'Profile 1', 'name': 'T'}, {}, zp, chrome_user_data_dir=os.path.join(self.tmp, 'ud'))
+            self.assertFalse(res['login_key'], local_state)
+        self.assertFalse(backup_manager.restore_profile_from_zip(zp, os.path.join(self.tmp, 'v'))['login_key'])
+
+    # --- п. 6: Корзина
+    def _trash_profile(self):
+        from core import vault_trash
+        ud, trash = os.path.join(self.tmp, 'ud'), os.path.join(self.tmp, 'trash')
+        self._write('{"mine": 1}', 'ud', 'Profile 3', 'Preferences')
+        self._write({'profile': {'info_cache': {'Profile 3': {'name': 'A'}, 'Profile 6': {'name': 'B'}}}}, 'ud', 'Local State')
+        meta = vault_trash.move_profile_to_trash(
+            trash, os.path.join(ud, 'Profile 3'), kind='chrome_profile', original_key='Profile 3', display_name='A')
+        return ud, trash, meta['id']
+
+    def test_trashed_profile_is_not_listed(self):
+        ud, _trash, _id = self._trash_profile()
+        self.assertEqual(hub.load_profiles(ud), [])
+
+    def test_restore_from_trash_when_path_is_taken(self):
+        from core import vault_trash
+        ud, trash, item = self._trash_profile()
+        self._write('{"other": 1}', 'ud', 'Profile 3', 'Preferences')
+        with self.assertRaises(FileExistsError):
+            vault_trash.restore_trash_item(trash, item)
+        self.assertEqual(len(vault_trash.list_trash_items(trash)), 1)  # отказ не теряет данные
+        res = vault_trash.restore_trash_item(trash, item, as_new=True)
+        # Номер 6 занят в Local State, хотя папки нет
+        self.assertEqual((res['original_key'], res['restored_key']), ('Profile 3', 'Profile 7'))
+        self.assertEqual(self._read('ud', 'Profile 7', 'Preferences'), {'mine': 1})
+        self.assertEqual(self._read('ud', 'Profile 3', 'Preferences'), {'other': 1})
+        self.assertEqual(vault_trash.list_trash_items(trash), [])
+
+    def test_vault_restore_when_path_is_taken_gets_new_id(self):
+        from core import vault_trash
+        vaults, trash = os.path.join(self.tmp, 'vaults'), os.path.join(self.tmp, 'trash')
+        self._write('{}', 'vaults', 'vault_aaaaaaaa', 'Default', 'Preferences')
+        meta = vault_trash.move_profile_to_trash(
+            trash, os.path.join(vaults, 'vault_aaaaaaaa'), kind='vault', original_key='vault_aaaaaaaa',
+            display_name='A', vaults_root=vaults)
+        self._write('{}', 'vaults', 'vault_aaaaaaaa', 'Default', 'Preferences')
+        res = vault_trash.restore_trash_item(trash, meta['id'], vaults_root=vaults, as_new=True)
+        self.assertNotEqual(res['restored_key'], 'vault_aaaaaaaa')
+        rows = {r['vault_id']: r['name'] for r in vault_trash.list_vault_profiles(vaults)}
+        self.assertEqual(rows[res['restored_key']], 'A')
+
+    def test_restored_profile_keeps_its_proxy(self):
+        from unittest import mock
+        app = hub.HubApp.__new__(hub.HubApp)
+        px = 'http://127.0.0.1:18080'
+        app.cfg = {'profile_meta': {
+            'Profile 3': {'proxy_url': px, 'proxy_auth_dpapi': 'x', 'proxy_fwd_port': 5000},
+            'vault:vault_a': {'proxy_url': px},
+        }}
+        with mock.patch.object(hub, 'save_app_config', return_value=True):
+            app._copy_meta_to_restored(
+                {'kind': 'chrome_profile', 'original_key': 'Profile 3', 'restored_key': 'Profile 7', 'browser': 'chrome'})
+            app._copy_meta_to_restored(
+                {'kind': 'vault', 'original_key': 'vault_a', 'restored_key': 'vault_b', 'browser': 'edge'})
+        self.assertEqual(app.cfg['profile_meta']['Profile 7'], {'proxy_url': px, 'proxy_auth_dpapi': 'x'})
+        self.assertEqual(app.cfg['profile_meta']['vault:vault_b'], {'proxy_url': px})
+
+    # --- п. 7: общий часовой пояс
+    def test_launch_warns_when_other_browser_loses_its_timezone(self):
+        from unittest import mock
+        from core import chrome_engine as ce, hub_launch
+        jp = {'token': 'vault_a', 'mode': 'pid', 'region': 'JP', 'target_tz': 'Tokyo Standard Time'}
+        main = {'token': '', 'mode': 'all', 'region': 'JP', 'target_tz': 'Tokyo Standard Time'}
+        app = hub.HubApp.__new__(hub.HubApp)
+        app.profiles = [{'dir': 'Profile 1', 'name': 'P'}, {'dir': 'vault:vault_a', 'vault_id': 'vault_a', 'name': 'Мой Сейф'}]
+        with mock.patch.object(ce, 'read_active_pid_locks', return_value=[jp, {'pid': 1}]), \
+             mock.patch.object(ce, 'read_lock_info', side_effect=lambda p: main if p == ce.all_lock_paths()[0] else None), \
+             mock.patch.object(hub_launch.messagebox, 'askyesno', return_value=False) as ask:
+            self.assertFalse(app._confirm_shared_timezone({'win_tz': 'Pacific Standard Time'}))
+            self.assertIn('Мой Сейф', ask.call_args.args[1])
+            self.assertIn('Обычный браузер', ask.call_args.args[1])
+            self.assertTrue(app._confirm_shared_timezone({'win_tz': 'Tokyo Standard Time'}))
+            # Перезапуск самого себя — не конфликт
+            self.assertEqual(
+                ce.browsers_with_other_timezone('UTC', skip_lock=ce.all_lock_paths()[0], skip_token='vault_a'), [])
+            self.assertEqual(ask.call_count, 1)
+
+    def test_declined_timezone_change_cancels_launch(self):
+        from unittest import mock
+        from core import hub_launch
+        app = TestKillSwitchReliability._launch_app(self)
+        app._confirm_shared_timezone.return_value = False
+        st = {'ok': True, 'ipinfo_country': 'NL'}
+        with mock.patch.object(hub_launch, 'find_chrome', return_value='chrome.exe'), \
+             mock.patch.object(hub_launch, 'harden_user_data'), \
+             mock.patch.object(hub_launch, 'read_lock_info', return_value=None), \
+             mock.patch.object(hub_launch, 'get_running_chrome_pids', return_value=[]):
+            app._do_launch_selected({'dir': 'Profile 1', 'name': 'T', 'email': ''}, st, '203.0.113.5')
+            app._do_launch_isolated(st, '203.0.113.5')
+        app._apply_region_os_state.assert_not_called()
+        app._spawn_watcher.assert_not_called()
+        app._finish_launch_regular.assert_not_called()
+
+    # --- п. 8: config.json
+    def test_corrupt_config_is_restored_from_backup(self):
+        path = os.path.join(self.tmp, 'config.json')
+        cfg = hub.load_app_config(path)
+        for note in ('старое', 'новое'):
+            cfg['profile_meta'] = {'Profile 1': {'note': note}}
+            self.assertTrue(hub.save_app_config(cfg, path))
+        self.assertEqual(self._read('config.json.bak')['profile_meta']['Profile 1']['note'], 'старое')
+
+        for broken in ('', '\x00' * 50, '{"kill_switch": tr', '[]'):
+            self._write(broken, 'config.json')
+            report = {}
+            got = hub.load_app_config(path, report=report)
+            self.assertEqual(report['problem'], 'restored', repr(broken))
+            self.assertEqual(got['profile_meta']['Profile 1']['note'], 'старое')
+        # Сохранение поверх битого файла не портит исправную копию
+        self.assertTrue(hub.save_app_config(got, path))
+        self.assertEqual(self._read('config.json.bak')['profile_meta']['Profile 1']['note'], 'старое')
+        report = {}
+        hub.load_app_config(path, report=report)
+        self.assertEqual(report['problem'], '')
+
+    def test_corrupt_config_without_backup_is_kept_aside(self):
+        path = self._write('{"profile_meta": {"Profile 1"', 'config.json')
+        report = {}
+        self.assertTrue(hub.load_app_config(path, report=report)['kill_switch'])
+        self.assertEqual(report['problem'], 'reset')
+        with open(path + '.corrupt', encoding='utf-8') as f:
+            self.assertIn('Profile 1', f.read())
+
+    def test_failed_save_is_reported_once(self):
+        from unittest import mock
+        blocker = self._write('x', 'file')
+        self.assertFalse(hub.save_app_config({}, os.path.join(blocker, 'config.json')))
+        app = hub.HubApp.__new__(hub.HubApp)
+        app.cfg, app.root, app.event_log = {}, mock.Mock(), mock.Mock()
+        with mock.patch.object(hub, 'save_app_config', side_effect=[False, False, True, False]):
+            self.assertEqual([app._save_cfg() for _ in range(4)], [False, False, True, False])
+        self.assertEqual(app.root.after.call_count, 2)
 
 
 class TestSuiteSafety(HubTestCase):

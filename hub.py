@@ -54,7 +54,8 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         self.fonts = resolve_fonts(self.root)
         apply_oled_titlebar(self.root)
 
-        self.cfg = load_app_config()
+        cfg_report = {}
+        self.cfg = load_app_config(report=cfg_report)
         # #23: окна Хаба можно скрыть от скриншотов, записи экрана и демонстрации в звонках
         set_capture_exclusion_default(self.cfg.get('exclude_from_capture', False))
         self.event_log = EventLog(EVENT_LOG_PATH)
@@ -63,6 +64,8 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         if not find_browser_exe(want_browser) and find_browser_exe('chrome'):
             set_active_browser('chrome')
         self.event_log.record('hub', f'Старт Хаба v.{APP_VERSION}')
+        if cfg_report.get('problem'):
+            self._report_config_problem(cfg_report['problem'])
         # Аварийный откат пояса/GeoID после неожиданного выключения ПК
         self._crash_recovery = recover_after_crash(RECOVERY_PATH, watcher_alive_fn=any_watcher_alive)
         if self._crash_recovery.get('recovered'):
@@ -189,6 +192,34 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
     def _load_all_profiles(self):
         return load_profiles(browser_user_data_dir()) + list_vault_profiles(VAULTS_DIR)
 
+    _cfg_save_failed = False
+
+    def _save_cfg(self):
+        """Сохраняет настройки; о первой подряд неудаче сообщает, а не молчит."""
+        ok = save_app_config(self.cfg)
+        if not ok and not self._cfg_save_failed:
+            self.event_log.record('config', 'Не удалось сохранить настройки', level='bad')
+            self.root.after(0, lambda: self._show_alert_banner(
+                'Не удалось сохранить настройки: изменения пропадут после перезапуска. Проверьте место на диске.'
+            ))
+        self._cfg_save_failed = not ok
+        return ok
+
+    def _report_config_problem(self, problem):
+        """config.json не прочитался: говорим, что именно потеряно, до того как пользователь откроет профиль."""
+        if problem == 'restored':
+            self._save_cfg()
+            log = 'Файл настроек повреждён — восстановлен из копии'
+            text = ('Файл настроек был повреждён, Хаб восстановил его из последней копии.\n\n'
+                    'Самое последнее изменение могло потеряться — проверьте прокси и метки профилей.')
+        else:
+            log = 'Файл настроек повреждён, копии нет — настройки сброшены'
+            text = ('Файл настроек повреждён, а копии нет. Настройки сброшены, прокси и метки профилей пропали.\n\n'
+                    'Не открывайте профили со своим прокси, пока не укажете его заново: они пойдут без него.\n\n'
+                    'Повреждённый файл сохранён рядом как config.json.corrupt.')
+        self.event_log.record('config', log, level='warn')
+        self.root.after(700, lambda: messagebox.showwarning('Настройки Хаба', text))
+
     def _init_home_tz(self):
         changed = False
         if not self.cfg.get('home_tz') and not any_watcher_alive():
@@ -202,7 +233,7 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
                 self.cfg['home_geoid'] = geo
                 changed = True
         if changed:
-            save_app_config(self.cfg)
+            self._save_cfg()
 
     def _get_home_geoid(self):
         if self.cfg.get('home_geoid'):
@@ -210,7 +241,7 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         geo = get_user_geoid()
         if geo and not any_watcher_alive():
             self.cfg['home_geoid'] = geo
-            save_app_config(self.cfg)
+            self._save_cfg()
         return geo
 
     def _get_home_tz(self):
@@ -222,7 +253,7 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         cur = get_current_tz()
         if cur and not any_watcher_alive():
             self.cfg['home_tz'] = cur
-            save_app_config(self.cfg)
+            self._save_cfg()
         return cur or 'UTC'
 
     def _selected_region_mode(self):
@@ -243,7 +274,7 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         self.cfg['block_speech_api'] = bool(self.speech_block_var.get())
         self.cfg['mask_ip_ui'] = bool(self.mask_ip_var.get())
         self.cfg['region_mode'] = self._selected_region_mode()
-        save_app_config(self.cfg)
+        self._save_cfg()
         self._update_region_ui()
         self._refresh_protection_layers()
         if self.ip_state:
@@ -252,7 +283,7 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
     def _on_capture_exclusion_toggled(self):
         want = bool(self.capture_exclude_var.get())
         self.cfg['exclude_from_capture'] = want
-        save_app_config(self.cfg)
+        self._save_cfg()
         set_capture_exclusion_default(want)
         self._apply_capture_exclusion_all(want, report=True)
 
@@ -283,7 +314,7 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
 
     def _on_auto_update_toggled(self):
         self.cfg['auto_update_check'] = bool(self.auto_update_var.get())
-        save_app_config(self.cfg)
+        self._save_cfg()
 
     def _periodic_update_tick(self):
         """#24: пока Хаб живёт в трее, тихо проверяет релизы GitHub раз в 8 часов."""
@@ -360,7 +391,7 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
     def _on_seasonal_toggled(self):
         if seasonal_theme_available():
             self.cfg['seasonal_theme'] = bool(self.seasonal_var.get())
-            save_app_config(self.cfg)
+            self._save_cfg()
         else:
             self.seasonal_var.set(False)
         self._apply_seasonal_theme()
@@ -470,7 +501,7 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
             if new_pin:
                 entry['pinned'] = True
             all_meta[meta_key] = entry
-        save_app_config(self.cfg)
+        self._save_cfg()
         self.refresh_list(select_dir=pdir)
 
     def reload_profiles(self, select_dir=None, quiet=False):
@@ -642,7 +673,7 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         entry = (self.cfg.get('profile_meta') or {}).get(key)
         if isinstance(entry, dict) and entry.get('proxy_fwd_port') != port:
             entry['proxy_fwd_port'] = port
-            save_app_config(self.cfg)
+            self._save_cfg()
         return fwd.proxy_url
 
     def _row_browser(self, row):
@@ -665,7 +696,7 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
             return
         set_active_browser(key)
         self.cfg['browser_flavor'] = key
-        save_app_config(self.cfg)
+        self._save_cfg()
         self.event_log.record('browser', f'Активный браузер: {browser_name(key)}')
         self.reload_profiles()
 
@@ -905,7 +936,7 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
             gw.start(preferred_port=self.cfg.get('gateway_port', 0))
             if gw.port and gw.port != self.cfg.get('gateway_port'):
                 self.cfg['gateway_port'] = gw.port
-                save_app_config(self.cfg)
+                self._save_cfg()
             self.vpn_gateway = gw
             self._refresh_protection_layers()
             return gw
@@ -1095,7 +1126,7 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
                 self.cfg['home_tz'] = cur
             if cur_geo:
                 self.cfg['home_geoid'] = cur_geo
-            save_app_config(self.cfg)
+            self._save_cfg()
             self.refresh_tz_label()
             self._refresh_protection_layers()
             geo_cc = geoid_to_country(cur_geo) if cur_geo else '?'
