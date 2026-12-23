@@ -16,6 +16,7 @@ from core.constants import (
     IANA_TO_WINDOWS_TZ,
     KNOWN_CURRENCIES,
 )
+from core.kill_switch import QUICK_IP_URLS, build_curl_proxy_args, is_ipv4
 
 
 def _valid_ip_str(val):
@@ -154,27 +155,9 @@ def analyze_ipv6_exposure(v6_trace, ipv4_country):
     return {'exposed': True, 'ip': ip6, 'country': cc6 or '?', 'leak': leak}
 
 
-def build_curl_proxy_args(proxy=''):
-    """Формирует аргументы прокси для curl.exe (--socks5-hostname для socks5://, -x для остальных)."""
-    px = (proxy or '').strip().rstrip('/')
-    if not px:
-        return []
-    low = px.lower()
-    if low.startswith('socks5h://'):
-        return ['--socks5-hostname', px[len('socks5h://'):]]
-    if low.startswith('socks5://'):
-        return ['--socks5-hostname', px[len('socks5://'):]]
-    return ['-x', px]
-
-
 def quick_check_ip(timeout=2, proxy=''):
     proxy_args = build_curl_proxy_args(proxy)
-    for url, is_trace in (
-        ('https://1.1.1.1/cdn-cgi/trace', True),
-        ('https://www.cloudflare.com/cdn-cgi/trace', True),
-        ('https://icanhazip.com', False),
-        ('https://api.ipify.org', False),
-    ):
+    for url, is_trace in QUICK_IP_URLS:
         try:
             cmd = ['curl.exe', '-s', '--max-time', str(timeout)] + proxy_args + [url]
             out = subprocess.check_output(
@@ -188,21 +171,15 @@ def quick_check_ip(timeout=2, proxy=''):
         if is_trace:
             tr = _parse_cf_trace(out)
             ip_val = tr.get('ip', '')
-            if _valid_ip_str(ip_val):
+            if is_ipv4(ip_val):
                 return ip_val, tr.get('loc', '').upper()
         else:
             first = out.splitlines()[0].strip()
-            if _valid_ip_str(first):
+            if is_ipv4(first):
                 return first, ''
     return None, ''
 
 
-QUICK_IP_URLS = (
-    ('https://1.1.1.1/cdn-cgi/trace', True),
-    ('https://www.cloudflare.com/cdn-cgi/trace', True),
-    ('https://icanhazip.com', False),
-    ('https://api.ipify.org', False),
-)
 _TIMING_MARKER = '\n__CC_TIMING__:'
 
 
@@ -260,11 +237,11 @@ def quick_check_ip_timed(timeout=2, proxy=''):
         if is_trace:
             tr = _parse_cf_trace(out)
             ip_val = tr.get('ip', '')
-            if _valid_ip_str(ip_val):
+            if is_ipv4(ip_val):
                 return ip_val, tr.get('loc', '').upper(), rtt_ms, total_ms
         else:
             first = out.splitlines()[0].strip()
-            if _valid_ip_str(first):
+            if is_ipv4(first):
                 return first, '', rtt_ms, total_ms
     return None, '', None, None
 
