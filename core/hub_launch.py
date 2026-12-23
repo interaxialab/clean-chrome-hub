@@ -78,10 +78,31 @@ class HubLaunchMixin:
             self.event_log.record('launch', 'Запуск без Kill-Switch: внешний IP не определён', level='warn')
         return ok
 
-    def _do_launch_selected(self, row, st, cur_ip, start_url=None, proxy_geo=None, no_ip_confirmed=False):
+    def _confirm_shared_timezone(self, reg, skip_lock='', skip_token=''):
+        """Пояс Windows общий: предупреждает, если запуск сменит его уже открытым браузерам."""
+        others = browsers_with_other_timezone(reg['win_tz'], skip_lock=skip_lock, skip_token=skip_token)
+        if not others:
+            return True
+        names = {r.get('vault_id'): r['name'] for r in self.profiles if r.get('vault_id')}
+        lines = '\n'.join(
+            f"  • {names.get(m.get('token')) or ('Чистая сессия' if m.get('mode') == 'pid' else 'Обычный браузер')}"
+            f" — {m.get('region') or '?'}, {m['target_tz']}" for m in others
+        )
+        return messagebox.askyesno(
+            'Часовой пояс сменится у всех',
+            f"Часовой пояс в Windows один на все программы. Уже открыты:\n{lines}\n\n"
+            f"После запуска их пояс станет «{reg['win_tz']}» и перестанет совпадать с их страной: "
+            f"сайты могут это заметить.\n\nВсё равно открыть?",
+            default='no',
+        )
+
+    def _do_launch_selected(
+        self, row, st, cur_ip, start_url=None, proxy_geo=None, no_ip_confirmed=False, tz_confirmed=False,
+    ):
         """Запуск профиля; True — браузер запущен или перезапускается, None — запуск отменён.
 
-        no_ip_confirmed — пользователь уже согласился открыть профиль без известного IP."""
+        no_ip_confirmed — пользователь уже согласился открыть профиль без известного IP,
+        tz_confirmed — и сменить общий часовой пояс другим открытым браузерам."""
         is_vault = bool(row.get('is_vault'))
         prof_meta = self._get_profile_meta(row['dir'])
         try:
@@ -132,6 +153,12 @@ class HubLaunchMixin:
         joins_running = bool(active_meta) and not launch_conflict(active_meta, effective_proxy, reg['country'])
         if not joins_running and not no_ip_confirmed and not self._confirm_no_kill_switch(cur_ip):
             return
+        if not joins_running and not tz_confirmed and not self._confirm_shared_timezone(
+            reg,
+            skip_lock='' if is_vault else lock_all_path(),
+            skip_token=(row.get('vault_id') or row['dir']) if is_vault else '',
+        ):
+            return
 
         args = []
         if is_vault:
@@ -176,8 +203,8 @@ class HubLaunchMixin:
                     lambda: self._finish_launch_vault(row, reg, chrome_exe, args, cur_ip, vault_token, effective_proxy, expected_country=expected_country),
                 )
                 return True
-            self._finish_launch_vault(row, reg, chrome_exe, args, cur_ip, vault_token, effective_proxy, expected_country=expected_country)
-            return True
+            return self._finish_launch_vault(
+                row, reg, chrome_exe, args, cur_ip, vault_token, effective_proxy, expected_country=expected_country) or None
 
         if active_meta:
             active_ip = active_meta.get('expected_ip') or ''
@@ -218,7 +245,8 @@ class HubLaunchMixin:
                 self._set_launch_buttons_state(False)
                 self._relaunch_when_lock_free(
                     lock_all_path(), lambda: self._do_launch_selected(
-                        row, st, cur_ip, start_url=start_url, proxy_geo=active_proxy_geo, no_ip_confirmed=True)
+                        row, st, cur_ip, start_url=start_url, proxy_geo=active_proxy_geo,
+                        no_ip_confirmed=True, tz_confirmed=True)
                 )
             self._run_kill_async(lambda: kill_pids(get_running_chrome_pids(exclude_iso=True)), after_conflict_kill)
             return True
@@ -237,8 +265,8 @@ class HubLaunchMixin:
             )
             return True
 
-        self._finish_launch_regular(reg, chrome_exe, args, cur_ip, effective_proxy, expected_country=expected_country)
-        return True
+        return self._finish_launch_regular(
+            reg, chrome_exe, args, cur_ip, effective_proxy, expected_country=expected_country) or None
 
     def _spawn_watcher(
         self, mode, orig_tz, reg, chrome_exe, clean_dir, chrome_args, expected_ip,
@@ -294,7 +322,7 @@ class HubLaunchMixin:
         px = (proxy or '').strip()
         snap_ip_state = self.ip_state
 
-        def worker():
+        def check():
             if px and is_custom_proxy:
                 proxy_geo = check_proxy_geo(px, timeout=4)
                 cur_ip = proxy_geo['ip'] if proxy_geo else None
@@ -316,10 +344,21 @@ class HubLaunchMixin:
                 )
                 fresh_st = check_ip_and_ai_services() if need_full else snap_ip_state
                 effective_ip = cur_ip if px else (cur_ip or (fresh_st.get('ip') if fresh_st else ''))
+            return need_full, fresh_st, effective_ip, proxy_geo
+
+        def worker():
+            res, err = None, None
+            try:
+                res = check()
+            except Exception as e:
+                err = e
 
             def finish():
                 self._launching = False
                 self._set_launch_buttons_state(True)
+                if err is not None:
+                    raise err  # покажет _on_ui_error; кнопки запуска уже снова работают
+                need_full, fresh_st, effective_ip, proxy_geo = res
                 if need_full and fresh_st:
                     self._apply_ip_state(fresh_st)
                 callback(fresh_st, effective_ip, proxy_geo)
@@ -397,11 +436,11 @@ class HubLaunchMixin:
         if not self._confirm_no_kill_switch(cur_ip):
             return
         reg, _ = self._resolve_target_region(st, proxy_geo=active_proxy_geo)
+        if not self._confirm_shared_timezone(reg):
+            return
         gw = None if sys_proxy else self._ensure_vpn_gateway()
         effective_proxy = sys_proxy or (gw.proxy_url if (gw and gw.is_running) else '')
         use_proxy = bool(effective_proxy)
-        orig_tz, orig_geo, target_geo = self._apply_region_os_state(reg)
-        harden_user_data(chrome_exe, ISO_DIR, target_profile='Default', region=reg, doh_enabled=bool(self.doh_var.get()))
         args = [
             f'--user-data-dir={ISO_DIR}',
             '--incognito',
@@ -418,15 +457,47 @@ class HubLaunchMixin:
         if use_proxy:
             args.extend(build_proxy_launch_args(effective_proxy))
         args.append('https://one.google.com/about/google-ai-plans/')
-        self._spawn_watcher(
-            'pid', orig_tz, reg, chrome_exe, ISO_DIR, args, cur_ip,
-            orig_geoid=orig_geo, target_geoid=target_geo, watch_dir_token='AI_Isolated_Session',
+        self._start_browser(
+            'pid', reg, chrome_exe, ISO_DIR, 'Default', args, cur_ip, clean_dir=ISO_DIR, token='AI_Isolated_Session',
             proxy=effective_proxy, expected_country=(active_proxy_geo or {}).get('country') or '',
         )
+
+    def _start_browser(
+        self, mode, reg, chrome_exe, user_data_dir, target_profile, args, cur_ip,
+        clean_dir='', token='', proxy='', expected_country='',
+    ):
+        """Готовит профиль, меняет пояс и запускает браузер. При сбое говорит об этом и возвращает пояс."""
+        try:
+            # До смены пояса: повреждённый Local State не должен оставить Windows с чужим поясом
+            harden_user_data(
+                chrome_exe, user_data_dir, target_profile=target_profile, region=reg, doh_enabled=bool(self.doh_var.get()))
+        except (OSError, ValueError, AttributeError, TypeError) as e:
+            self._report_launch_failure(
+                f'Не удалось подготовить настройки браузера: файл «Local State» повреждён или занят.\n{type(e).__name__}: {e}\n\n'
+                f'Закройте все окна браузера и повторите. Папка:\n{user_data_dir}')
+            return False
+        orig_tz, orig_geo, target_geo = self._apply_region_os_state(reg)
+        try:
+            self._spawn_watcher(
+                mode, orig_tz, reg, chrome_exe, clean_dir, args, cur_ip,
+                orig_geoid=orig_geo, target_geoid=target_geo, watch_dir_token=token,
+                proxy=proxy, expected_country=expected_country,
+            )
+        except OSError as e:
+            if not any_watcher_alive():
+                self.restore_home_tz()
+            self._report_launch_failure(f'Не удалось запустить слежение и браузер:\n{e}')
+            return False
         self.root.after(1000, self.refresh_tz_label)
         self._refresh_protection_layers()
+        return True
+
+    def _report_launch_failure(self, text):
+        self.event_log.record('launch', 'Браузер не открыт: ' + text.split('\n')[0], level='bad')
+        messagebox.showerror('Браузер не открыт', text)
 
     def clean_selected(self, mode='full'):
+        doh = bool(self.doh_var.get())  # сброс не должен включать DoH, который пользователь отключил
         row = self._selected_profile()
         if not row:
             return
@@ -468,12 +539,12 @@ class HubLaunchMixin:
                     pdir = os.path.join(row['user_data_dir'], 'Default')
                     removed, failed = clean_profile_dir(pdir, mode=mode)
                     chrome_exe = find_chrome(self._row_browser(row))
-                    harden_user_data(chrome_exe, row['user_data_dir'], target_profile='Default', region=reg)
+                    harden_user_data(chrome_exe, row['user_data_dir'], target_profile='Default', region=reg, doh_enabled=doh)
                 else:
                     pdir = os.path.join(browser_user_data_dir(), row['dir'])
                     removed, failed = clean_profile_dir(pdir, mode=mode)
                     chrome_exe = find_chrome()
-                    harden_user_data(chrome_exe, browser_user_data_dir(), target_profile=row['dir'], region=reg)
+                    harden_user_data(chrome_exe, browser_user_data_dir(), target_profile=row['dir'], region=reg, doh_enabled=doh)
                 res = (True, removed, failed, '')
             except Exception as e:
                 res = (False, 0, 0, str(e))
@@ -482,6 +553,7 @@ class HubLaunchMixin:
         threading.Thread(target=worker, daemon=True).start()
 
     def clean_all_profiles(self, mode='full'):
+        doh = bool(self.doh_var.get())  # сброс не должен включать DoH, который пользователь отключил
         dirs = list_profile_dirs(browser_user_data_dir())
         has_iso = os.path.isdir(os.path.join(ISO_DIR, 'Default'))
         if not dirs and not has_iso:
@@ -529,12 +601,12 @@ class HubLaunchMixin:
                     total_failed += f
                     cleaned_count += 1
                 chrome_exe = find_chrome()
-                harden_user_data(chrome_exe, browser_user_data_dir(), target_profile=None, region=reg)
+                harden_user_data(chrome_exe, browser_user_data_dir(), target_profile=None, region=reg, doh_enabled=doh)
                 if has_iso:
                     r, f = clean_profile_dir(os.path.join(ISO_DIR, 'Default'), mode=mode)
                     total_removed += r
                     total_failed += f
-                    harden_user_data(chrome_exe, ISO_DIR, target_profile='Default', region=reg)
+                    harden_user_data(chrome_exe, ISO_DIR, target_profile='Default', region=reg, doh_enabled=doh)
                 result = (True, cleaned_count, has_iso, total_removed, total_failed, '')
             except Exception as e:
                 result = (False, 0, False, 0, 0, str(e))
@@ -601,18 +673,10 @@ class HubLaunchMixin:
         )
 
     def _finish_launch_vault(self, row, reg, chrome_exe, args, cur_ip, vault_token, effective_proxy, expected_country=''):
-        orig_tz, orig_geo, target_geo = self._apply_region_os_state(reg)
-        harden_user_data(
-            chrome_exe, row['user_data_dir'], target_profile='Default',
-            region=reg, doh_enabled=bool(self.doh_var.get()),
+        return self._start_browser(
+            'pid', reg, chrome_exe, row['user_data_dir'], 'Default', args, cur_ip,
+            token=vault_token, proxy=effective_proxy, expected_country=expected_country,
         )
-        self._spawn_watcher(
-            'pid', orig_tz, reg, chrome_exe, '', args, cur_ip,
-            orig_geoid=orig_geo, target_geoid=target_geo, watch_dir_token=vault_token,
-            proxy=effective_proxy, expected_country=expected_country,
-        )
-        self.root.after(1000, self.refresh_tz_label)
-        self._refresh_protection_layers()
 
     def _relaunch_when_lock_free(self, lock_path, callback, timeout_s=15.0):
         deadline = time.time() + timeout_s

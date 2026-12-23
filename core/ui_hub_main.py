@@ -486,6 +486,8 @@ class HubMainUIMixin:
         return hero
 
     def _apply_ip_state(self, st):
+        if st is not self.ip_state:
+            self._note_new_ip_state(st)
         self.ip_state = st
         f_ui = self.fonts['ui']
         dot_colors = {'good': THEME['good'], 'warn': THEME['warn'], 'bad': THEME['bad']}
@@ -716,7 +718,7 @@ class HubMainUIMixin:
                         return
                     if snap.get('inferred_home_tz') and not self.cfg.get('home_tz'):
                         self.cfg['home_tz'] = snap['inferred_home_tz']
-                        save_app_config(self.cfg)
+                        self._save_cfg()
                     self.tz_lbl.config(text=snap['label_text'])
                     self._sync_chrome_upd_banner(pending_override=snap.get('pending_chrome_update'))
 

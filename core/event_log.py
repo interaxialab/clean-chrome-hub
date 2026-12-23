@@ -1,6 +1,7 @@
 """Лёгкий локальный журнал событий + анонимизатор диагностических отчётов
 для безопасной отправки в Telegram-чат или GitHub Issues (без утечки email и путей)."""
 
+import ipaddress
 import json
 import os
 import re
@@ -11,6 +12,22 @@ MAX_LOG_ENTRIES = 250
 
 _EMAIL_RE = re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}')
 _WIN_USER_PATH_RE = re.compile(r'([A-Za-z]:\\Users\\)([^\\/\r\n]+)', re.IGNORECASE)
+
+
+_IP_CANDIDATE_RE = re.compile(
+    r'(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?!\w|\.\d)'  # IPv4, в том числе с портом; версии вида v.1.2.3.4 не трогаем
+    r'|(?<![\w:.])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![\w:])'
+)
+
+
+def hide_ips(text):
+    """Заменяет IPv4/IPv6 на <IP>; локальные 127.0.0.1 и ::1 остаются — они ничего не выдают."""
+    def repl(m):
+        try:
+            return m.group(0) if ipaddress.ip_address(m.group(0)).is_loopback else '<IP>'
+        except ValueError:
+            return m.group(0)  # время 04:19:38 и подобное
+    return _IP_CANDIDATE_RE.sub(repl, str(text or ''))
 
 
 def anonymize_text(text):
@@ -102,8 +119,8 @@ def build_anonymous_support_report(app_version, chrome_version, ip_report, event
     raw = (
         f"=== ДИАГНОСТИКА «ЧИСТЫЙ ХРОМ» v.{app_version} (АНОНИМНО) ===\n"
         f"Chrome: v.{chrome_version or 'не найден'}\n\n"
-        f"{ip_report or 'IP ещё не проверен.'}\n\n"
+        f"{hide_ips(ip_report) or 'IP ещё не проверен.'}\n\n"
         f"=== ПОСЛЕДНИЕ СОБЫТИЯ ===\n"
-        f"{events_text or 'нет'}\n"
+        f"{hide_ips(events_text) or 'нет'}\n"
     )
     return anonymize_text(raw)

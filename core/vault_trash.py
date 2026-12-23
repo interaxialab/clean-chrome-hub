@@ -255,7 +255,28 @@ def _trash_item_dir(trash_root, item_id):
     return os.path.join(trash_root, item_id)
 
 
-def restore_trash_item(trash_root, item_id, vaults_root=None):
+def _free_restore_path(original_path, kind):
+    """Свободный путь рядом с исходным, если тот уже занят новой папкой."""
+    base = os.path.dirname(original_path)
+    if kind == 'vault':
+        while True:
+            path = os.path.join(base, 'vault_' + uuid.uuid4().hex[:8])
+            if not os.path.exists(path):
+                return path
+    names = set(os.listdir(base))
+    try:
+        with open(os.path.join(base, 'Local State'), 'r', encoding='utf-8') as f:
+            names.update(json.load(f).get('profile', {}).get('info_cache', {}))
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    nums = [int(m.group(1)) for m in (re.match(r'^Profile (\d+)$', n) for n in names) if m]
+    return os.path.join(base, f'Profile {max(nums, default=0) + 1}')
+
+
+def restore_trash_item(trash_root, item_id, vaults_root=None, as_new=False):
+    """Возвращает профиль на место; as_new=True — под новым именем, если исходный путь занят.
+
+    В ответе restored_key — итоговое имя папки (совпадает с original_key, если путь был свободен)."""
     idir = _trash_item_dir(trash_root, item_id)
     mp = os.path.join(idir, 'meta.json')
     data_dir = os.path.join(idir, 'data')
@@ -269,14 +290,17 @@ def restore_trash_item(trash_root, item_id, vaults_root=None):
 
     dst = meta['original_path']
     if os.path.exists(dst):
-        raise FileExistsError(f'Целевой путь уже занят: {dst}')
+        if not as_new:
+            raise FileExistsError(f'Целевой путь уже занят: {dst}')
+        dst = _free_restore_path(dst, meta.get('kind'))
+    meta['restored_key'] = os.path.basename(dst)
 
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     shutil.move(data_dir, dst)
 
     if meta.get('kind') == 'vault' and vaults_root:
         idx = load_vault_index(vaults_root)
-        vid = meta['original_key']
+        vid = meta['restored_key']
         idx[vid] = {
             'id': vid, 'name': meta.get('name', vid), 'created_ts': time.time(),
             'browser': normalize_browser_key(meta.get('browser')),

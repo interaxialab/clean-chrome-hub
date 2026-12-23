@@ -758,7 +758,19 @@ def sanitize_app_config(cfg, defaults=None):
     return out
 
 
-def load_app_config(config_path=CONFIG_PATH):
+def _read_config_dict(path):
+    with open(path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError('config.json: ожидался объект')
+    return data
+
+
+def load_app_config(config_path=CONFIG_PATH, report=None):
+    """Настройки Хаба. Если config.json не читается, берёт предыдущую версию из .bak.
+
+    report (dict) получает 'problem': 'restored' — взята копия .bak, 'reset' — копии нет, настройки сброшены.
+    Нечитаемый файл сохраняется рядом как config.json.corrupt."""
     defaults = {
         'home_tz': '',
         'home_geoid': None,
@@ -781,27 +793,47 @@ def load_app_config(config_path=CONFIG_PATH):
     }
     if not os.path.exists(config_path):
         return defaults
+    problem = ''
+    data = {}
     try:
-        with open(config_path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            merged = dict(defaults)
-            merged.update(data)
-            return sanitize_app_config(merged, defaults)
-    except Exception:
-        pass
-    return sanitize_app_config(defaults, defaults)
+        data = _read_config_dict(config_path)
+    except (OSError, ValueError):
+        try:
+            shutil.copyfile(config_path, config_path + '.corrupt')
+        except OSError:
+            pass
+        try:
+            data = _read_config_dict(config_path + '.bak')
+            problem = 'restored'
+        except (OSError, ValueError):
+            problem = 'reset'
+    if report is not None:
+        report['problem'] = problem
+    return sanitize_app_config({**defaults, **data}, defaults)
 
 
 def save_app_config(cfg, config_path=CONFIG_PATH):
+    """Атомарно сохраняет настройки, прежнюю исправную версию оставляет в .bak. False — записать не удалось."""
     try:
         os.makedirs(os.path.dirname(config_path), exist_ok=True)
         tmp = config_path + '.tmp'
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, config_path)
-    except Exception:
+            f.flush()
+            os.fsync(f.fileno())  # без этого сбой питания может оставить файл из нулей
+    except (OSError, TypeError, ValueError):
+        return False
+    try:
+        _read_config_dict(config_path)  # повреждённый файл не должен вытеснить исправную копию
+        shutil.copyfile(config_path, config_path + '.bak.tmp')
+        os.replace(config_path + '.bak.tmp', config_path + '.bak')
+    except (OSError, ValueError):
         pass
+    try:
+        os.replace(tmp, config_path)
+    except OSError:
+        return False
+    return True
 
 
 def find_chrome(browser=None):
@@ -913,6 +945,15 @@ def read_active_pid_locks(temp_dir=TEMP_DIR):
             meta['lock_path'] = p
             out.append(meta)
     return out
+
+
+def browsers_with_other_timezone(target_tz, skip_lock='', skip_token=''):
+    """Открытые Хабом браузеры, которым запуск сменит часовой пояс (в Windows он один на всех).
+
+    skip_lock / skip_token — браузер, который сейчас запускается или перезапускается."""
+    metas = [read_lock_info(p) for p in all_lock_paths() if p != skip_lock]
+    metas += [m for m in read_active_pid_locks() if not skip_token or m.get('token') != skip_token]
+    return [m for m in metas if m and m.get('target_tz') and m['target_tz'] != target_tz]
 
 
 def kill_switch_state_path(lock_path):
@@ -1121,7 +1162,9 @@ def load_profiles(user_data_dir=USER_DATA_DIR):
         except Exception:
             cache = {}
 
-    all_dirs = set(cache.keys()) | set(list_profile_dirs(user_data_dir))
+    # Chrome помнит в Local State и удалённые профили. Их не показываем: открытие пустышки заняло бы
+    # папку, из-за чего профиль нельзя было бы вернуть из Корзины
+    all_dirs = {d for d in cache if os.path.isdir(os.path.join(user_data_dir, d))} | set(list_profile_dirs(user_data_dir))
     rows = []
     for pdir in all_dirs:
         info = cache.get(pdir) or {}
