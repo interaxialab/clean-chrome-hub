@@ -4523,6 +4523,290 @@ class TestDataLossProtection(HubTestCase):
         self.assertEqual(app.root.after.call_count, 2)
 
 
+class TestAuditFixes(HubTestCase):
+    """Остальные замечания аудита: отчёт, AI Guard, закрытие Хаба, сбои запуска, импорт, удаление."""
+
+    A, B = '203.0.113.5', '198.51.100.9'
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='clean_chrome_audit_')
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _app(self, **attrs):
+        from unittest import mock
+        app = hub.HubApp.__new__(hub.HubApp)
+        app.root = mock.Mock()
+        app.root.after = lambda _ms, fn, *a: fn(*a)
+        app.event_log = mock.Mock()
+        app.ip_state = None
+        app.vpn_gateway = None
+        for k, v in attrs.items():
+            setattr(app, k, v)
+        return app
+
+    # --- п. 9
+    def test_support_report_never_contains_ip(self):
+        from core import event_log
+        rep = event_log.build_anonymous_support_report(
+            '1.9.0', '136.0.7103.114',
+            'IP:203.0.113.5, IPv6 2001:db8::1 (fe80::1)\nпрокси http://198.51.100.9:8080 через 127.0.0.1:5000',
+            '2026-12-23 04:19:38  [i] смена 203.0.113.5 -> 198.51.100.9.')
+        for ip in ('203.0.113.5', '198.51.100.9', '2001:db8', 'fe80'):
+            self.assertNotIn(ip, rep)
+        for keep in ('136.0.7103.114', '04:19:38', '127.0.0.1:5000', '<IP>:8080'):
+            self.assertIn(keep, rep)
+
+    # --- п. 10
+    def test_ai_guard_does_not_trust_outdated_ip(self):
+        from unittest import mock
+        app = self._app(ip_state={'ip': self.A, 'ipinfo_country': 'NL'})
+        with mock.patch.object(hub, 'get_best_vpn_adapter', return_value=None) as adapter:
+            self.assertTrue(app._is_vpn_safe_for_ai_guard())  # роутерный VPN: адаптера нет и не было
+            app._ip_misses = 1
+            self.assertFalse(app._is_vpn_safe_for_ai_guard())
+            app._ip_misses, app._ip_had_adapter = 0, True  # туннель, при котором узнали IP, пропал
+            self.assertFalse(app._is_vpn_safe_for_ai_guard())
+            adapter.return_value = {'name': 'tun'}
+            self.assertTrue(app._is_vpn_safe_for_ai_guard())
+            app.ip_state = {'ip': self.A, 'ipinfo_country': 'RU'}
+            self.assertFalse(app._is_vpn_safe_for_ai_guard())
+
+    # --- п. 11
+    def test_closing_window_keeps_hub_alive_for_password_proxy(self):
+        import types
+        from unittest import mock
+        app = self._app(ai_guard=types.SimpleNamespace(enabled=False), hide_to_tray=mock.Mock(),
+                        exit_app=mock.Mock(), _tray_notify=mock.Mock(),
+                        _auth_forwarders={'p': (types.SimpleNamespace(is_running=True), 'sig')})
+        with mock.patch.object(hub, 'any_watcher_alive', return_value=True) as alive, \
+             mock.patch.object(hub.messagebox, 'askyesno', return_value=False) as ask:
+            app._on_close_window()
+            app._exit_from_tray()
+            app.exit_app.assert_not_called()
+            app.hide_to_tray.assert_called_once()
+            alive.return_value = False  # браузер закрыт — держать Хаб незачем
+            app._on_close_window()
+            app._exit_from_tray()
+            self.assertEqual((app.exit_app.call_count, ask.call_count), (2, 1))
+
+    # --- п. 12
+    def test_corrupt_local_state_is_reported_before_timezone_change(self):
+        from unittest import mock
+        from core import hub_launch
+        ud = os.path.join(self.tmp, 'ud')
+        os.makedirs(ud)
+        app = self._app(doh_var=mock.Mock(), _apply_region_os_state=mock.Mock(return_value=('X', 1, 2)),
+                        _spawn_watcher=mock.Mock(), restore_home_tz=mock.Mock(),
+                        refresh_tz_label=lambda: None, _refresh_protection_layers=lambda: None)
+        reg = hub.build_region_config('NL')
+        for broken in ('{"a": ', '[]', ''):
+            with open(os.path.join(ud, 'Local State'), 'w', encoding='utf-8') as f:
+                f.write(broken)
+            with mock.patch.object(hub_launch.messagebox, 'showerror') as err:
+                self.assertFalse(app._start_browser('all', reg, None, ud, 'Default', [], self.A))
+            err.assert_called_once()
+        app._apply_region_os_state.assert_not_called()
+
+        os.remove(os.path.join(ud, 'Local State'))
+        self.assertTrue(app._start_browser('all', reg, None, ud, 'Default', [], self.A))
+        app._spawn_watcher.side_effect = OSError('disk full')
+        with mock.patch.object(hub_launch.messagebox, 'showerror') as err, \
+             mock.patch.object(hub_launch, 'any_watcher_alive', return_value=False):
+            self.assertFalse(app._start_browser('all', reg, None, ud, 'Default', [], self.A))
+        err.assert_called_once()
+        app.restore_home_tz.assert_called_once()
+
+    def test_unhandled_ui_error_is_logged_and_shown_once(self):
+        import sys
+        from unittest import mock
+        app = self._app()
+        with mock.patch.object(hub.messagebox, 'showerror') as err:
+            for _ in range(3):
+                try:
+                    raise RuntimeError('boom')
+                except RuntimeError:
+                    app._on_ui_error(*sys.exc_info())
+        err.assert_called_once()
+        self.assertIn('RuntimeError: boom (test_hub.py:', app.event_log.record.call_args.args[1])
+
+    def test_failed_ip_check_does_not_block_next_launch(self):
+        import threading
+        from unittest import mock
+        from core import hub_launch
+        done, errors = threading.Event(), []
+
+        def after(_ms, fn):
+            try:
+                fn()
+            except Exception as e:
+                errors.append(str(e))
+            done.set()
+        app = self._app(_launching=False, _set_launch_buttons_state=mock.Mock())
+        app.root.after = after
+        with mock.patch.object(hub_launch, 'quick_check_ip', side_effect=RuntimeError('boom')):
+            app._prepare_fresh_ip_then(self.fail)
+            self.assertTrue(done.wait(5))
+        self.assertEqual(errors, ['boom'])
+        self.assertFalse(app._launching)
+        app._set_launch_buttons_state.assert_called_with(True)
+
+    # --- п. 13
+    def test_import_keeps_proxy_password_and_lists_proxy_changes(self):
+        from core import backup_manager as bm
+        px = 'http://127.0.0.1:18080'
+        cur = {'profile_meta': {
+            'Profile 1': {'proxy_url': px, 'proxy_auth_dpapi': 'secret', 'proxy_fwd_port': 5000},
+            'Profile 2': {'proxy_url': px, 'proxy_auth_dpapi': 'secret'},
+        }}
+        path = os.path.join(self.tmp, 's.json')
+        bm.export_settings_json(cur, path)
+        with open(path, encoding='utf-8') as f:
+            self.assertNotIn('secret', f.read())
+        same = bm.import_settings_json(path, cur)
+        self.assertEqual(same['profile_meta'], cur['profile_meta'])
+        self.assertEqual(bm.changed_proxies(cur, same), [])
+
+        bm.export_settings_json({'profile_meta': {'Profile 2': {'proxy_url': 'http://127.0.0.1:9999'}}}, path)
+        got = bm.import_settings_json(path, cur)
+        self.assertNotIn('proxy_auth_dpapi', got['profile_meta']['Profile 2'])  # пароль от другого прокси не подходит
+        self.assertEqual(bm.changed_proxies(cur, got), [('Profile 2', px, 'http://127.0.0.1:9999')])
+
+    def test_import_updates_window_so_old_values_do_not_come_back(self):
+        from unittest import mock
+        from core import ui_dialogs
+
+        class Var:
+            def __init__(self): self.v = None
+            def set(self, v): self.v = v
+            def get(self): return self.v
+        names = ('kill_switch_var', 'vpn_guard_var', 'geo_sync_var', 'glic_var', 'doh_var', 'speech_block_var', 'ai_guard_var',
+                 'mask_ip_var', 'capture_exclude_var', 'auto_update_var', 'region_var', 'browser_var', 'seasonal_var')
+        app = self._app(**{n: Var() for n in names}, ai_guard=mock.Mock(), cfg=hub.sanitize_app_config({
+            'region_mode': 'NL', 'ai_guard_enabled': True, 'mask_ip_ui': True, 'kill_switch': True,
+            'auto_update_check': False, 'exclude_from_capture': False, 'browser_flavor': 'chrome'}))
+        app._code_to_region_label = {'AUTO': 'Авто', 'NL': 'NL — Нидерланды'}
+        app._label_to_region_code = {v: k for k, v in app._code_to_region_label.items()}
+        for name in ('_apply_capture_exclusion_all', '_apply_seasonal_theme', 'reload_profiles',
+                     '_update_region_ui', '_refresh_protection_layers'):
+            setattr(app, name, mock.Mock())
+        with mock.patch.object(ui_dialogs, 'set_capture_exclusion_default'), \
+             mock.patch.object(ui_dialogs, 'find_browser_exe', return_value=''):
+            app._sync_ui_from_cfg()
+        before = dict(app.cfg)
+        with mock.patch.object(hub, 'save_app_config', return_value=True):
+            app._on_prefs_changed()  # любой следующий клик в окне
+        self.assertEqual({k: app.cfg[k] for k in before}, before)
+        app.ai_guard.set_enabled.assert_called_once_with(True)
+
+    # --- п. 14
+    def test_split_routing_does_not_trigger_full_check_every_tick(self):
+        from unittest import mock
+        app = self._app(ip_state={'ip': self.A})
+
+        def full_check(ipinfo_ip):
+            def refresh(on_done):
+                st = {'ip': ipinfo_ip}
+                app._note_new_ip_state(st)
+                app.ip_state = st
+                on_done(st)
+            return refresh
+        with mock.patch.object(hub, 'get_best_vpn_adapter', return_value=None):
+            app.refresh_ip_async = full_check(self.A)
+            self.assertFalse(app._is_known_ip(self.B))
+            app._refresh_after_ip_change(self.B)
+            self.assertTrue(app._is_known_ip(self.B))  # два выхода одной сети — больше не проверяем
+            self.assertFalse(app._is_known_ip('192.0.2.7'))
+            app.refresh_ip_async = full_check('192.0.2.7')
+            app._refresh_after_ip_change('192.0.2.7')
+            self.assertFalse(app._is_known_ip(self.B))  # VPN сменился: старый адрес снова подозрителен
+            app._ip_aliases = {self.B: hub.time.monotonic() - app._IP_ALIAS_TTL_S - 1}
+            self.assertFalse(app._is_known_ip(self.B))
+
+    # --- п. 15
+    def test_uninstaller_keeps_vaults_visible_and_removes_only_own_shortcuts(self):
+        import subprocess
+        import sys
+        from core import win_system
+        if sys.platform != 'win32':
+            self.skipTest('Windows only')
+        base = os.path.join(self.tmp, 'CleanChromeHub')
+        app_dir, desk = os.path.join(base, 'app'), os.path.join(self.tmp, 'desk')
+        for d in (app_dir, desk, os.path.join(base, 'vaults', 'vault_aaaaaaaa')):
+            os.makedirs(d)
+        for title, folder in (('Мой', app_dir), ('Портативный', os.path.join(self.tmp, 'other'))):
+            spec = win_system.build_profile_shortcut_spec(
+                'Profile 1', title, os.path.join(folder, 'hub.py'), sys.executable, desktop_dir=desk)
+            self.assertTrue(win_system.create_profile_desktop_shortcut(spec), win_system._LAST_SHORTCUT_ERROR)
+        r = subprocess.run(
+            ['powershell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+             os.path.join(PROJECT_DIR, 'installer', 'uninstall.ps1'),
+             '-InstallDir', app_dir, '-DesktopDir', desk, '-Silent', '-SkipSystemHooks'],
+            env={**os.environ, 'LOCALAPPDATA': self.tmp}, stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=60, creationflags=0x08000000)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(os.listdir(desk), ['Чистый хром — Портативный.lnk'])
+        self.assertTrue(os.path.isdir(os.path.join(base, 'vaults', 'vault_aaaaaaaa')))
+        self.assertIn('vaults', r.stdout.decode('utf-8', 'ignore'))
+
+    def test_search_trace_is_added_after_window_is_built(self):
+        # Подсказка в поиске пишется при сборке окна: раньше это давало скрытую ошибку при каждом старте
+        with open(HUB_PATH, encoding='utf-8') as f:
+            src = f.read()
+        self.assertGreater(src.index("search_var.trace_add('write'"), src.index('        self._build_ui()'))
+
+    # --- мелочи
+    def test_small_findings(self):
+        import ast
+        import re
+        from core import win_system
+        self.assertEqual(win_system.country_to_win_geoid('EE'), 70)
+        self.assertEqual(win_system.geoid_to_country(70), 'EE')
+        with open(os.path.join(PROJECT_DIR, 'core', 'hub_launch.py'), encoding='utf-8') as f:
+            tree = ast.parse(f.read())
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, 'id', '') == 'harden_user_data']
+        self.assertEqual(len(calls), 5)
+        for call in calls:
+            self.assertIn('doh_enabled', [k.arg for k in call.keywords])  # сброс не включает DoH обратно
+        wf = os.path.join(PROJECT_DIR, '.github', 'workflows')
+        for name in os.listdir(wf):
+            with open(os.path.join(wf, name), encoding='utf-8') as f:
+                for ref in re.findall(r'uses:\s*\S+@(\S+)', f.read()):
+                    self.assertRegex(ref, r'^[0-9a-f]{40}$', name)
+
+    def test_long_work_runs_outside_window_thread(self):
+        import threading
+        import time
+        import tkinter as tk
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest('Tk недоступен')
+        try:
+            root.withdraw()
+            app = self._app(root=root, fonts={'ui': 'Segoe UI'})
+            got = []
+
+            def bad():
+                raise OSError('нет места')
+            for work in (threading.get_ident, bad):
+                app._run_busy('Работаю…', work, lambda res, err: got.append((res, err)))
+            end = time.time() + 5
+
+            def poll():
+                if len(got) == 2 or time.time() > end:
+                    root.quit()
+                else:
+                    root.after(10, poll)
+            poll()
+            root.mainloop()  # как в Хабе: ответ из фонового потока принимает работающий цикл окна
+            ok = next(r for r, e in got if e is None)
+            self.assertNotEqual(ok, threading.get_ident())
+            self.assertEqual([str(e) for _r, e in got if e], ['нет места'])
+        finally:
+            root.update()
+            root.destroy()
+
+
 class TestSuiteSafety(HubTestCase):
     """Тесты не должны трогать настоящие данные пользователя (AGENTS.md)."""
 

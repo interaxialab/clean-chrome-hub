@@ -54,6 +54,8 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         self.fonts = resolve_fonts(self.root)
         apply_oled_titlebar(self.root)
 
+        self.root.report_callback_exception = self._on_ui_error
+
         cfg_report = {}
         self.cfg = load_app_config(report=cfg_report)
         # #23: окна Хаба можно скрыть от скриншотов, записи экрана и демонстрации в звонках
@@ -116,7 +118,6 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         self._layer_levels = {}
         self.snow = None
         self.search_var = tk.StringVar()
-        self.search_var.trace_add('write', lambda *_: self.refresh_list())
 
         self._region_items = [('AUTO', 'Авто (по VPN)')] + [
             (cc, f"{cc} — {get_country_display_name(cc)}") for cc in MANUAL_REGION_CHOICES
@@ -152,6 +153,8 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         self.tray.start()
 
         self._build_ui()
+        # После _build_ui: подсказка в поле поиска пишется раньше, чем появляется список
+        self.search_var.trace_add('write', lambda *_: self.refresh_list())
         self.snow = SnowOverlay(self.root, ledge_provider=self._snow_ledges)
         if self.seasonal_var.get():
             self.root.after(900, self._apply_seasonal_theme)
@@ -191,6 +194,23 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
 
     def _load_all_profiles(self):
         return load_profiles(browser_user_data_dir()) + list_vault_profiles(VAULTS_DIR)
+
+    _last_ui_error = ('', 0.0)
+
+    def _on_ui_error(self, exc_type, exc, tb):
+        """Любая необработанная ошибка окна: в журнал и на экран (pythonw её иначе никуда не выводит)."""
+        while tb and tb.tb_next:
+            tb = tb.tb_next
+        where = f'{os.path.basename(tb.tb_frame.f_code.co_filename)}:{tb.tb_lineno}' if tb else '?'
+        text = f'{exc_type.__name__}: {exc} ({where})'
+        prev, ts = self._last_ui_error
+        if text == prev and time.monotonic() - ts < 60:
+            return  # повторяющийся таймер не должен засыпать окнами
+        self._last_ui_error = (text, time.monotonic())
+        self.event_log.record('error', text, level='bad')
+        if issubclass(exc_type, tk.TclError):
+            return  # обычно обращение к уже закрытому окну: журнала достаточно
+        messagebox.showerror('Ошибка Хаба', f'Действие не выполнено:\n{text}\n\nПодробности — в журнале событий.')
 
     _cfg_save_failed = False
 
@@ -582,7 +602,7 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
             None,
             ('Вернуть родной пояс и регион', lambda: self.root.after(0, self.restore_home_tz)),
             None,
-            ('Выход', lambda: self.root.after(0, self.exit_app)),
+            ('Выход', lambda: self.root.after(0, self._exit_from_tray)),
         ]
 
     def _pinned_profiles(self, limit=5):
@@ -779,6 +799,26 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         if self.ai_guard.enabled or (self.vpn_gateway and self.vpn_gateway.is_running):
             self.hide_to_tray()
             return
+        if self._browser_needs_hub():
+            self.hide_to_tray()
+            self._tray_notify(
+                'Хаб свёрнут в трей', 'Через него идёт прокси открытого профиля. Выйти можно из меню в трее.', 'info')
+            return
+        self.exit_app()
+
+    def _browser_needs_hub(self):
+        """Открытый браузер ходит в сеть через Хаб: форвардер прокси с паролем или шлюз VPN Guard."""
+        forwarders = [f for f, _sig in (getattr(self, '_auth_forwarders', None) or {}).values() if f.is_running]
+        gateway = self.vpn_gateway and self.vpn_gateway.is_running
+        return bool(forwarders or gateway) and any_watcher_alive()
+
+    def _exit_from_tray(self):
+        if self._browser_needs_hub() and not messagebox.askyesno(
+            'Выход из Хаба',
+            'Открытый браузер ходит в сеть через Хаб. После выхода страницы в нём перестанут загружаться.\n\nВыйти?',
+            default='no',
+        ):
+            return
         self.exit_app()
 
     def exit_app(self):
@@ -821,14 +861,41 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
 
     def _is_vpn_safe_for_ai_guard(self):
         # Безопасно, если последний проверенный IP не из заблокированной страны (или активен TUN и IP не РФ)
-        st = self.ip_state
-        if st:
-            cc = (st.get('ipinfo_country') or '').upper()
-            if cc and cc != '?' and cc not in BLOCKED_AI_COUNTRIES:
-                return True
-            if cc in BLOCKED_AI_COUNTRIES:
-                return False
-        return bool(get_best_vpn_adapter())
+        adapter = bool(get_best_vpn_adapter())
+        cc = ((self.ip_state or {}).get('ipinfo_country') or '').upper()
+        if cc in BLOCKED_AI_COUNTRIES:
+            return False
+        # Старому IP верим, только пока его подтверждают проверки и туннель, при котором он получен, на месте
+        confirmed = not self._ip_misses and (adapter or not self._ip_had_adapter)
+        if cc and cc != '?' and confirmed:
+            return True
+        return adapter
+
+    _ip_misses = 0
+    _ip_had_adapter = False
+    _ip_aliases = None
+    _IP_ALIAS_TTL_S = 600
+
+    def _note_new_ip_state(self, st):
+        """Вызывается при каждом новом результате полной проверки IP."""
+        if st.get('ip') != (self.ip_state or {}).get('ip'):
+            self._ip_aliases = {}
+        self._ip_misses = 0
+        self._ip_had_adapter = bool(get_best_vpn_adapter())
+
+    def _is_known_ip(self, ip):
+        """IP совпадает с проверенным или это второй выход той же сети (сплит-роутинг)."""
+        seen = (self._ip_aliases or {}).get(ip)
+        return ip == (self.ip_state or {}).get('ip') or (
+            seen is not None and time.monotonic() - seen < self._IP_ALIAS_TTL_S)
+
+    def _refresh_after_ip_change(self, new_ip):
+        def on_done(st):
+            # Узлы видят разные IP даже после полной проверки: это сплит-роутинг, а не смена VPN.
+            # Запоминаем второй адрес, иначе полная проверка (более 20 запросов) шла бы каждые 10 секунд
+            if st.get('ip') not in (None, '', '?', new_ip):
+                self._ip_aliases = {**(self._ip_aliases or {}), new_ip: time.monotonic()}
+        self.refresh_ip_async(on_done=on_done)
 
     def _on_ai_app_blocked(self, exe_name):
         self.event_log.record('ai_guard', f'Заблокирован запуск {exe_name} без VPN', level='warn')
@@ -982,9 +1049,10 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
             # Пульс сети: RTT = запрос→первый байт по открытому TLS через туннель (почти пинг), а не вся проверка
             cur_ip, _, rtt_ms, _total_ms = quick_check_ip_timed(timeout=2)
             self.root.after(0, lambda m=rtt_ms, ip=cur_ip: self._record_pulse(m, ip or ''))
-            known_ip = (self.ip_state or {}).get('ip')
-            if cur_ip and known_ip and known_ip != '?' and cur_ip != known_ip:
-                self.root.after(0, self.refresh_ip_async)
+            known = bool(cur_ip) and self._is_known_ip(cur_ip)
+            self._ip_misses = 0 if known else self._ip_misses + 1
+            if cur_ip and not known and (self.ip_state or {}).get('ip') not in (None, '', '?'):
+                self.root.after(0, lambda: self._refresh_after_ip_change(cur_ip))
         threading.Thread(target=worker, daemon=True).start()
         self.root.after(10000, self._background_ip_watch)
 
@@ -1008,9 +1076,16 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
             pill.set_state(text=f'{title} · …', dot_color=THEME['muted'], fg=THEME['muted'], fill='#0c0f15', border=THEME['border'], meta='')
 
         def worker():
-            st = check_ip_and_ai_services()
+            st, err = None, None
+            try:
+                st = check_ip_and_ai_services()
+            except Exception as e:
+                err = e
+
             def finish():
                 self._ip_refreshing = False
+                if err is not None:
+                    raise err  # покажет _on_ui_error; следующая проверка не заблокирована
                 self._apply_ip_state(st)
                 if on_done:
                     on_done(st)
@@ -1205,15 +1280,10 @@ class HubApp(HubLaunchMixin, HubDialogsMixin, HubMainUIMixin):
         return True
 
     def _finish_launch_regular(self, reg, chrome_exe, args, cur_ip, effective_proxy, expected_country=''):
-        orig_tz, orig_geo, target_geo = self._apply_region_os_state(reg)
-        harden_user_data(chrome_exe, browser_user_data_dir(), region=reg, doh_enabled=bool(self.doh_var.get()))
-        self._spawn_watcher(
-            'all', orig_tz, reg, chrome_exe, '', args, cur_ip,
-            orig_geoid=orig_geo, target_geoid=target_geo, proxy=effective_proxy,
-            expected_country=expected_country,
+        return self._start_browser(
+            'all', reg, chrome_exe, browser_user_data_dir(), None, args, cur_ip,
+            proxy=effective_proxy, expected_country=expected_country,
         )
-        self.root.after(1000, self.refresh_tz_label)
-        self._refresh_protection_layers()
 
     def launch_isolated(self):
         px, is_custom = self._resolve_profile_proxy_for_check(None)

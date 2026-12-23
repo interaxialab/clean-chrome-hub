@@ -180,11 +180,30 @@ def import_settings_json(src_path, current_cfg, merge=True):
         pm = dict(result.get('profile_meta') or {}) if merge else {}
         for pkey, pval in imported['profile_meta'].items():
             if isinstance(pval, dict):
-                pm[pkey] = dict(pval)
+                entry = dict(pval)
+                cur = pm.get(pkey)
+                if isinstance(cur, dict) and cur.get('proxy_url') and cur['proxy_url'] == entry.get('proxy_url'):
+                    # Пароль в файл не выгружается: для того же прокси оставляем сохранённый на этом ПК
+                    for secret in ('proxy_auth_dpapi', 'proxy_fwd_port'):
+                        if secret in cur:
+                            entry.setdefault(secret, cur[secret])
+                pm[pkey] = entry
         result['profile_meta'] = pm
 
     # Импортированный файл — внешние данные: приводим типы ("false" -> False, мусорный GeoID -> None)
     return sanitize_app_config(result, current_cfg)
+
+
+def changed_proxies(old_cfg, new_cfg):
+    """[(ключ профиля, было, стало)] — у каких профилей импорт меняет прокси."""
+    old, new = (old_cfg.get('profile_meta') or {}), (new_cfg.get('profile_meta') or {})
+    out = []
+    for key in sorted(set(old) | set(new)):
+        was = (old.get(key) or {}).get('proxy_url') or ''
+        now = (new.get(key) or {}).get('proxy_url') or ''
+        if was != now:
+            out.append((key, was, now))
+    return out
 
 
 BACKUP_FAILED_SAMPLES_MAX = 10

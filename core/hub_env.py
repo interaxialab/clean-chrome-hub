@@ -53,6 +53,7 @@ from core.ai_guard import (
 )
 from core.backup_manager import (
     backup_profile_to_zip,
+    changed_proxies,
     export_settings_json,
     import_settings_json,
     restore_profile_from_zip,

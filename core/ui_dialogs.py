@@ -1163,13 +1163,13 @@ class HubDialogsMixin:
             if not dest:
                 return
             meta = self._get_profile_meta(target['dir'])
-            try:
-                res = backup_profile_to_zip(
-                    {**target, 'browser': self._row_browser(target)}, meta, dest,
-                    chrome_user_data_dir=browser_user_data_dir(),
-                    app_version=APP_VERSION,
-                    encrypt=do_enc,
-                )
+            source = {**target, 'browser': self._row_browser(target)}
+            ud_dir = browser_user_data_dir()
+
+            def show_result(res, err):
+                if err is not None:
+                    messagebox.showerror('Ошибка бэкапа', str(err))
+                    return
                 enc_note = f"\nЗашифровано (DPAPI): {res.get('files_encrypted', 0)} чувств. файлов" if res.get('encrypted') else '\nШифрование: выключено'
                 body = (
                     f"Профиль «{target['name']}» сохранён в архив:\n{dest}\n\n"
@@ -1197,8 +1197,13 @@ class HubDialogsMixin:
                         'Закройте этот профиль и сделайте бэкап ещё раз. Не удаляйте оригинал по этой копии.\n\n'
                         f"{samples}\n\n{body}",
                     )
-            except Exception as e:
-                messagebox.showerror('Ошибка бэкапа', str(e))
+
+            self._run_busy(
+                f"Сохраняю профиль «{target['name']}»…",
+                lambda: backup_profile_to_zip(
+                    source, meta, dest, chrome_user_data_dir=ud_dir, app_version=APP_VERSION, encrypt=do_enc),
+                show_result,
+            )
 
         OledButton(bar, text='Сохранить ZIP-бэкап...', command=on_backup, variant='primary', height=32, padx=14, bg_parent=THEME['bg']).pack(side='left')
         OledButton(bar, text='Отмена', command=dlg.destroy, variant='ghost', height=32, padx=14, bg_parent=THEME['bg']).pack(side='right')
@@ -1213,8 +1218,11 @@ class HubDialogsMixin:
         )
         if not src:
             return
-        try:
-            restored = restore_profile_from_zip(src, VAULTS_DIR)
+
+        def show_result(restored, err):
+            if err is not None:
+                messagebox.showerror('Ошибка восстановления', str(err))
+                return
             rm = restored.get('restored_meta') or {}
             if rm:
                 self._set_profile_meta(
@@ -1234,8 +1242,62 @@ class HubDialogsMixin:
                 + ('\n\nПрокси восстановлен. Если у него был пароль, введите его заново в окне «Метка».'
                    if rm.get('proxy_url') else ''),
             )
-        except Exception as e:
-            messagebox.showerror('Ошибка восстановления', str(e))
+
+        self._run_busy('Восстанавливаю профиль из архива…', lambda: restore_profile_from_zip(src, VAULTS_DIR), show_result)
+
+    def _sync_ui_from_cfg(self):
+        """Переносит импортированные настройки в окно: иначе первый же клик записал бы поверх них старые."""
+        cfg = self.cfg
+        for var, key, default in (
+            (self.kill_switch_var, 'kill_switch', True), (self.vpn_guard_var, 'vpn_guard', True),
+            (self.geo_sync_var, 'sync_win_geoid', True), (self.glic_var, 'glic_enabled', True),
+            (self.doh_var, 'chrome_doh', True), (self.speech_block_var, 'block_speech_api', True),
+            (self.ai_guard_var, 'ai_guard_enabled', False), (self.mask_ip_var, 'mask_ip_ui', False),
+            (self.capture_exclude_var, 'exclude_from_capture', False), (self.auto_update_var, 'auto_update_check', True),
+        ):
+            var.set(bool(cfg.get(key, default)))
+        labels = self._code_to_region_label
+        self.region_var.set(labels.get(cfg.get('region_mode'), labels['AUTO']))
+        self.ai_guard.set_apps(cfg.get('ai_guard_apps'))
+        self.ai_guard.set_enabled(bool(self.ai_guard_var.get()))
+        set_capture_exclusion_default(bool(self.capture_exclude_var.get()))
+        self._apply_capture_exclusion_all(bool(self.capture_exclude_var.get()), report=False)
+        browser = cfg.get('browser_flavor')
+        if find_browser_exe(browser):
+            self.browser_var.set(set_active_browser(browser))
+        self.seasonal_var.set(seasonal_theme_enabled(cfg))
+        self._apply_seasonal_theme()
+        self.reload_profiles()
+        self._update_region_ui()
+        self._refresh_protection_layers()
+        if self.ip_state:
+            self._apply_ip_state(self.ip_state)
+
+    def _run_busy(self, text, work, on_done):
+        """Долгая работа в фоне: окно Хаба не зависает. on_done(результат, ошибка) — в потоке окна."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title('Подождите')
+        dlg.geometry('420x90')
+        dlg.resizable(False, False)
+        dlg.configure(bg=THEME['bg'])
+        dlg.transient(self.root)
+        dlg.protocol('WM_DELETE_WINDOW', lambda: None)
+        dlg.grab_set()
+        apply_oled_titlebar(dlg)
+        tk.Label(dlg, text=text, bg=THEME['bg'], fg=THEME['fg'], font=(self.fonts['ui'], 10)).pack(expand=True)
+
+        def worker():
+            res, err = None, None
+            try:
+                res = work()
+            except Exception as e:
+                err = e
+
+            def finish():
+                dlg.destroy()
+                on_done(res, err)
+            self.root.after(0, finish)
+        threading.Thread(target=worker, daemon=True).start()
 
     def import_settings_dialog(self):
         src = filedialog.askopenfilename(
@@ -1247,19 +1309,21 @@ class HubDialogsMixin:
             return
         try:
             merged = import_settings_json(src, self.cfg, merge=True)
+            proxies = changed_proxies(self.cfg, merged)
+            if proxies:
+                shown = '\n'.join(f"  • {k}: {was or 'без прокси'} → {now or 'без прокси'}" for k, was, now in proxies[:8])
+                more = f'\n  … и ещё {len(proxies) - 8}' if len(proxies) > 8 else ''
+                if not messagebox.askyesno(
+                    'Импорт изменит прокси',
+                    f'Файл меняет прокси профилей, то есть их внешний IP:\n{shown}{more}\n\n'
+                    f'Пароли к новым прокси нужно будет ввести заново. Продолжить?',
+                    default='no',
+                ):
+                    return
             self.cfg = merged
             self._save_cfg()
-            self.kill_switch_var.set(bool(self.cfg.get('kill_switch', True)))
-            self.vpn_guard_var.set(bool(self.cfg.get('vpn_guard', True)))
-            self.geo_sync_var.set(bool(self.cfg.get('sync_win_geoid', True)))
-            self.glic_var.set(bool(self.cfg.get('glic_enabled', True)))
-            self.doh_var.set(bool(self.cfg.get('chrome_doh', True)))
-            self.speech_block_var.set(bool(self.cfg.get('block_speech_api', True)))
-            self.seasonal_var.set(seasonal_theme_enabled(self.cfg))
-            self._apply_seasonal_theme()
-            self.reload_profiles()
-            self._refresh_protection_layers()
-            messagebox.showinfo('Импорт завершён', 'Настройки, цветовые метки, заметки и привязки стран успешно импортированы.')
+            self._sync_ui_from_cfg()
+            messagebox.showinfo('Импорт завершён', 'Настройки, цветовые метки, заметки, привязки стран и прокси импортированы.')
         except Exception as e:
             messagebox.showerror('Ошибка импорта', str(e))
 

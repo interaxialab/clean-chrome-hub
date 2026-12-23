@@ -486,6 +486,8 @@ class HubMainUIMixin:
         return hero
 
     def _apply_ip_state(self, st):
+        if st is not self.ip_state:
+            self._note_new_ip_state(st)
         self.ip_state = st
         f_ui = self.fonts['ui']
         dot_colors = {'good': THEME['good'], 'warn': THEME['warn'], 'bad': THEME['bad']}
